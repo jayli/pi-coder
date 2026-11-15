@@ -225,7 +225,7 @@ const DIFF_STAT_CONTEXT = /个文件|files?\s+changed/;
  * 「名字段 + 版本 / 修饰段」：
  *   - 至少有一个带数字的段（全字母的 `e-mail`、`roll-up` 不是）
  *   - 不能每段都是数字（那是日期或区段：`2026-09-24`、`9-23`）
- *   - **段数 ≥ 3**（`qwen3.8-df-qd-codex`、`claude-opus-4-6`），或两段但每段 ≥ 3 个字母
+ *   - **段数 ≥ 3**（`qwen4-df-qd-codex`、`claude-opus-4-6`），或两段但每段 ≥ 3 个字母
  *     （`qwen3-max`、`deepseek-v4`）—— 两段且段里字母稀少的（`2-as-written`、`md5-identical`、
  *     `fw2-backup`）与带日期的（`2026-09-30-minecart`）自然落在外边：它们的尾巴是普通词，
  *     不是型号后缀

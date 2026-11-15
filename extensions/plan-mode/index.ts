@@ -340,7 +340,7 @@ function planResultText(result: PlanToolResultLike): string {
  *
  * 正文走 `text` 槽（用户 2026-09-29 定）而不是 `toolOutput`：计划正文是要用户逐字读、
  * 并据此拍板的内容，不该跟 read / grep 的输出正文一样被压暗。`text` 在本机三套皮肤里
- * 都指向 `fg`（pi-coder-1337 / ayu 是 `"text": "fg"`，catppuccin 直接给 `#CDD6F4`），
+ * 都指向 `fg`（五套皮肤一律 `"text": "fg"`），
  * 所以「用 fg 颜色」= 用 `text` 槽，不写死色值 —— 换皮肤时正文跟着皮肤的主前景色走。
  */
 function planToolRenderers(toolName: string) {

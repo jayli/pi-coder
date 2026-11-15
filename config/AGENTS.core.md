@@ -56,5 +56,7 @@ Distilled from `~/.pi/agent/AGENTS.md`; must never decay mid-session.
 
 ## Git / shell bottom line
 - No commit/branch/amend/push unless explicitly asked; never force push to main/master; never skip hooks; stage specific files; `git status` + stash before anything that discards uncommitted work.
+- `cd` does not change the session: a `cd` inside a bash command affects only that child process — the session cwd, native tools, `@` completion and the statusline stay put. For an isolated git worktree use `/worktree new <name>` (or the `worktree` tool, which asks first), never a `cd <path> && …` prefix.
+- Isolated work starts with the worktree: call the `worktree` tool first and alone, before any read, edit or bash call — it ends that turn so the session switches at once. Everything done before the switch happens in the main checkout.
 - No interactive programs (`vim`, `git rebase -i`, pagers, REPLs); treat command text as code.
 - Never `sleep`-poll a wait: for a long command use `run_in_background` and end the turn — its terminal notification wakes you.

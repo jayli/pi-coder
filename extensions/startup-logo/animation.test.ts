@@ -409,15 +409,18 @@ describe("本机三套皮肤的实际挑选结果（换肤时这条会立刻暴�
 		},
 		{
 			name: "pi-coder-catppuccin",
-			accent: "#B7BDF8",
-			expected: "syntaxFunction",
+			accent: "#89B4FA",
+			expected: "bashMode",
 			tokens: [
 				{ token: "syntaxKeyword", hex: "#CBA6F7" },
 				{ token: "syntaxType", hex: "#F9E2AF" },
-				{ token: "syntaxFunction", hex: "#89DCEB" },
+				{ token: "syntaxFunction", hex: "#89B4FA" },
 				{ token: "syntaxNumber", hex: "#FAB387" },
 				{ token: "toolDiffAdded", hex: "#A6E3A1" },
 				{ token: "mdLink", hex: "#89B4FA" },
+				// 2026-11-01 按 opencode 的 Catppuccin 重置色板后，最近的 70° 起点从
+				// syntaxFunction（#89DCEB，与 accent 同槽）换成了 bashMode 的 teal。
+				{ token: "bashMode", hex: "#94E2D5" },
 			],
 		},
 	];

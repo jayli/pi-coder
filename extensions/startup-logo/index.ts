@@ -12,17 +12,14 @@
  * **每一行都不顶格**（用户 2026-10-01 定）：印记行、提示行、说明行统一缩进一格（`MARK_INDENT`），
  * 与印记左边对齐。缩进在 `composeHeaderLines` 里统一补，`index.ts` 这边不需要另管。
  *
- * **印记下方留一条空行；提示行与说明段之间不留**（用户 2026-10-05 定，含一次纠偏）：印记 →（空行）
- * → 快捷键提示 → 说明段。大 logo 与下面文字之间那口气要保留，去掉的只是提示行与 `@bachi/pi-coder`
- * 字形之间那一条 —— 第一次改的时候把两处一起删了，用户当场指出「大 logo 下面的空行要保留」。
- * 两处空行是两条独立规则，`composeHeaderLines` 只补「印记段 → 文字段」那一条缝。
+ * **印记下方留一条空行；提示行与说明段之间也留一条**（前者用户 2026-10-05 定，含一次纠偏；
+ * 后者 2026-10-05 曾去掉、2026-11-01 用户要求加回来）：印记 →（空行）→ 快捷键提示 →（空行）
+ * → 说明段。三处空行是三条独立规则（还有顶部那条 `leading`），各管一处缝、谁在场谁才补，
+ * 见 `logo.ts` 的 `composeHeaderLines`。
  *
- * **说明段的尾部是 `pi-coder` 的字形块**（用户 2026-10-05 定；字形 2026-10-06 换成实边那一稿）：
- * `This pi harness is powered by latest @bachi/` 后面不再跟 `pi-coder.`，而是三行字形
- * （`╭─╮╷   ╭─╴╭─╮╶┬╮╭─╴╭─╮` / `├─╯│╶─╴│  │ │ ││├╴ ├┬╯` / `╵  ╵   ╰─╴╰─╯╶┴╯╰─╴╵╰╴`），
- * 句子与字形**同走 `dim`**（用户 2026-10-06 定：字形不再用 `accent`，整行一个颜色）；
- * 装不下（< 67 列）就整块退回原来那一整句，不把方块字形截成残片。布局与两种形态都在 `logo.ts`
- * 的 `poweredByLines`，这里只负责取宽度。
+ * **说明段是一整句普通字符的文案**（用户 2026-11-01 定，换掉了之前的三行方块字形）：
+ * `This pi harness is powered by latest @bachi/pi-coder` —— 句子前缀走 `dim`，
+ * 包名 `@bachi/pi-coder` 加粗走前景色（`text` 槽）。布局在 `logo.ts` 的 `poweredByLines`。
  * 它不在入场动画的时间轴上（动画只扫 4×4 印记格），提示行与说明段一直是静态文字。
  *
  * logo **常开**：没有 `/logo` 开关命令（也不再在说明行里提它），`PI_LOGO=off` 是唯一的口子。
@@ -431,12 +428,11 @@ export default function startupLogo(pi: ExtensionAPI) {
 		const wordmark = formatTitleLine(rowTheme(titleRow), VERSION, model, level);
 		const where = rowTheme(titleRow + 1).fg("muted", shortenPath(ctx.cwd, homeDir()));
 		const hints = buildHints(theme);
-		const onboarding = poweredByLines(theme, width);
+		const onboarding = poweredByLines(theme);
 
-		// 提示行 / 说明段也过一遍截断：提示行本体 53 列、说明段（前缀 44 + 字形 15 = 59 列）更宽，
-		// 加上 `MARK_INDENT` 那一格后在 53 / 59 列的终端上都会刚好超宽 —— 而 pi-tui 对超宽的行是
-		// 直接抛错（整个 TUI 挂掉）。口径按**含缩进**的整行算（先扣掉那一格再裁），所以
-		// 「每一帧都不超宽」不依赖终端多宽。说明段已经按整块退回句子，这里的截断只是兵底。
+		// 提示行 / 说明段也过一遍截断：提示行本体 53 列、说明段 52 列，加上 `MARK_INDENT` 那一格
+		// 后在 53 / 52 列的终端上都会刚好超宽 —— 而 pi-tui 对超宽的行是直接抛错（整个 TUI 挂掉）。
+		// 口径按**含缩进**的整行算（先扣掉那一格再裁），所以「每一帧都不超宽」不依赖终端多宽。
 		const clampText = (line: string): string => truncateToWidth(line, Math.max(1, width - MARK_INDENT.length), ELLIPSIS);
 		const clamp = (line: string | undefined): string | undefined => (line === undefined ? undefined : clampText(line));
 		const onboardingLines = onboarding.map(clampText);

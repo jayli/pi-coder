@@ -37,7 +37,7 @@
  *      结束的那一眼同时就看清全部任务；`background_output` / `background_kill` 不贴 ——
  *      它们的正文已经点明了是哪个任务，再贴一张表会把增量读的输出推后。
  *   3. **最多 5 行**（`MAX_TABLE_ROWS`），按启动顺序**最旧在上、最新在下**，超出时丢最旧的
- *      并在底边框之前补一行折叠提示。上限是对「这张表每次都要贴一遍」的预算约束：
+ *      并在表头之下补一行折叠提示。上限是对「这张表每次都要贴一遍」的预算约束：
  *      5 行 + 表头表尾 + 正文 10 行预览，最长的块约 18 行。
  *      折叠提示**就是一行普通表格行**（用户 2026-10-17 定）：`id` 与 `status` / `time` 三列
  *      填 `-`，文案 `…N bg tasks earlier` 落在 `command` 列里，四根竖线一根不少：
@@ -50,6 +50,22 @@
  *      早先那版是把四列压成一格、塞进整句中文提示（`… 另有 2 个较早的任务（/background 看全部）`），
  *      竖线因此在一行里断掉；改成独立格后表格结构完整，`/background` 这个出口由表格上方的
  *      `/background` 命令与 dock/README 承担，不再挤在格子里。
+ *
+ * ## 只列在跑的 + 当前这一个（用户 2026-11-01 定）
+ *
+ * 表贴在一条**讲某个任务**的消息末尾（新建它的块 / 它结束的通知），所以它只回答两件事：
+ * 现在还有什么在跑、这块说的是哪一行。已经结束的**其它**任务不再进表 —— 它们各自有终态
+ * 通知块，再列一遍只是把唯一的新信息（还有谁在跑）稀释掉。
+ *
+ * - 新建任务：表里是全部 `running` 的任务，本次新建的那个 `id` 前带 `→ `；
+ * - 任务结束：`running` 的任务 + 刚结束的那个，后者排在最后并带 `→ `；
+ * - 标记占 2 列 gutter，不标记的行补等宽空白，于是各行的 id 左边缘对齐（草图里
+ *   `→ bg_1` 与 `bg_1` 就是这样对齐的）；`id` 列因此整体宽 2 列；
+ * - 焦点行与上面那几行之间加一条 `├─┼─┤` 分隔线（用户草图），只在它上面已经有
+ *   内容行时才加 —— 否则会紧贴表头分隔线，被读成第二条表头；
+ * - 焦点行**永远留在表里**：刚结束时它占最后一个槽位，其余槽位留给在跑的；在跑时它本来就是
+ *   最新启动的那个，落在窗口末尾；
+ * - 没有 `focusId` 的调用（历史消息里的旧快照）不过滤、不标记，与改这条之前逐字节一致。
  *
  * ## 状态词与时长：与 dock 行同源，不新造词汇
  *
@@ -97,8 +113,21 @@
 import { formatElapsed } from "./registry.ts";
 import { statusWord } from "./status.ts";
 
-/** 表格最多列几行任务（用户 2026-10-16 定：5）。 */
+/**
+ * 表格最多列几行任务（用户 2026-10-16 定：5）。
+ *
+ * 有焦点行（刚结束的那个）时它占最后一个槽位，其余槽位留给仍在跑的任务 —— 焦点行是这块
+ * 消息存在的理由，不该被在跑的任务挤掉。
+ */
 export const MAX_TABLE_ROWS = 5;
+
+/**
+ * 焦点行的标记（用户 2026-11-01 定）：当前这块消息对应的任务，在 `id` 格前加 `→ `。
+ *
+ * 表格同时跑着两三个任务时，光看 id 认不出「这次是哪一个」—— 正文里那句 id 得回表里对一遍。
+ * 标记就是这么一次目视跳转：箭头指的那行就是这块讲的。
+ */
+export const FOCUS_MARK = "\u2192";
 
 /**
  * 表格的**最大宽度**（用户 2026-10-22 定：55 列，含左右边框）。
@@ -192,6 +221,11 @@ export interface TaskTableOptions {
 	widthOf: (text: string) => number;
 	/** 行数上限覆盖（默认 `MAX_TABLE_ROWS`）。 */
 	maxRows?: number;
+	/**
+	 * 焦点任务的 id（用户 2026-11-01 定）：给了就**只列 `running` 的任务 + 它**，且它的
+	 * `id` 格前带 `→ `。`undefined` = 不过滤、不标记 —— 历史消息里的旧快照没有这个字段。
+	 */
+	focusId?: string;
 }
 
 /** 表头文案：与 dock 行的英文状态词同语。第一列是 **id** 而不是 name —— 它是路由键。 */
@@ -215,6 +249,28 @@ const FRAME_WIDTH = 13;
  */
 export function moreTasksHint(hidden: number): string {
 	return `…${hidden} bg tasks earlier`;
+}
+
+/**
+ * 挑出要进表的那几行（用户 2026-11-01 定的过滤规则，`renderTaskTable` 与测试共用）。
+ *
+ * - `focusId` 缺省 → 原样全列（旧快照重放，与改这条之前逐字节一致）；
+ * - 有焦点 → **只在跑的任务 + 焦点任务本身**。其它已结束的任务各自有终态通知块，
+ *   表再列一遍只会稀释「现在还有什么在跑」这件唯一的信息；
+ * - 顺序仍是**最旧在上、最新在下**。焦点是刚结束的那个时它已不在 `running` 里，于是
+ *   追加到末尾 —— 从上往下读就是「在跑的一串 + 刚结束的那个」，与用户草图一致。
+ */
+export function selectTableTasks(
+	tasks: readonly TaskTableTask[],
+	focusId?: string,
+): { rows: TaskTableTask[]; focus: TaskTableTask | undefined } {
+	// 按启动顺序排（registry 的插入顺序即启动顺序，但快照可能被打乱）；同一时刻按 id 兜底
+	const ordered = [...tasks].sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
+	if (focusId === undefined) return { rows: ordered, focus: undefined };
+	const focus = ordered.find((task) => task.id === focusId);
+	const rows = ordered.filter((task) => task.status === "running");
+	if (focus !== undefined && focus.status !== "running") rows.push(focus);
+	return { rows, focus };
 }
 
 /** 把一行文本硬裁到 `width` 列，末尾留 `…`（U+2026，1 列）。`width <= 0` 时返回空串。 */
@@ -303,22 +359,24 @@ function cellRow(cells: ReadonlyArray<TaskTableSegment>, widths: readonly number
  * `id` / `status` / `time` 按内容取自然宽度（不低于各自的 `MIN_*`），剩下的全给 `command`。
  * 宽度不够时优先保住前三列、牺牲 command；command 跌破 `MIN_COMMAND_WIDTH` 就整张表返回
  * `undefined` —— 那三列被截就认不出任务，command 被截只是少看几个字。
+ *
+ * 传入的是**已经拼好的格子文本**（`id` 里可能已经带了 `→ ` 标记的 gutter），这样标记
+ * 占的宽度自然进 `id` 列的自然宽度，不需要另算一个常量。
  */
-function computeWidths(
-	tasks: readonly TaskTableTask[],
-	now: number,
-	width: number,
-	widthOf: (text: string) => number,
-): { id: number; command: number; status: number; time: number } | undefined {
+function computeWidths(input: {
+	idTexts: readonly string[];
+	statusWords: readonly string[];
+	elapsedTexts: readonly string[];
+	width: number;
+	widthOf: (text: string) => number;
+}): { id: number; command: number; status: number; time: number } | undefined {
+	const { idTexts, statusWords, elapsedTexts, width, widthOf } = input;
 	const natural = (values: readonly string[], header: string): number =>
 		Math.max(widthOf(header), ...values.map((value) => widthOf(value)));
 
-	const id = Math.max(MIN_ID_WIDTH, natural(tasks.map((task) => task.id), HEADERS[0]));
-	const status = Math.max(MIN_STATUS_WIDTH, natural(tasks.map((task) => statusWord(task).word), HEADERS[2]));
-	const time = Math.max(
-		MIN_TIME_WIDTH,
-		natural(tasks.map((task) => formatElapsed((task.endedAt ?? now) - task.startedAt)), HEADERS[3]),
-	);
+	const id = Math.max(MIN_ID_WIDTH, natural(idTexts, HEADERS[0]));
+	const status = Math.max(MIN_STATUS_WIDTH, natural(statusWords, HEADERS[2]));
+	const time = Math.max(MIN_TIME_WIDTH, natural(elapsedTexts, HEADERS[3]));
 	const command = width - FRAME_WIDTH - id - status - time;
 	if (command < MIN_COMMAND_WIDTH) return undefined;
 	return { id, command, status, time };
@@ -333,34 +391,70 @@ function computeWidths(
  * 行序：**最旧在上、最新在下**（与用户草图的 `bg_1` → `bg_2` 一致）。超过 `maxRows` 时丢
  * 最旧的，并在**表头分隔线之下、任务行之上**补一行折叠提示（用户 2026-10-17 定：被丢掉的
  * 正是这些可见行之前的那几个，放底部会把时间顺序读反，也会把「最新那个」隔在底边框之外）。
+ *
+ * 行集由 `selectTableTasks` 决定（有 `focusId` 时只在跑的任务 + 焦点任务），所以这里看到的
+ * `tasks` 只是**快照全集**，不是表里那几行。
  */
 export function renderTaskTable(tasks: readonly TaskTableTask[], options: TaskTableOptions): TaskTableRow[] {
-	if (tasks.length === 0) return [];
 	// 宽度封顶在 `MAX_TABLE_WIDTH`（用户 2026-10-22 定）：宽终端上不再把两三个任务的小表
 	// 拉成一百多列。封顶后再走原来的列宽分配 —— 窄终端不受影响（min 取的就是传入值）。
 	const width = Math.min(options.width, MAX_TABLE_WIDTH);
-	const { now, widthOf } = options;
+	const { now, widthOf, focusId } = options;
 	const maxRows = Math.max(1, Math.floor(options.maxRows ?? MAX_TABLE_ROWS));
 	if (!(width > 0)) return [];
 
-	// 按启动顺序排（registry 的插入顺序即启动顺序，但快照可能被打乱）；同一时刻按 id 兜底
-	const ordered = [...tasks].sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
-	const widths = computeWidths(ordered, now, width, widthOf);
+	const selection = selectTableTasks(tasks, focusId);
+	const entries = selection.rows;
+	if (entries.length === 0) return [];
+	// 焦点任务不在快照里（旧快照 / 已被清理）时**不加 gutter** —— 否则每一行都会白短 2 列。
+	const marked = selection.focus !== undefined;
+	const focusIndex = marked ? entries.findIndex((task) => task.id === focusId) : -1;
+	const statusWords = entries.map((task) => statusWord(task).word);
+	const elapsedTexts = entries.map((task) => formatElapsed((task.endedAt ?? now) - task.startedAt));
+	// 焦点标记的 gutter：`→ ` 的宽度由注入的 `widthOf` 算（字宽在别的实现里可能是 2 列，
+	// 猜 1 列会让整张表歪）。不标记的行补等宽空白，各行的 id 因此左边缘对齐。
+	const gutter = `${FOCUS_MARK} `;
+	const gutterWidth = widthOf(gutter);
+	const idTexts = entries.map((task) =>
+		!marked ? task.id : `${task.id === focusId ? gutter : " ".repeat(gutterWidth)}${task.id}`,
+	);
+	const widths = computeWidths({ idTexts, statusWords, elapsedTexts, width, widthOf });
 	if (widths === undefined) return [];
 	const inner = [widths.id, widths.command, widths.status, widths.time] as const;
-	const contentWidth = inner.reduce((sum, value) => sum + value, 0);
 
-	const visible = ordered.slice(-maxRows);
-	const hidden = ordered.length - visible.length;
+	// 焦点是**刚结束**的那个时它已经不在 running 里，`selectTableTasks` 把它追加在末尾，
+	// 于是它永远占最后一个槽位 —— 在跑的任务再多也不会把它挤掉（它是这块消息的理由）。
+	const terminalFocus = focusIndex >= 0 && entries[focusIndex]!.status !== "running";
+	let visibleIndexes: number[];
+	let hidden: number;
+	if (terminalFocus && entries.length > 1) {
+		const budget = maxRows - 1;
+		const runningIndexes = entries.map((_entry, index) => index).slice(0, -1);
+		const shown = budget > 0 ? runningIndexes.slice(-budget) : [];
+		hidden = runningIndexes.length - shown.length;
+		visibleIndexes = [...shown, focusIndex];
+	} else {
+		visibleIndexes = entries.map((_entry, index) => index).slice(-maxRows);
+		hidden = entries.length - visibleIndexes.length;
+	}
 
 	const rows: TaskTableRow[] = [borderLine("┌", "┬", "┐", inner)];
 
 	// 表头是**标题行**（用户 2026-10-22 定）：四个格子各自加粗并刷底色。底色只包住格子本身 ——
 	// 竖线仍是 border 片段（`cellRow` 把带 `bg` 的格与它左右那格空格并成一片）。
+	//
+	// `id` 标题**跟任务行的 id 同列对齐**（用户 2026-11-01 定）：有焦点标记时任务行的 id
+	// 前面多了 `→ ` 那 2 列 gutter，标题不跟着退就比下面的 `bg_1` / `bg_2` 左移两列，看着
+	// 错位。退同样的宽度后 `id` 正好落在 `bg_` 那一列上方（其余三列不受影响）。
 	rows.push(
 		cellRow(
 			HEADERS.map((header, index) => ({
-				text: cellText(header, inner[index]!, widthOf),
+				text: cellText(
+					// 只给 `id` 补 gutter（第 0 格）：别的列没有 gutter，补了反而会错位。
+					index === 0 && marked ? " ".repeat(gutterWidth) + header : header,
+					inner[index]!,
+					widthOf,
+				),
 				role: "header" as TaskTableRole,
 				bold: true,
 				bg: true,
@@ -393,16 +487,23 @@ export function renderTaskTable(tasks: readonly TaskTableTask[], options: TaskTa
 		);
 	}
 
-	for (const task of visible) {
-		const { word, slot } = statusWord(task);
-		const elapsed = formatElapsed((task.endedAt ?? now) - task.startedAt);
+	for (const [position, index] of visibleIndexes.entries()) {
+		const task = entries[index]!;
+		const slot = statusWord(task).slot;
+		// 焦点行与上面那几行之间加一条分隔线（用户 2026-11-01 的两张草图都是这个形态，不区分焦点
+		// 在跑还是刚结束）：只在它**上面已经有内容行**时才加 —— 否则它会紧贴表头分隔线，
+		// 被读成第二条表头。
+		if (index === focusIndex && position > 0) {
+			rows.push(borderLine("├", "┼", "┤", inner));
+		}
+		const elapsed = elapsedTexts[index]!;
 		rows.push(
 			cellRow(
 				[
-					{ text: cellText(task.id, widths.id, widthOf), role: "id" },
+					{ text: cellText(idTexts[index]!, widths.id, widthOf), role: "id" },
 					{ text: cellCommand(task.command, widths.command, widthOf), role: "command" },
 					{
-						text: cellText(word, widths.status, widthOf),
+						text: cellText(statusWords[index]!, widths.status, widthOf),
 						role: slot === "warning" ? "status-running" : slot === "success" ? "status-success" : "status-error",
 					},
 					// time 右对齐：时长是数字，右对齐才便于扫读

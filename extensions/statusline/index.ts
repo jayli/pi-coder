@@ -7,10 +7,13 @@
  *
  * 主行形态：
  *
- *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main | (+0,-0)
- *   🅼 deepseek-flash/max/1M | Ctx 16.3% | ᗌ main | (+0,-0)          ← 百万级上下文窗口
- *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main | (+0,-0) | thinking   ← 生成中
- *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ no git | (no git)          ← 不在 git 仓库
+ *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main (+0 -0)
+ *   🅼 deepseek-flash/max/1M | Ctx 16.3% | ᗌ main (+0 -0)          ← 百万级上下文窗口
+ *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main (+0 -0) | thinking   ← 生成中
+ *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ no git                   ← 不在 git 仓库
+ *
+ * 行变更计数 `(+a -b)` **并在分支名后面**（用户 2026-10-31 定），不再单独占一段
+ * （旧形态是 `ᗌ main | (+0,-0)`）；不在 git 仓库时也不再补一句 `(no git)`。
  *
  * 行首的 `🅼`（U+1F17C）是模型段图标（`line.ts` 的 `MODEL_ICON`，取代早期的 `Model:` 文字
  * 标签，省 4 列；再早一版是 `⚡️`）。它不是 RGI emoji，pi-tui 量 1 列（Ambiguous），终端同口径。

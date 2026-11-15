@@ -22,6 +22,7 @@ import {
 	searchMemories,
 	serializeMemoryFile,
 	slugifyPath,
+	sortMemories,
 	truncateDescription,
 	type MemoryEntry,
 } from "./store.ts";
@@ -173,6 +174,95 @@ test("loadMemories 跳过索引与隐藏文件，损坏文件不炸", () => {
 	assert.equal(entries.length, 1);
 	assert.equal(entries[0].name, "good");
 	fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+// =============================================================================
+// 排序与截断优先级（对齐 CC 2.1.308：pMr 最新在前 + JYe slice ⇒ 丢最旧）
+// =============================================================================
+
+test("sortMemories 默认 name 序（旧行为不变）", () => {
+	const entries = [entry({ name: "b" }), entry({ name: "a" }), entry({ name: "c" })];
+	assert.deepEqual(sortMemories(entries).map((e) => e.name), ["a", "b", "c"]);
+	assert.deepEqual(sortMemories(entries, "name").map((e) => e.name), ["a", "b", "c"]);
+});
+
+test("sortMemories modified 序：最新在前（同 CC pMr）", () => {
+	const entries = [
+		entry({ name: "old", modified: "2026-01-01T00:00:00.000Z" }),
+		entry({ name: "newest", modified: "2026-11-09T00:00:00.000Z" }),
+		entry({ name: "mid", modified: "2026-06-01T00:00:00.000Z" }),
+	];
+	assert.deepEqual(sortMemories(entries, "modified").map((e) => e.name), ["newest", "mid", "old"]);
+});
+
+test("sortMemories modified 缺失/不可解析时退回文件 mtime", () => {
+	const tmp = fs.mkdtempSync(path.join(TMP, "mem-order-mtime-"));
+	fs.writeFileSync(
+		path.join(tmp, "stale.md"),
+		serializeMemoryFile({ name: "stale", description: "d", type: "project", modified: "", body: "b" }),
+	);
+	fs.writeFileSync(
+		path.join(tmp, "bad.md"),
+		serializeMemoryFile({ name: "bad", description: "d", type: "project", modified: "not-a-date", body: "b" }),
+	);
+	// 把 stale 的 mtime 压到很早，bad 留新
+	const past = new Date("2026-01-01T00:00:00.000Z");
+	fs.utimesSync(path.join(tmp, "stale.md"), past, past);
+	assert.deepEqual(loadMemories(tmp, "modified").map((e) => e.name), ["bad", "stale"]);
+	fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("sortMemories 时间戳相同回退 name，排序稳定", () => {
+	const same = "2026-05-05T00:00:00.000Z";
+	const entries = [entry({ name: "zeta", modified: same }), entry({ name: "alpha", modified: same })];
+	assert.deepEqual(sortMemories(entries, "modified").map((e) => e.name), ["alpha", "zeta"]);
+});
+
+test("buildIndex 在 modified 序下丢的是最旧的（与字母序不是同一批）", () => {
+	// 6 条：名字与 freshness 反相关（m-05 最旧、m-00 最新）
+	const many = Array.from({ length: 6 }, (_, i) =>
+		entry({
+			name: `m-${String(5 - i).padStart(2, "0")}`,
+			filename: `m-${String(5 - i).padStart(2, "0")}.md`,
+			modified: `2026-01-0${i + 1}T00:00:00.000Z`,
+		}),
+	);
+	// 两种序恰好一致（因为名字反向构造），所以这里另起一组“名字早但最新”的条目验证差异
+	assert.deepEqual(sortMemories(many, "modified").map((e) => e.name), ["m-00", "m-01", "m-02", "m-03", "m-04", "m-05"]);
+	const skewed = [
+		entry({ name: "aaa-oldest", modified: "2026-01-01T00:00:00.000Z" }),
+		entry({ name: "mid", modified: "2026-06-01T00:00:00.000Z" }),
+		entry({ name: "zzz-newest", modified: "2026-11-01T00:00:00.000Z" }),
+	];
+	assert.deepEqual(sortMemories(skewed, "modified").map((e) => e.name), ["zzz-newest", "mid", "aaa-oldest"]);
+	assert.deepEqual(sortMemories(skewed, "name").map((e) => e.name), ["aaa-oldest", "mid", "zzz-newest"]);
+});
+
+test("buildIndex 在 modified 序下超限时保住最新、丢掉最旧", () => {
+	// 构造恰好超 200 行的条目，最新那条名字排最后（字母序下必被丢）
+	const many = Array.from({ length: INDEX_MAX_LINES + 5 }, (_, i) =>
+		entry({
+			name: `n-${String(i).padStart(3, "0")}`,
+			filename: `n-${String(i).padStart(3, "0")}.md`,
+			modified: new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString(),
+		}),
+	);
+	// 最新的是 i 最大的（名字 zzz-latest，字母序最后）
+	const newest = { ...many[many.length - 1], name: "zzz-latest", filename: "zzz-latest.md" };
+	const all = [...many.slice(0, -1), newest];
+	const result = buildIndex(sortMemories(all, "modified"));
+	assert.ok(result.droppedCount > 0);
+	assert.ok(result.keptNames.includes("zzz-latest"), "最新的一条必须保住");
+	assert.ok(!result.keptNames.includes("n-000"), "最旧的一条应被丢掉");
+});
+
+test("buildIndex keptNames 只含真正进了索引的条目", () => {
+	const many = Array.from({ length: INDEX_MAX_LINES + 10 }, (_, i) =>
+		entry({ name: `n-${String(i).padStart(3, "0")}`, filename: `n-${String(i).padStart(3, "0")}.md` }),
+	);
+	const result = buildIndex(many);
+	assert.equal(result.keptNames.length, result.totalCount - result.droppedCount);
+	assert.ok(result.keptNames.every((name) => many.some((e) => e.name === name)));
 });
 
 test("searchMemories 按 frontmatter 加权命中", () => {

@@ -52,34 +52,15 @@ export const MARK_GLYPH_WIDTH = MARK_COLS * MARK_CELL.length;
 export const MARK_WIDTH = MARK_INDENT.length + MARK_GLYPH_WIDTH;
 
 /**
- * 说明行的句子：`This pi harness is powered by latest @bachi/pi-coder.`
+ * 说明行的句子：`This pi harness is powered by latest @bachi/pi-coder`
  *
- * 宽终端下尾部的 `pi-coder.` 会被 `POWERED_BY_ART` 的三行字形取代，只留下 `POWERED_BY_PREFIX`；
- * 装不下时整行退回这个句子（见 `poweredByLines`）。两句都导出，是为了让「字形块到底替掉了
- * 哪一截」在测试里可断言，而不是各处再抄一遍字符串。
+ * 拆成「前缀 + 包名」两截导出，是因为两截的样式不同（见 `poweredByLines`）：前缀走 `dim`，
+ * 包名加粗走前景色。`POWERED_BY_SENTENCE` 是它们的纯文本拼接，给测试断言「渲染出来的到底是
+ * 哪一句」用，不必各处再抄一遍字符串。
  */
-export const POWERED_BY_PREFIX = "This pi harness is powered by latest @bachi/";
-export const POWERED_BY_SENTENCE = `${POWERED_BY_PREFIX}pi-coder.`;
-
-/**
- * `pi-coder` 的字形块（3 行 × 22 列，用户 2026-10-06 换的稿）。
- *
- * 上一稿是方块字（`┏┓•` 那一族），这一稿换成实边（`╭─╮` / `├─╯` / `╵`）；三行**天然等宽**
- * （逐行都是 22 列），所以不需要上一稿那种行尾补空格 —— 但「三行等宽」仍是硬不变量，由测试钉住。
- * 接缝处**不补空格**：`POWERED_BY_PREFIX` 末尾的 `/` 直接顶住字形第一列，读起来就是用户
- * 给的 `@bachi/╭─╮…` 那个形状。
- *
- * 上色与句子同一档（`dim`，用户 2026-10-06 定）：字形不再走 `accent`，与顶部印记脱钩，
- * 整行就是一个颜色（见 `poweredByLines`）。这一块不参与入场动画那条对角线（动画只扫 4×4
- * 印记格），也不随会话重来，与提示行一样是静态文字。
- */
-export const POWERED_BY_ART: readonly string[] = ["╭─╮╷   ╭─╴╭─╮╶┬╮╭─╴╭─╮", "├─╯│╶─╴│  │ │ ││├╴ ├┬╯", "╵  ╵   ╰─╴╰─╯╶┴╯╰─╴╵╰╴"];
-
-/** 字形块宽度（列）。三行等宽（这一稿天然 22 列），取第一行即可 —— 等宽本身由测试钉住。 */
-export const POWERED_BY_ART_WIDTH = POWERED_BY_ART[0]!.length;
-
-/** 字形块 + 前缀的总列宽（不含 `composeHeaderLines` 补的那一格缩进）。 */
-export const POWERED_BY_WIDTH = POWERED_BY_PREFIX.length + POWERED_BY_ART_WIDTH;
+export const POWERED_BY_PREFIX = "This pi harness is powered by latest ";
+export const POWERED_BY_PACKAGE = "@bachi/pi-coder";
+export const POWERED_BY_SENTENCE = `${POWERED_BY_PREFIX}${POWERED_BY_PACKAGE}`;
 
 /** 单格查询（越界当作空格），给单测和调试用。 */
 export function markCellFilled(row: number, col: number): boolean {
@@ -142,7 +123,7 @@ export interface HeaderSections {
 	logo: readonly string[];
 	/** 已着色的快捷键提示行（内置 header 那一行紧凑版）。 */
 	hints?: string;
-	/** 已着色的说明行：宽终端是「前缀 + 字形」三行，窄终端退回一整句（见 `poweredByLines`）。 */
+	/** 已着色的说明行（见 `poweredByLines`）。 */
 	onboarding?: readonly string[];
 	/**
 	 * 顶部是否补一条空行（默认不补）。
@@ -156,27 +137,30 @@ export interface HeaderSections {
 }
 
 /**
- * 完整 header 行序：（可选空行）→ logo（含侧栏文字）→ **空行** → 提示行 → 说明段。
+ * 完整 header 行序：（可选空行）→ logo（含侧栏文字）→ **空行** → 提示行 → **空行** → 说明段。
  *
- * 印记下方那一条空行**保留**（用户 2026-10-05 定）：大 logo 与下面的文字之间要留一口气。
- * 去掉的只是**提示行与说明段之间**那一条 —— 快捷键提示与 `@bachi/pi-coder` 字形贴成一块。
- * 两处空行不是同一条规则：一次改两处就是这两件事曾经被混为一谈的原因。
+ * 三条空行是三条独立规则，各管一处缝，谁在场谁才补：
+ *   1. **印记下方**（用户 2026-10-05 定）：大 logo 与下面的文字之间要留一口气。
+ *   2. **提示行与说明段之间**（用户 2026-11-01 定）：快捷键提示与 `@bachi/pi-coder` 那句
+ *      要分开。这一条 2026-10-05 曾被去掉（当时说明段是三行方块字形，贴着提示行看着才不乱），
+ *      说明段换成一行普通文案后用户要求加回来。
+ *   3. **顶部**（`leading`，用户 2026-10-22 定）：静音了 pi 内置 header 之后，pi 那条
+ *      `Spacer(1)` 也跟着没了，印记直接贴终端顶边很难看 —— 由调用方按「本进程是否真静音」
+ *      传进来，补在标识段之前。
  *
- * 顶部那条（`leading`）是第三条独立规则（用户 2026-10-22 定）：静音了 pi 内置 header 之后，
- * pi 那条 `Spacer(1)` 也跟着没了，印记直接贴终端顶边很难看 —— 由调用方按「本进程是否真静音」
- * 传进来，补在标识段之前。
- *
- * 缺段时的处理：没有印记段就没有它下面那条空行；提示行与说明段各自能单独出现（窄终端回退时
- * 印记段仍在，所以空行也在）。顶部那条只看 `leading`，不看其它段是否为空。
+ * 缺段时的处理：没有印记段就没有它下面那条空行；提示行缺席（`keyHint` 抛错时）就没有第 2 条；
+ * 说明段缺席同理。窄终端回退时印记段仍在，所以第 1 条也在。顶部那条只看 `leading`。
  *
  * 提示行与说明行在这里补上 `MARK_INDENT` —— header 的每一行都不顶格，且与印记左边对齐；
- * logo 段自己已经带缩进，所以不重复补。空行保持空行。
+ * logo 段自己已经带缩进，所以不重复补。空行保持空行（不缩进）。
  */
 export function composeHeaderLines(sections: HeaderSections): string[] {
 	const lines = [...sections.logo];
-	// 印记下面的文字段：提示行先，说明段（可能是一整块字形）紧跟其后，两者之间不隔空行。
-	const text = [...(sections.hints ? [MARK_INDENT + sections.hints] : []), ...(sections.onboarding ?? []).map((line) => MARK_INDENT + line)];
-	// 空行只属于「印记段 → 文字段」这一条缝：两边都有内容时才补。
+	const hints = sections.hints ? [MARK_INDENT + sections.hints] : [];
+	const onboarding = (sections.onboarding ?? []).map((line) => MARK_INDENT + line);
+	// 第 2 条空行：提示行与说明段**都在场**时才补（任一段缺席就不留，不凭空多一行）。
+	const text = [...hints, ...(hints.length > 0 && onboarding.length > 0 ? [""] : []), ...onboarding];
+	// 第 1 条空行只属于「印记段 → 文字段」这一条缝：两边都有内容时才补。
 	if (lines.length > 0 && text.length > 0) lines.push("");
 	lines.push(...text);
 	// 顶部那条：替代 pi 在被静音时没画的 `Spacer(1)`。
@@ -191,27 +175,19 @@ export interface HeaderTheme {
 }
 
 /**
- * 说明行的两种形态：宽终端是「整句前缀 + 三行字形」，装不下时退回一整句。
+ * 说明行：`This pi harness is powered by latest @bachi/pi-coder`（用户 2026-11-01 定）。
  *
- * 返回的行**不带** `composeHeaderLines` 补的那一格缩进，也不做截断 —— 宽度不够就整块退回句子，
- * 所以这里不需要 `truncateToWidth`（`logo.ts` 也不 import pi-tui，见文件头）。
+ * 只有一行普通字符 —— 之前那三行方块字形（`╭─╮…`）已按用户要求换掉，所以这里不再有
+ * 「宽终端画字形 / 窄终端退回整句」两种形态，`width` 入参也随之去掉：超宽由 `index.ts`
+ * 的 `clampText` 统一兜底（与提示行同一口径），本函数不需要 `truncateToWidth`
+ * （`logo.ts` 也不 import pi-tui，见文件头）。
  *
- * 为什么是「整块退回」而不是把字形截一半：字形是 3 行联动的方块，截到右侧会变成一个读不出
- * 形状的残片，不如退成一句干净的说明；用户给的字形块本身就带 44 列引导空白，装不下就没有
- * 中间状态。阈值按**含缩进**的整行宽度算（`width` 入参是终端总宽，与 `index.ts` 里其它 clamp
- * 的口径一致），判据是 `POWERED_BY_ART_WIDTH + 1 > width - POWERED_BY_PREFIX.length`：
- * 恰好等于「`POWERED_BY_WIDTH + MARK_INDENT` 装不装得下」，写成减法是为了让这个比较直接
- * 落在可用的剩余列上。
+ * 样式分两截（用户 2026-11-01 定）：句子前缀走 `dim`，包名 `@bachi/pi-coder` **加粗 + 前景色**
+ * （`text` 槽，即终端默认前景，不是 `accent`）。加粗包在色段外面，与 `formatTitleLine` 里
+ * `bold(fg("accent", "pi"))` 的写法同构。
  */
-export function poweredByLines(theme: HeaderTheme, width: number): string[] {
-	const sentence = theme.fg("dim", POWERED_BY_SENTENCE);
-	if (width < POWERED_BY_WIDTH + MARK_INDENT.length) return [sentence];
-	// 引导空格不上色：它不可见，包进 `fg` 只会多几个转义。字形与句子**同走 `dim`**
-	// （用户 2026-10-06 定），所以中间行整行一次上色，首末两行只给字形上色。
-	const lead = " ".repeat(POWERED_BY_PREFIX.length);
-	return POWERED_BY_ART.map((art, row) =>
-		row === 1 ? theme.fg("dim", `${POWERED_BY_PREFIX}${art}`) : `${lead}${theme.fg("dim", art)}`,
-	);
+export function poweredByLines(theme: HeaderTheme): string[] {
+	return [`${theme.fg("dim", POWERED_BY_PREFIX)}${theme.bold(theme.fg("text", POWERED_BY_PACKAGE))}`];
 }
 
 /**

@@ -61,6 +61,9 @@
  *   Claude Code 的观感，那边的工具标题就是大写的；注册名不受影响，只是显示形态。
  *   行数统计**只在标题行出现一次**：结果卡片里原本那行 `Added N lines, removed M lines`
  *   已经删掉，同一份改动不再报两遍。
+ *   统计后面跟一条**红绿条**（用户 2026-10-30 定）：`• Edit <path> (+54 -7) [━━━━━━━━━━]`，
+ *   绿 `━` 占新增、红 `━` 占删除，固定 12 列（含括号）。它是 `(+N -M)` 的图形化读数，
+ *   窄终端里第一个被舍弃（数字才是精确信息），见 `tool-diff/title-row.ts` 的 `ratioBar`。
  *   结果已到但 `argsComplete` 恒为 false 的行（中断的行、恢复历史会话渲染出来的行）照样算
  *   `+N -M` —— 参数在会话日志里是完整的，否则历史区就彻底没有行数信息了。
  *
@@ -133,6 +136,7 @@ import {
 	TitleRow,
 	loadingSuffix,
 	pathPlaceholder,
+	ratioBar,
 	statsSuffix,
 	statusDot,
 	type TitleRowDeps,
@@ -1211,7 +1215,14 @@ const TITLE_ROW_DEPS: TitleRowDeps = {
 	indent: INDENT,
 };
 
-function titleRow(theme: Theme, tool: string, path: string, suffix: string, dot: ToolDotState): TitleRow {
+function titleRow(
+	theme: Theme,
+	tool: string,
+	path: string,
+	suffix: string,
+	dot: ToolDotState,
+	bar = "",
+): TitleRow {
 	return new TitleRow(
 		TITLE_ROW_DEPS,
 		theme,
@@ -1219,6 +1230,7 @@ function titleRow(theme: Theme, tool: string, path: string, suffix: string, dot:
 		theme.fg("toolTitle", theme.bold(tool)),
 		path,
 		suffix,
+		bar,
 	);
 }
 
@@ -1280,13 +1292,16 @@ export default function (pi: ExtensionAPI): void {
 			}
 			// 参数流结束（或结果已到）：熄灯，恢复完整形态（路径 + `+N -M`）。
 			stopBlink(state);
+			const stats = cachedStats(state, () => editStats(args));
 			return titleRow(
 				// 已算完的行一律显示真路径（哪怕是空）：`files` 只是「正在加载」的占位。
 				theme,
 				"Edit",
 				path,
-				statsSuffix(theme, cachedStats(state, () => editStats(args))),
+				statsSuffix(theme, stats),
 				dotState(context),
+				// 行尾红绿条（用户 2026-10-30 定）：`(+N -M)` 的图形化读数，固定 12 列。
+				ratioBar(theme, stats),
 			);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context) {
@@ -1349,7 +1364,8 @@ export default function (pi: ExtensionAPI): void {
 			stopBlink(state);
 			const content = String(args?.content ?? "");
 			const stats = cachedStats(state, () => diffStatsOf(state?.oldContent ?? "", content));
-			return titleRow(theme, "Write", path, statsSuffix(theme, stats), dotState(context));
+			// Write 恒为全新增（旧内容为空），条自然整段绿 —— 与它的 `(+N)` 一致。
+			return titleRow(theme, "Write", path, statsSuffix(theme, stats), dotState(context), ratioBar(theme, stats));
 		},
 		renderResult(result, { expanded, isPartial }, theme, context) {
 			// 结果一到就停表：否则一个已完成的块会继续闪到 5 分钟上限。

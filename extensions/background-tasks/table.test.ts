@@ -17,6 +17,7 @@ import {
 	MIN_COMMAND_WIDTH,
 	moreTasksHint,
 	renderTaskTable,
+	selectTableTasks,
 	type TaskTableRow,
 	type TaskTableTask,
 	clampText,
@@ -69,8 +70,8 @@ function taskOf(overrides: Partial<TaskTableTask> = {}): TaskTableTask {
 	};
 }
 
-function render(tasks: TaskTableTask[], width: number, maxRows?: number): string[] {
-	return renderTaskTable(tasks, { width, now: NOW, widthOf, maxRows }).map(plainRow);
+function render(tasks: TaskTableTask[], width: number, maxRows?: number, focusId?: string): string[] {
+	return renderTaskTable(tasks, { width, now: NOW, widthOf, maxRows, focusId }).map(plainRow);
 }
 
 describe("clampText：宽度口径与省略号", () => {
@@ -329,5 +330,187 @@ describe("renderTaskTable：长命令截断", () => {
 		const lines = render([taskOf({ command: "a\nb" })], 60);
 		const row = lines.find((line) => line.includes("bg_1"))!;
 		assert.ok(!row.includes("\n"), "表格行不能含换行");
+	});
+});
+
+// =============================================================================
+// 焦点任务：只列在跑的 + 当前这一个，并用 → 标出来（用户 2026-11-01 定）
+// =============================================================================
+
+describe("selectTableTasks：行集", () => {
+	it("没有 focusId 时原样全列（旧快照重放，不过滤不标记）", () => {
+		const tasks = [
+			taskOf({ id: "bg_1", status: "exited", exitCode: 0 }),
+			taskOf({ id: "bg_2", status: "running", endedAt: undefined, startedAt: NOW - 1_000 }),
+		];
+		const { rows, focus } = selectTableTasks(tasks);
+		assert.deepEqual(
+			rows.map((task) => task.id),
+			["bg_1", "bg_2"],
+			"still lists everything, oldest first",
+		);
+		assert.equal(focus, undefined, "无焦点任务");
+	});
+
+	it("有 focusId 时只留 running + 焦点任务本身", () => {
+		const tasks = [
+			taskOf({ id: "bg_1", status: "exited", exitCode: 0 }),
+			taskOf({ id: "bg_2", status: "running", endedAt: undefined }),
+			taskOf({ id: "bg_3", status: "killed", signal: "SIGTERM" }),
+			taskOf({ id: "bg_4", status: "running", endedAt: undefined, startedAt: NOW - 1_000 }),
+		];
+		// 焦点是一个在跑的任务：表里只有两个 running
+		assert.deepEqual(
+			selectTableTasks(tasks, "bg_4").rows.map((task) => task.id),
+			["bg_2", "bg_4"],
+			"已结束的 bg_1 / bg_3 不进表",
+		);
+		// 焦点是刚结束的那个：它在 running 之后补上，于是上下读是「在跑的一串 + 刚结束的那个」
+		const finished = selectTableTasks(tasks, "bg_3");
+		assert.deepEqual(
+			finished.rows.map((task) => task.id),
+			["bg_2", "bg_4", "bg_3"],
+			"刚结束的那个排在最后",
+		);
+		assert.equal(finished.focus?.id, "bg_3", "焦点能取到");
+	});
+
+	it("行序仍是最旧在上（同刻启动按 id 兜底）", () => {
+		const tasks = [
+			taskOf({ id: "bg_2", status: "running", endedAt: undefined, startedAt: NOW - 5_000 }),
+			taskOf({ id: "bg_1", status: "running", endedAt: undefined, startedAt: NOW - 5_000 }),
+		];
+		assert.deepEqual(
+			selectTableTasks(tasks, "bg_2").rows.map((task) => task.id),
+			["bg_1", "bg_2"],
+		);
+	});
+});
+
+describe("renderTaskTable：焦点标记 →", () => {
+	const running = (id: string, startedAt: number, command = "npm test") =>
+		taskOf({ id, command, status: "running", startedAt, endedAt: undefined, exitCode: undefined });
+
+	it("新建任务：只有它在跑时，表里就一行带 →", () => {
+		const lines = render([running("bg_1", NOW - 3_000, "sleep 3 && echo hello")], 60, undefined, "bg_1");
+		assert.equal(lines.length, 5, `顶框 / 表头 / 分隔 / 1 行 / 底框：${JSON.stringify(lines)}`);
+		assert.match(lines[3]!, /│\s+→ bg_1\s+│ sleep 3 && echo hello\s+│ running │ +3s │/, `焦点行：${JSON.stringify(lines[3])}`);
+		// 焦点就是唯一的内容行 → 上方没有别的行，不该多一条分隔线（否则像第二个表头）
+		assert.equal(lines.filter((line) => line.startsWith("├")).length, 1, `只该有表头分隔线：${JSON.stringify(lines)}`);
+	});
+
+	it("新建任务：已有在跑的任务时它们都列，只有新建的那个带 →，且上方多一条分隔线", () => {
+		const lines = render(
+			[
+				taskOf({ id: "bg_1", command: "npm run build", status: "exited", exitCode: 0 }),
+				running("bg_2", NOW - 9_000, "npm run build"),
+				running("bg_3", NOW - 1_000, "sleep 3 && echo hello"),
+			],
+			60,
+			undefined,
+			"bg_3",
+		);
+		const joined = lines.join("\n");
+		assert.ok(!joined.includes("bg_1"), `已结束的 bg_1 不该进表：${JSON.stringify(lines)}`);
+		assert.match(joined, /│\s+bg_2 │ npm run build\s+│ running │ +9s │/, `在跑的那行不带标记：${JSON.stringify(lines)}`);
+		assert.match(joined, /│ → bg_3 │ sleep 3 && echo hello\s+│ running │ +1s │/, `焦点行带标记：${JSON.stringify(lines)}`);
+		// 草图里的形态：在跑的一行 + 分隔线 + 焦点行
+		assert.equal(lines.filter((line) => line.startsWith("├")).length, 2, `表头分隔线 + 焦点分隔线：${JSON.stringify(lines)}`);
+		assert.equal(lines[lines.length - 2]!.includes("bg_3"), true, `焦点行紧贴底边框：${JSON.stringify(lines)}`);
+	});
+
+	it("结束任务：在跑的都列，刚结束的带 → 排在最后，其它已结束的不显示", () => {
+		const lines = render(
+			[
+				taskOf({ id: "bg_1", command: "old", status: "exited", startedAt: NOW - 90_000, endedAt: NOW - 80_000, exitCode: 0 }),
+				running("bg_2", NOW - 9_000, "npm run build"),
+				taskOf({ id: "bg_3", command: "echo done", status: "exited", startedAt: NOW - 5_000, endedAt: NOW - 1_000, exitCode: 0 }),
+				running("bg_4", NOW - 2_000, "sleep 3 && echo hello"),
+			],
+			60,
+			undefined,
+			"bg_3",
+		);
+		const joined = lines.join("\n");
+		assert.ok(!joined.includes(" old "), `旧终态任务不该进表：${JSON.stringify(lines)}`);
+		assert.match(joined, /│\s+bg_2 │ npm run build\s+│ running │ +9s │/);
+		assert.match(joined, /│\s+bg_4 │ sleep 3 && echo hello\s+│ running │ +2s │/);
+		assert.match(joined, /│ → bg_3 │ echo done\s+│ exit 0\s+│ +4s │/, `刚结束的那行带标记：${JSON.stringify(lines)}`);
+		// 顺序：在跑的在上、刚结束的在下
+		const order = ["bg_2", "bg_4", "bg_3"].map((id) => lines.findIndex((line) => line.includes(id)));
+		assert.deepEqual(order, [...order].sort((a, b) => a - b), `顺序应为 bg_2 / bg_4 / bg_3：${JSON.stringify(lines)}`);
+	});
+
+	it("全部已结束 + 焦点是其中一个时，表里只剩那一行", () => {
+		const lines = render(
+			[
+				taskOf({ id: "bg_1", status: "exited", exitCode: 0 }),
+				taskOf({ id: "bg_2", status: "killed", signal: "SIGTERM" }),
+			],
+			60,
+			undefined,
+			"bg_2",
+		);
+		assert.equal(lines.length, 5, `只剩一行任务：${JSON.stringify(lines)}`);
+		assert.match(lines[3]!, /│ → bg_2 /, `只剩焦点行：${JSON.stringify(lines[3])}`);
+	});
+
+	it("焦点 id 不在快照里时不加 gutter（每行不留白 2 列）", () => {
+		const lines = render([running("bg_1", NOW - 3_000)], 60, undefined, "bg_9");
+		assert.match(lines[3]!, /│ bg_1\s+│/, `无标记时 id 顶格：${JSON.stringify(lines[3])}`);
+		assert.equal(lines.filter((line) => line.startsWith("├")).length, 1, "不该有焦点分隔线");
+	});
+
+	it("标记占的宽度进 id 列：带 → 与不带 → 的行 id 左边缘对齐", () => {
+		const lines = render(
+			[running("bg_1", NOW - 9_000, "a"), running("bg_12", NOW - 1_000, "b")],
+			60,
+			undefined,
+			"bg_12",
+		);
+		const rows = lines.filter((line) => /bg_\d+/.test(line));
+		const offsets = rows.map((line) => line.indexOf("bg_"));
+		assert.equal(new Set(offsets).size, 1, `id 左边缘应对齐：${JSON.stringify(rows)}`);
+	});
+
+	it("焦点行永远留在表里（超出上限时它占最后一个槽位）", () => {
+		const runningTasks = Array.from({ length: 7 }, (_unused, index) =>
+			running(`bg_${index + 1}`, NOW - (20 - index) * 1_000, `cmd-${index + 1}`),
+		);
+		const focus = taskOf({ id: "bg_9", command: "just finished", status: "exited", startedAt: NOW - 500, endedAt: NOW - 100, exitCode: 0 });
+		const lines = render([...runningTasks, focus], 60, undefined, "bg_9");
+		const taskRows = lines.filter((line) => /bg_\d/.test(line));
+		assert.equal(taskRows.length, MAX_TABLE_ROWS, `仍是最多 5 行任务：${JSON.stringify(lines)}`);
+		assert.ok(lines.join("\n").includes("bg_9"), `焦点行不该被挤掉：${JSON.stringify(lines)}`);
+		assert.equal(lines[lines.length - 2]!.includes("bg_9"), true, `焦点行紧贴底边框：${JSON.stringify(lines)}`);
+		assert.match(lines.join("\n"), /…3 bg tasks earlier/, `被略掉的在跑任务仍要报数：${JSON.stringify(lines)}`);
+	});
+
+	it("有焦点时行宽仍严格一致（gutter 不会把表格拉歪）", () => {
+		const lines = render(
+			[running("bg_1", NOW - 9_000), taskOf({ id: "bg_2", status: "exited", exitCode: 0 })],
+			60,
+			undefined,
+			"bg_2",
+		);
+		assert.equal(new Set(lines.map((line) => widthOf(line))).size, 1, `各行等宽：${JSON.stringify(lines)}`);
+	});
+
+	it("表头 `id` 与任务行的 id 同列对齐（不因 gutter 左移两列，用户 2026-11-01 定）", () => {
+		const lines = render(
+			[running("bg_1", NOW - 9_000), running("bg_2", NOW - 2_000)],
+			60,
+			undefined,
+			"bg_2",
+		);
+		const header = lines.find((line) => line.includes(" id "))!;
+		const taskRows = lines.filter((line) => /bg_\d+/.test(line));
+		assert.ok(header && taskRows.length === 2);
+		// 各行的 id（表头是 `id`）落列相同：表头 `id` 的 i 就在 `bg_` 的 b 上方
+		const headerOffset = header.indexOf(" id ") + 1;
+		for (const row of taskRows) assert.equal(row.indexOf("bg_"), headerOffset, `表头与任务行 id 应同列：${JSON.stringify(lines)}`);
+		// 无焦点（旧快照）时不需要退：表头仍顶格
+		const plain_ = render([running("bg_1", NOW - 9_000)], 60);
+		assert.equal(plain_.find((line) => line.includes(" id "))!.indexOf(" id ") + 1, plain_.find((line) => line.includes("bg_1"))!.indexOf("bg_"));
 	});
 });

@@ -30,6 +30,7 @@ import {
 	TEMP_WRITE_ROOTS,
 	buildSeatbeltProfile,
 	boundaryFromEnv,
+	withExtraRoots,
 	classifyOutsidePaths,
 	componentCount,
 	dangerousReasonFor,
@@ -181,6 +182,28 @@ test("isSandboxEnabled：PI_SANDBOX=off 关闭；非 darwin 关闭", () => {
 test("boundaryFromEnv：从 PI_SANDBOX_EXTRA_WRITE 读额外路径", () => {
 	const b = boundaryFromEnv(CWD, { PI_SANDBOX_EXTRA_WRITE: "~/.pm2" });
 	assert.equal(isPathInWriteBoundary(`${HOME}/.pm2/x`, b), true);
+});
+
+test("withExtraRoots：没东西加时返回原对象（profile 逐字节不变）", () => {
+	const b = boundaryFromEnv(CWD, {});
+	assert.equal(withExtraRoots(b, []), b, "空数组必须原样返回，不能造新对象");
+	assert.deepEqual(writableRoots(b), writableRoots(boundaryFromEnv(CWD, {})), "可删根列表不变");
+});
+
+test("withExtraRoots：追加一个根并去重，不碰原有根", () => {
+	const b = boundaryFromEnv(CWD, { PI_SANDBOX_EXTRA_WRITE: "~/.pm2" });
+	const before = writableRoots(b);
+	const gitDir = `${CWD}/.git`;
+	const withGit = withExtraRoots(b, [gitDir, gitDir]);
+
+	assert.equal(isPathInWriteBoundary(`${gitDir}/index.lock`, withGit), true, "追加的根要在边界里");
+	assert.equal(isPathInWriteBoundary(`${HOME}/.pm2/x`, withGit), true, "原有额外根不能丢");
+	assert.equal(withGit.extraWrites.filter((p) => p === gitDir).length, 1, "重复传入只留一个");
+	for (const root of before) {
+		assert.ok(writableRoots(withGit).some((r) => r === root), `原有可删根必须在：${root}`);
+	}
+	// 原对象不被就地修改（边界可能被别处共享）
+	assert.equal(b.extraWrites.includes(gitDir), false, "不能就地改原 boundary");
 });
 
 test("ESCALATION_TITLE 是固定文案", () => {

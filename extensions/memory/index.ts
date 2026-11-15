@@ -30,6 +30,11 @@ import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 
 import { buildMemoryContext } from "./context.ts";
 import {
+	buildRecallPrompt,
+	parseRecallResponse,
+	renderRecallBlock,
+} from "./recall.ts";
+import {
 	BODY_INDENT,
 	GUTTER_WIDTH,
 	PREVIEW_MAX_LINES,
@@ -60,6 +65,20 @@ import {
 
 const SECTION_NAME = "memory";
 const SEARCH_SNIPPET_CHARS = 240;
+/** 召回选择器的超时（毫秒）；超时/失败一律当作“不召回”，绝不拖慢回合。 */
+const RECALL_TIMEOUT_MS = 3000;
+
+/** 选择器读回答文本的正则：只取 assistant 的 text 内容。 */
+function assistantText(message: { content?: unknown }): string {
+	const blocks = Array.isArray(message.content) ? message.content : [];
+	return blocks
+		.map((block) => {
+			const typed = block as { type?: unknown; text?: unknown };
+			return typed?.type === "text" && typeof typed.text === "string" ? typed.text : "";
+		})
+		.join("\n")
+		.trim();
+}
 
 function isDisabled(dir: string): boolean {
 	try {
@@ -92,9 +111,14 @@ function writeFileAtomic(filePath: string, content: string): void {
 	fs.renameSync(tmp, filePath);
 }
 
-/** 从全部正文文件重建索引；内容没变不落盘（保持 mtime / 缓存稳定）。 */
+/**
+ * 从全部正文文件重建索引；内容没变不落盘（保持 mtime / 缓存稳定）。
+ *
+ * 排序固定为 `modified` 降序（与 CC 同口径）：索引超限时丢的是**最旧**的那条。
+ * 写入磁盘的 `MEMORY.md` 与注入用的索引必须同序，否则两边看到的条目集合会不一致。
+ */
 function rebuildIndex(dir: string): { droppedCount: number; totalCount: number } {
-	const entries = loadMemories(dir);
+	const entries = loadMemories(dir, "modified");
 	const index = buildIndex(entries);
 	const indexPath = path.join(dir, INDEX_FILENAME);
 	let current = "";
@@ -282,9 +306,48 @@ export default function memory(pi: ExtensionAPI): void {
 		await withFileMutationQueue(path.join(dir, INDEX_FILENAME), async () => {
 			rebuildIndex(dir);
 		});
-		const context = buildMemoryContext(loadMemories(dir));
+		// 与 CC 同序：`modified` 降序（最新在前）⇒ 超限时丢的是**最旧**的，最新的一定保住。
+		const entries = loadMemories(dir, "modified");
+		const context = buildMemoryContext(entries);
 		if (context.text === undefined) return;
 		event.systemPromptOptions.sections[SECTION_NAME] = context.text;
+
+		// --- 召回：仅当索引装不下（droppedCount > 0）且本回合由用户消息发起 ---
+		if (context.droppedCount === 0 || event.messageType !== "user" || !event.prompt) return;
+		// buildMemoryContext 内部不暴露 keptNames，这里重算一次索引拿它（纯计算，不读盘）
+		const loaded = buildIndex(entries).keptNames;
+		const prompt = buildRecallPrompt(entries, event.prompt, loaded);
+		if (prompt === undefined) return;
+		const model = ctx.model;
+		if (!model) return;
+		// 只能传 options.signal（streamSimple(model, context, options)）；ctx.signal 到 before_agent_start
+		// 时可能还没建好，用自己的超时兜底。
+		const timeout = AbortSignal.timeout(RECALL_TIMEOUT_MS);
+		try {
+			const response = await ctx.modelRegistry
+				.streamSimple(
+					model,
+					{
+						system: prompt.system,
+						messages: [{ role: "user", content: [{ type: "text", text: prompt.user }] }],
+					},
+					{ signal: timeout },
+				)
+				.result();
+			const names = parseRecallResponse(
+				assistantText(response),
+				entries.map((entry) => entry.name),
+			);
+			if (names.length === 0) return;
+			const selected = names
+				.map((name) => entries.find((entry) => entry.name === name))
+				.filter((entry): entry is MemoryEntry => entry !== undefined);
+			const block = renderRecallBlock(selected);
+			if (block === "") return;
+			event.systemPromptOptions.sections[SECTION_NAME] = [context.text, "", block].join("\n");
+		} catch {
+			// 超时 / 鉴权 / 解析任何失败都降级为不召回
+		}
 	});
 
 	// --- memory_write：写正文 + 机械重建索引 ---

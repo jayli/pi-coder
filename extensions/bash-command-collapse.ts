@@ -394,6 +394,7 @@ import { colorOpsFrom, type ColorOps, themeVarAnsi } from "./theme-extra/colors.
 import {
 	ESCALATION_TITLE,
 	boundaryFromEnv,
+	withExtraRoots,
 	buildSeatbeltProfile,
 	classifyOutsidePaths,
 	extractDeniedPaths,
@@ -408,6 +409,7 @@ import {
 	type PathEnv,
 	type WriteBoundary,
 } from "./bash-command-collapse/sandbox.ts";
+import { gitMetaWriteRoots } from "./bash-command-collapse/git-meta.ts";
 import { getAllowlistStore, getSessionScopes, type AllowlistStore } from "./bash-command-collapse/allowlist.ts";
 import { getSandboxMode } from "./bash-command-collapse/sandbox-mode.ts";
 import { abbreviateCommandPaths, pathAbbrevThreshold } from "./bash-command-collapse/abbrev-path.ts";
@@ -1859,7 +1861,10 @@ export default function (pi: ExtensionAPI) {
 				return base.execute(toolCallId, nextParams, signal, runOnUpdate, ctx);
 			}
 
-			const boundary = boundaryFromEnv(ctx?.cwd ?? process.cwd());
+			// 会话 cwd 在 linked worktree 里时，主仓的 `.git` 在 cwd 之外；`git add` / `git commit`
+			// 要写 `index.lock` 再 rename，而 rename 按源路径计 unlink ⇒ 不加这个根就「进得去、提交不了」。
+			// 主仓根会话下 `gitMetaWriteRoots()` 返回空数组，`withExtraRoots` 原样返回 ⇒ profile 逐字节不变。
+			const boundary = withExtraRoots(boundaryFromEnv(ctx?.cwd ?? process.cwd()), gitMetaWriteRoots(ctx?.cwd ?? process.cwd()));
 			// profile 带上持久白名单 + 会话豁免：已授权的目录在命令执行前就进了放行名单，
 			// 删除在沙箱内直接成功，不弹框也不重跑。
 			const extraRoots = [...allowlist().roots(), ...sessionScopes.roots()];

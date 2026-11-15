@@ -1091,3 +1091,19 @@ export function isSandboxEnabled(env: NodeJS.ProcessEnv = process.env, platform 
 export function boundaryFromEnv(cwd: string, env: NodeJS.ProcessEnv = process.env): WriteBoundary {
 	return makeBoundary(cwd, parseExtraWrites(env.PI_SANDBOX_EXTRA_WRITE, cwd));
 }
+
+/**
+ * 在已有边界上追加可删根（去重）。
+ *
+ * 给 `gitMetaWriteRoots()` 这类“执行期才知道要不要加”的来源用：调用方传原 boundary，
+ * 没东西加时**原对象原样返回** —— 主仓根会话下 profile 因此逐字节不变。
+ */
+export function withExtraRoots(boundary: WriteBoundary, extra: readonly string[]): WriteBoundary {
+	if (extra.length === 0) return boundary;
+	const merged = [...boundary.extraWrites];
+	for (const root of extra) {
+		const resolved = resolveAgainst(root, boundary.cwd);
+		if (!merged.includes(resolved)) merged.push(resolved);
+	}
+	return { ...boundary, extraWrites: merged };
+}

@@ -41,7 +41,6 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -91,7 +90,24 @@ export type Status =
 	| { state: "not-found"; searched: string }
 	| { state: "ambiguous"; file: string; relative: string; hits: number };
 
-export const BACKUP_PATH = path.join(os.homedir(), ".pi", "agent", "pi-tui-image-fix.bak");
+/**
+ * 备份路径：**与被改写的 chunk 同目录**（`<chunk>.imagefix.bak`），不再是 `~/.pi/agent/` 下的
+ * 单一全局文件。
+ *
+ * 为什么必须跟着 chunk 走：chunk 名带内容哈希，pi 一升级就换名（实测 1.4.0 的
+ * `chunk-BSS6T6KQ.js` → 1.5.0 的 `chunk-4EYXVSA5.js`，字节数与相对 import 全变）。全局备份
+ * 跨版本存活，于是升级后它装的是**上一个版本**的字节：`restorePatch` 会把 1.4.0 的 chunk 写进
+ * 1.5.0 的安装（相对 import 指向已不存在的 chunk ⇒ 整个 TUI 加载失败），测试拿它当「上游原始
+ * 字节」也同样错（2026-11-03 实测：两个真实安装用例 `ERR_MODULE_NOT_FOUND chunk-BSS6T6KQ.js`）。
+ *
+ * 放在 chunk 旁边就天然版本绑定：升级后新目录里没有备份 ⇒ `restorePatch` 报 no-backup 而不是
+ * 写进外来字节，`applyPatch` 则从**新** chunk 重新备份。旧版本目录里那份随该版本一起被 pnpm 清掉。
+ *
+ * 后缀刻意不是 `.js`：`listChunks` 只收 `.js`，备份不会被当成 chunk 扫进锚点定位。
+ */
+export function backupPathFor(chunkFile: string): string {
+	return `${chunkFile}.imagefix.bak`;
+}
 
 /**
  * 从正在运行的入口脚本定位 pi 的 bundle 目录。
@@ -243,7 +259,7 @@ export function applyPatch(
 	}
 
 	// 只在第一次备份（保留上游原始字节；重复 apply 不得用已打补丁的内容覆盖备份）。
-	const backup = options.backupPath ?? BACKUP_PATH;
+	const backup = options.backupPath ?? backupPathFor(current.file);
 	if (!fs.existsSync(backup)) {
 		fs.mkdirSync(path.dirname(backup), { recursive: true });
 		fs.writeFileSync(backup, original);
@@ -313,21 +329,56 @@ export function verifyPatch(original: string, patched: string): boolean {
 export type RestoreResult =
 	| { ok: true; restored: true; file: string }
 	| { ok: true; restored: false; reason: "no-backup" }
-	| { ok: false; reason: "not-found"; detail: string };
+	| { ok: false; reason: "not-found"; detail: string }
+	| { ok: false; reason: "backup-mismatch"; detail: string }
+	| { ok: false; reason: "unrewrite-failed"; detail: string };
 
-/** 用备份恢复上游原始字节。备份不存在时什么也不做。 */
+/**
+ * 恢复上游原始字节。两个来源，按顺序试：
+ *
+ *   1. **同目录备份**（`applyPatch` 写的）。落盘前有一道闸：备份必须能被 `rewrite` 改写（即它
+ *      确实含原始锚点）。挡住的是「备份来自另一个 pi 版本」这种形状 —— 写进去会让 chunk 的
+ *      相对 import 指向不存在的文件，整个 TUI 起不来。
+ *   2. **从当前补丁态逆运算**（`unrewrite`）。这一条是必需的：备份改成跟 chunk 同目录之后，
+ *      「已打补丁但旁边没备份」成了最常见的形状（升级前打的那份补丁、以及升级后由扩展自愈
+ *      重新打的那份都是），只认备份文件会让 `--restore` 直接失效。逆运算不依赖任何外部状态。
+ *
+ * 两者都拿不到（未打补丁且无备份）时是 no-op。
+ */
 export function restorePatch(
 	options: { bundleDir?: string; backupPath?: string } = {},
 ): RestoreResult {
-	const backup = options.backupPath ?? BACKUP_PATH;
-	if (!fs.existsSync(backup)) return { ok: true, restored: false, reason: "no-backup" };
 	const dir = options.bundleDir ?? findBundleDir();
 	if (!dir) return { ok: false, reason: "not-found", detail: "定位不到 dist/bundle" };
 	const current = status(dir);
 	const file =
 		current.state === "patched" || current.state === "unpatched" ? current.file : undefined;
 	if (!file) return { ok: false, reason: "not-found", detail: "找不到承载守卫的 chunk，版本结构可能已变" };
-	const original = fs.readFileSync(backup, "utf8");
+
+	const backup = options.backupPath ?? backupPathFor(file);
+	let original: string | undefined;
+	if (fs.existsSync(backup)) {
+		original = fs.readFileSync(backup, "utf8");
+		if (rewrite(original) === undefined) {
+			return {
+				ok: false,
+				reason: "backup-mismatch",
+				detail: `备份 ${path.basename(backup)} 里找不到补丁锚点（可能来自另一个 pi 版本），拒绝写入`,
+			};
+		}
+	} else if (current.state === "patched") {
+		original = unrewrite(fs.readFileSync(file, "utf8"));
+		if (original === undefined) {
+			return {
+				ok: false,
+				reason: "unrewrite-failed",
+				detail: `${path.basename(file)} 是补丁态但逆运算对不上（补丁形状可能已变），拒绝写入`,
+			};
+		}
+	} else {
+		return { ok: true, restored: false, reason: "no-backup" };
+	}
+
 	const tmp = `${file}.imagefix-${process.pid}.tmp.js`;
 	fs.writeFileSync(tmp, original);
 	try {
@@ -338,6 +389,34 @@ export function restorePatch(
 	}
 	cleanupStaleTemps(file);
 	return { ok: true, restored: true, file };
+}
+
+/**
+ * `rewrite` 的逆运算：从**已打补丁**的源码还原上游原始字节。
+ *
+ * 为什么需要它：真实安装通常已经是打过补丁的状态，而回归测试要拿「上游原始字节」去验
+ * `rewrite` 与真 `TuiMainScreen` 的行为。以前靠全局备份文件取，但备份跨 pi 版本存活 ⇒ 升级后
+ * 它是上一个版本的字节（见 `backupPathFor` 的说明），测试因此 `ERR_MODULE_NOT_FOUND`。
+ * 逆运算只依赖当前 chunk 自己，任何版本都成立，且可自检：`rewrite(unrewrite(x)) === x`。
+ *
+ * 改写是纯拼接（`前缀 + PATCHED_GUARD + body + SCROLL_BRANCH + 后缀`），所以逆运算就是把两个
+ * 常量换回去。任一步对不上就返回 `undefined`（宁可不还原，也不产出半份源码）。
+ */
+export function unrewrite(patched: string): string | undefined {
+	const at = patched.indexOf(PATCHED_GUARD);
+	if (at === -1) return undefined;
+	if (patched.indexOf(PATCHED_GUARD, at + PATCHED_GUARD.length) !== -1) return undefined;
+	const bodyStart = at + PATCHED_GUARD.length;
+	const scrollAt = patched.indexOf(SCROLL_BRANCH, bodyStart);
+	if (scrollAt === -1) return undefined;
+	const body = patched.slice(bodyStart, scrollAt);
+	if (!body.endsWith(ANCHOR_TAIL_EXACT)) return undefined;
+	return (
+		patched.slice(0, at) +
+		ANCHOR_HEAD_EXACT +
+		body +
+		patched.slice(scrollAt + SCROLL_BRANCH.length)
+	);
 }
 
 /** 供 CLI / 扩展用的单行描述。 */

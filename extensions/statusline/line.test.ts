@@ -113,25 +113,25 @@ describe("formatMainLine", () => {
 	it("renders the documented line inside a repo", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(0), gitOf("main"), stateOf({ diffStat: { added: 0, deleted: 0 } })),
-			`${DOC} | \u15cc main | (+0,-0)`,
+			`${DOC} | \u15cc main (+0 -0)`,
 		);
 	});
 
 	it("shows real diff counts", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(), gitOf("main"), stateOf({ diffStat: { added: 12, deleted: 3 } })),
-			`${DOC} | \u15cc main | (+12,-3)`,
+			`${DOC} | \u15cc main (+12 -3)`,
 		);
 	});
 
 	it("shows zeros before the first git read lands", () => {
-		assert.equal(formatMainLine(plain, sourceOf(), gitOf("main"), stateOf()), `${DOC} | \u15cc main | (+0,-0)`);
+		assert.equal(formatMainLine(plain, sourceOf(), gitOf("main"), stateOf()), `${DOC} | \u15cc main (+0 -0)`);
 	});
 
-	it("replaces both git segments outside a repo", () => {
+	it("shows a single no-git segment outside a repo", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(), gitOf(null), stateOf({ diffStat: { added: 9, deleted: 9 } })),
-			`${DOC} | \u15cc no git | (no git)`,
+			`${DOC} | \u15cc no git`,
 		);
 	});
 
@@ -142,7 +142,7 @@ describe("formatMainLine", () => {
 	it("appends thinking while streaming and the tool name instead once a tool runs", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(), gitOf("main"), stateOf({ streaming: true })),
-			`${DOC} | \u15cc main | (+0,-0) | thinking`,
+			`${DOC} | \u15cc main (+0 -0) | thinking`,
 		);
 		assert.equal(
 			formatMainLine(
@@ -151,7 +151,7 @@ describe("formatMainLine", () => {
 				gitOf("main"),
 				stateOf({ streaming: true, activeTools: new Map([["bash", 1]]) }),
 			),
-			`${DOC} | \u15cc main | (+0,-0) | bash`,
+			`${DOC} | \u15cc main (+0 -0) | bash`,
 		);
 	});
 
@@ -170,14 +170,14 @@ describe("formatMainLine", () => {
 	it("questions the context when usage is unknown", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(null, { id: "mystery" }), gitOf("main"), stateOf()),
-			"\u{1f17c} mystery/xhigh | Ctx ? | \u15cc main | (+0,-0)",
+			"\u{1f17c} mystery/xhigh | Ctx ? | \u15cc main (+0 -0)",
 		);
 	});
 
 	it("survives a missing model", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(null, null), gitOf(null), stateOf()),
-			"\u{1f17c} no-model/xhigh | Ctx ? | \u15cc no git | (no git)",
+			"\u{1f17c} no-model/xhigh | Ctx ? | \u15cc no git",
 		);
 	});
 
@@ -218,7 +218,7 @@ describe("formatMainLine", () => {
 				gitOf("main"),
 				stateOf({ diffStat: { added: 0, deleted: 0 } }),
 			),
-			`\u{1f17c} qwen3.8-flash/xhigh/1M | Ctx 0.0% | \u15cc main | (+0,-0)`,
+			`\u{1f17c} qwen3.8-flash/xhigh/1M | Ctx 0.0% | \u15cc main (+0 -0)`,
 		);
 	});
 
@@ -270,14 +270,14 @@ describe("formatMainLine", () => {
 				throw new Error("stale context");
 			},
 		};
-		assert.equal(formatMainLine(plain, stale, gitOf("main"), stateOf()), "\u{1f17c} no-model | Ctx ? | \u15cc main | (+0,-0)");
+		assert.equal(formatMainLine(plain, stale, gitOf("main"), stateOf()), "\u{1f17c} no-model | Ctx ? | \u15cc main (+0 -0)");
 	});
 
 	it("paints labels and separators dim, model / branch / percent by role", () => {
 		assert.equal(
 			formatMainLine(painted, sourceOf(0), gitOf("main"), stateOf({ diffStat: { added: 1, deleted: 2 } })),
 			"dim(\u{1f17c}) accent(qwen3.8-flash)dim(/)mdCode(xhigh)dim( | )dim(Ctx) success(0.0%)dim( | )" +
-				"dim(\u15cc) accent(main)dim( | )dim(()success(+1)dim(,)error(-2)dim())",
+				"dim(\u15cc) accent(main) dim(()success(+1)dim( )error(-2)dim())",
 		);
 	});
 
@@ -311,14 +311,14 @@ describe("formatMainLine", () => {
 		it("shows reporting in the state segment while the voice pipeline runs", () => {
 			assert.equal(
 				formatMainLine(plain, sourceOf(), gitOf("main", reporting()), stateOf()),
-				`${DOC} | \u15cc main | (+0,-0) | ${REPORTING_LABEL}`,
+				`${DOC} | \u15cc main (+0 -0) | ${REPORTING_LABEL}`,
 			);
 		});
 
 		it("is gone once the voice extension clears it", () => {
 			assert.equal(
 				formatMainLine(plain, sourceOf(), gitOf("main"), stateOf({ streaming: true })),
-				`${DOC} | \u15cc main | (+0,-0) | thinking`,
+				`${DOC} | \u15cc main (+0 -0) | thinking`,
 			);
 		});
 
@@ -492,7 +492,7 @@ describe("composeFooterLines", () => {
 			assert.ok(!line.startsWith("  "), JSON.stringify(line));
 			assert.equal(line.includes("\n"), false);
 		}
-		assert.ok(lines[0]?.includes(`${DOC} | \u15cc main | (+0,-0)`), lines[0]);
+		assert.ok(lines[0]?.includes(`${DOC} | \u15cc main (+0 -0)`), lines[0]);
 		assert.equal(lines[1], " 📁 /tmp/repo");
 	});
 
@@ -584,7 +584,7 @@ describe("composeFooterLines — background-task dock row", () => {
 
 	it("leaves the footer exactly as before when no background task exists", () => {
 		const rendered = lines(new Map([["cwd", " 📁 /tmp/repo"]]));
-		assert.deepEqual(rendered, [` ${DOC} | ᗌ main | (+0,-0)`, " 📁 /tmp/repo"]);
+		assert.deepEqual(rendered, [` ${DOC} | ᗌ main (+0 -0)`, " 📁 /tmp/repo"]);
 	});
 
 	it("truncates only the dock row's tail, never its id / status / elapsed", () => {

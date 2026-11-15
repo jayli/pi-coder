@@ -15,11 +15,15 @@ import {
 	BLINK_MARKER,
 	DOT_MARKER,
 	ELLIPSIS,
+	MIN_PATH_COLS_WITH_BAR,
 	PLACEHOLDER_PATH,
+	RATIO_BAR_CELL,
+	RATIO_BAR_WIDTH,
 	TitleRow,
 	formatCount,
 	loadingSuffix,
 	pathPlaceholder,
+	ratioBar,
 	shortenPath,
 	statsSuffix,
 	statusDot,
@@ -297,6 +301,110 @@ describe("statsSuffix", () => {
 	});
 });
 
+describe("ratioBar: 行尾红绿条（用户 2026-10-30 定）", () => {
+	/** 记录 fg 调用的主题，用来断言着色 token。 */
+	function recorder(): { theme: TitleTheme; calls: Array<[string, string]> } {
+		const calls: Array<[string, string]> = [];
+		return {
+			calls,
+			theme: {
+				fg: (color, text) => {
+					calls.push([color, text]);
+					return text;
+				},
+			},
+		};
+	}
+
+	/** 按颜色拆格：两侧共用 `━`，所以只能靠 fg 槽区分。 */
+	function splitByColor(stats: { added: number; removed: number }): { green: number; red: number } {
+		const calls: Array<[string, string]> = [];
+		const theme: TitleTheme = {
+			fg: (color, text) => {
+				calls.push([color, text]);
+				return text;
+			},
+		};
+		const bar = ratioBar(theme, stats);
+		assert.ok(bar.startsWith("[") && bar.endsWith("]"), `条必须带括号：${JSON.stringify(bar)}`);
+		const count = (slot: string): number =>
+			calls.filter(([name]) => name === slot).reduce((sum, [, text]) => sum + text.length, 0);
+		return { green: count("success"), red: count("error") };
+	}
+
+	it("is always RATIO_BAR_WIDTH columns wide, brackets included", () => {
+		assert.equal(RATIO_BAR_WIDTH, 12);
+		for (const stats of [
+			{ added: 1, removed: 1 },
+			{ added: 54, removed: 7 },
+			{ added: 0, removed: 5 },
+			{ added: 999, removed: 0 },
+			{ added: 100_000, removed: 12 },
+		]) {
+			const bar = ratioBar(plainTheme, stats);
+			assert.equal(widthOf(bar), RATIO_BAR_WIDTH, `${JSON.stringify(stats)} 的条宽度：${JSON.stringify(bar)}`);
+			assert.equal(bar.length, RATIO_BAR_WIDTH, "括号与格子都是 1 列，字符数应等宽");
+		}
+	});
+
+	it("splits evenly for a 1:1 change", () => {
+		assert.deepEqual(splitByColor({ added: 5, removed: 5 }), { green: 5, red: 5 });
+	});
+
+	it("follows the added share, rounded", () => {
+		// 54 / 61 ≈ 0.885 → 9 格绿，1 格红
+		assert.deepEqual(splitByColor({ added: 54, removed: 7 }), { green: 9, red: 1 });
+		// 9 / 10 = 0.9 → 9 格绿
+		assert.deepEqual(splitByColor({ added: 9, removed: 1 }), { green: 9, red: 1 });
+	});
+
+	it("gives a non-zero side at least one cell (1:99 must not look like a pure delete)", () => {
+		const tiny = splitByColor({ added: 1, removed: 99 });
+		assert.equal(tiny.green, 1, "新增再少也要占一格");
+		assert.equal(tiny.red, 9);
+
+		const mostlyGreen = splitByColor({ added: 99, removed: 1 });
+		assert.equal(mostlyGreen.red, 1, "删除再少也要占一格");
+		assert.equal(mostlyGreen.green, 9);
+	});
+
+	it("gives the whole bar to the only non-zero side", () => {
+		assert.deepEqual(splitByColor({ added: 12, removed: 0 }), { green: 10, red: 0 });
+		assert.deepEqual(splitByColor({ added: 0, removed: 12 }), { green: 0, red: 10 });
+	});
+
+	it("keeps the ratio when the counts are abbreviated in the numbers beside it", () => {
+		// 数字缩成 `+10k -11.1k`，条按真实比例（不是缩略后的值）算
+		assert.deepEqual(splitByColor({ added: 10_043, removed: 11_133 }), { green: 5, red: 5 });
+	});
+
+	it("paints green / red with the statusline tokens and the brackets dim", () => {
+		const { theme, calls } = recorder();
+		assert.equal(ratioBar(theme, { added: 6, removed: 4 }), `[${RATIO_BAR_CELL.repeat(6)}${RATIO_BAR_CELL.repeat(4)}]`);
+		assert.deepEqual(calls, [
+			["success", RATIO_BAR_CELL.repeat(6)],
+			["error", RATIO_BAR_CELL.repeat(4)],
+			["dim", "["],
+			["dim", "]"],
+		]);
+	});
+
+	it("skips the empty side instead of emitting an empty colour run", () => {
+		const { theme, calls } = recorder();
+		ratioBar(theme, { added: 3, removed: 0 });
+		assert.deepEqual(calls.map(([slot]) => slot), ["success", "dim", "dim"]);
+	});
+
+	it("returns nothing when there is nothing to report", () => {
+		assert.equal(ratioBar(plainTheme, undefined), "");
+		assert.equal(ratioBar(plainTheme, { added: 0, removed: 0 }), "");
+		// 防御：非有限值 / 负数被当成 0
+		assert.equal(ratioBar(plainTheme, { added: Number.NaN, removed: 0 }), "");
+		assert.equal(ratioBar(plainTheme, { added: -5, removed: 0 }), "");
+		assert.deepEqual(splitByColor({ added: Number.POSITIVE_INFINITY, removed: 4 }), { green: 0, red: 10 });
+	});
+});
+
 describe("shortenPath", () => {
 	it("shortens the home prefix at a path boundary only", () => {
 		assert.equal(shortenPath("/Users/me/work/index.ts", "/Users/me"), "~/work/index.ts");
@@ -328,5 +436,87 @@ describe("truncateStartToWidth", () => {
 
 	it("measures CJK characters as two columns", () => {
 		assert.equal(truncateStartToWidth("路径文件名", 5, widthOf), "…件名");
+	});
+});
+
+describe("TitleRow: 红绿条的位置与取舍", () => {
+	const stats = { added: 54, removed: 7 };
+
+	/** 带完整尾部与条的一条标题行。 */
+	function barTitle(path: string, width: number, rowDeps: TitleRowDeps = deps()): string {
+		return (
+			new TitleRow(
+				rowDeps,
+				plainTheme,
+				DOT_MARKER,
+				"Edit",
+				path,
+				statsSuffix(plainTheme, stats),
+				ratioBar(plainTheme, stats),
+			).render(width)[0] ?? ""
+		);
+	}
+
+	it("sits after the counts, separated by one space", () => {
+		const line = barTitle("src/core/game.js", 80);
+		assert.equal(line, ` ${DOT_MARKER} Edit src/core/game.js (+54 -7) [${RATIO_BAR_CELL.repeat(9)}${RATIO_BAR_CELL}]`);
+		assert.ok(line.endsWith("]"), line);
+	});
+
+	it("takes its 13 columns out of the path budget (not out of the line width)", () => {
+		const line = barTitle(LONG_PATH, 90);
+		assert.ok(widthOf(line) <= 90, `不得超宽：${widthOf(line)}`);
+		assert.ok(line.endsWith("]"), `宽终端里条应被完整画出：${JSON.stringify(line)}`);
+		// 同时带条的版本路径更短 —— 预算真的从路径里扣了，不是靠溢出终端
+		const withoutBar = new TitleRow(deps(), plainTheme, DOT_MARKER, "Edit", LONG_PATH, statsSuffix(plainTheme, stats)).render(90)[0] ?? "";
+		assert.ok(widthOf(withoutBar) <= 90);
+		// 两条行都顶满 90 列，所以比「除首尾之外剩下的路径区」而不是整行长度
+		const pathColsOf = (out: string, hasBar: boolean): number =>
+			widthOf(out) - widthOf(` ${DOT_MARKER} Edit `) - widthOf(statsSuffix(plainTheme, stats)) - (hasBar ? 1 + RATIO_BAR_WIDTH : 0);
+		assert.equal(
+			pathColsOf(line, true) + 1 + RATIO_BAR_WIDTH,
+			pathColsOf(withoutBar, false),
+			`条的 13 列应原封不动地从路径预算里扣：${pathColsOf(line, true)} + 13 !== ${pathColsOf(withoutBar, false)}`,
+		);
+	});
+
+	it("is dropped before the path gets squeezed (numbers are the precise reading)", () => {
+		// 刚好装不下「条 + 足够长的路径」的宽度
+		for (let width = 24; width <= 60; width += 1) {
+			const line = barTitle(LONG_PATH, width);
+			assert.ok(widthOf(line) <= width, `${width}: ${JSON.stringify(line)}`);
+			const hasBar = line.endsWith("]");
+			const pathCols = widthOf(line) - widthOf(` ${DOT_MARKER} Edit `) - widthOf(statsSuffix(plainTheme, stats)) - (hasBar ? 1 + RATIO_BAR_WIDTH : 0);
+			if (hasBar) assert.ok(pathCols >= MIN_PATH_COLS_WITH_BAR, `${width}: 画条时路径应留够 ${MIN_PATH_COLS_WITH_BAR} 列，实得 ${pathCols}`);
+		}
+	});
+
+	it("never widens the line across terminal widths", () => {
+		for (let width = 20; width <= 120; width += 1) {
+			const line = barTitle(LONG_PATH, width);
+			assert.ok(widthOf(line) <= width, `${width}: ${JSON.stringify(line)}`);
+		}
+	});
+
+	it("is omitted while loading (no stats yet) and when nothing changed", () => {
+		const loading = new TitleRow(deps(), plainTheme, DOT_MARKER, "Edit", PLACEHOLDER_PATH, loadingSuffix(plainTheme, true)).render(80)[0] ?? "";
+		assert.equal(loading, ` ${DOT_MARKER} Edit files ${BLINK_MARKER}`);
+
+		const unchanged = new TitleRow(
+			deps(),
+			plainTheme,
+			DOT_MARKER,
+			"Edit",
+			"src/a.ts",
+			statsSuffix(plainTheme, { added: 0, removed: 0 }),
+			ratioBar(plainTheme, { added: 0, removed: 0 }),
+		).render(80)[0] ?? "";
+		assert.equal(unchanged, ` ${DOT_MARKER} Edit src/a.ts`);
+	});
+
+	it("is skipped in the whole-line fallback (a half-drawn bar would lie)", () => {
+		const line = barTitle(LONG_PATH, 12);
+		assert.equal(line.includes("["), false, `极窄宽度下不应画半条：${JSON.stringify(line)}`);
+		assert.ok(widthOf(line) <= 12, line);
 	});
 });

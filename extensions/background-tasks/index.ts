@@ -210,8 +210,15 @@ function buildNotification(task: BackgroundTask, now: number, extraLines: readon
  * 用户 2026-10-16 选「快照而非实时视图」：渲染器只读这份，不读注册表，所以历史块永不重绘。
  * `tableNow` 是算时长用的时刻（已结束任务用 `endedAt`）。表格用不到的字段（日志路径 /
  * worktree）不进快照 —— 它们是给模型读的，不是给渲染器读的。
+ *
+ * `focusId` 是**这块消息对应的那个任务**（用户 2026-11-01 定）：渲染器据此只列在跑的 +
+ * 它自己，并在它的 `id` 前加 `→ `。
  */
-function taskSnapshotDetails(registry: Registry, now: number): { tasks: Array<Record<string, unknown>>; tableNow: number } {
+function taskSnapshotDetails(
+	registry: Registry,
+	now: number,
+	focusId?: string,
+): { tasks: Array<Record<string, unknown>>; tableNow: number; focusId?: string } {
 	return {
 		tasks: registry.listTasks().map((entry) => ({
 			id: entry.id,
@@ -223,6 +230,7 @@ function taskSnapshotDetails(registry: Registry, now: number): { tasks: Array<Re
 			signal: entry.signal,
 		})),
 		tableNow: now,
+		...(focusId !== undefined ? { focusId } : {}),
 	};
 }
 
@@ -306,12 +314,15 @@ function bgResultText(result: BgToolResultLike): string {
  * 这份快照是**渲染时刻冻结的内容**（用户 2026-10-16 选「快照而非实时视图」）—— 历史块
  * 不随任务状态变化重绘，实时进度由 statusline 的 dock 行负责。
  */
-function taskSnapshot(details: unknown): { tasks: ReadonlyArray<Record<string, unknown>>; now: number } | undefined {
+function taskSnapshot(
+	details: unknown,
+): { tasks: ReadonlyArray<Record<string, unknown>>; now: number; focusId: string | undefined } | undefined {
 	if (details === null || typeof details !== "object") return undefined;
-	const record = details as { tasks?: unknown; tableNow?: unknown };
+	const record = details as { tasks?: unknown; tableNow?: unknown; focusId?: unknown };
 	if (!Array.isArray(record.tasks) || record.tasks.length === 0) return undefined;
 	const now = typeof record.tableNow === "number" ? record.tableNow : Date.now();
-	return { tasks: record.tasks as Array<Record<string, unknown>>, now };
+	const focusId = typeof record.focusId === "string" ? record.focusId : undefined;
+	return { tasks: record.tasks as Array<Record<string, unknown>>, now, focusId };
 }
 
 /**
@@ -447,9 +458,13 @@ function paintTableRows(rows: readonly TaskTableRow[], theme: Theme, bodySlot: s
  *
  * ## 任务总览表（`run_in_background` 带，用户 2026-10-16 定）
  *
- * `run_in_background` 的结果块末尾多一张当前全部任务的小表（形态在 `table.ts`）。它**不走
+ * `run_in_background` 的结果块末尾多一张后台任务小表（形态在 `table.ts`）。它**不走
  * 正文那 10 行预览预算** —— 否则六行正文 + 七八行表必被裁掉下半截。所以顺序是：先把正文
  * 按预览预算裁好，再把表整块追加在后面（表自身靠行数上限收口，上限 5 行任务）。
+ *
+ * 表里只列**在跑的任务 + 这一块讲的那个**（用户 2026-11-01 定），后者带 `→ ` 标记 ——
+ * 它回答的是「现在还有什么在跑、这块是哪个」，而不是历史全名单。已结束的其它任务各自有
+ * 终态通知块，再列一遍只会把唯一的新信息（还有谁在跑）稀释掉。
  *
  * 同一个「带表」开关（`config.taskTable`）**不给 `background_output` / `background_kill`**
  * ——它们的正文已点明是哪个任务，再贴表会把增量读的输出推后。终态通知在自己的渲染器里
@@ -507,6 +522,7 @@ function bgToolRenderers(
 			const snapshot = config.taskTable === true ? taskSnapshot(result?.details) : undefined;
 			const tableTasks = snapshot?.tasks ?? [];
 			const tableNow = snapshot?.now ?? 0;
+			const tableFocus = snapshot?.focusId;
 			// 结果是静态的，按 width 缓存排版（同 plan 块 / tool-diff 的 DiffCard）
 			const cache = new Map<number, string[]>();
 			return {
@@ -547,6 +563,7 @@ function bgToolRenderers(
 										// 右侧留白在这里扣：表格是这块里唯一撑满可用宽度的东西，右边框不顶到行尾
 										width: tableWidthFor(bodyWidth),
 										now: tableNow,
+										focusId: tableFocus,
 										widthOf: (text: string) => piTui.visibleWidth(text),
 									}),
 									theme,
@@ -743,7 +760,8 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 						kind: "terminal",
 						task: taskDetails(task, now),
 						worktreeNotice: notice,
-						...taskSnapshotDetails(reg, now),
+						// 这块消息讲的是 `task`，表里就只留「在跑的 + 刚结束的这个」并给它加 →
+						...taskSnapshotDetails(reg, now, task.id),
 					},
 				},
 				// 空闲 → 直接起一轮；流式中 → 排到本轮结束后（不打断当前推理）
@@ -849,7 +867,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 					...(isolationNote ? [isolationNote] : []),
 					`Log: ${task.logPath}`,
 				].join("\n"),
-				{ ok: true, task: taskDetails(task, now), ...taskSnapshotDetails(reg, now) },
+				{ ok: true, task: taskDetails(task, now), ...taskSnapshotDetails(reg, now, task.id) },
 			);
 		},
 	});
@@ -1031,9 +1049,13 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	 * 走 `muted`。
 	 *
 	 * **末尾贴任务总览表**（用户 2026-10-18 定）：与 `run_in_background` 的块用同一种表
-	 * （`table.ts`）、同一份快照形状（`details.tasks` / `details.tableNow`）、同一条几何规则 ——
-	 * 右侧留 `TABLE_RIGHT_MARGIN`，正文树**不闭合**、`└ ` 交给表格顶边框。读快照不读注册表，
-	 * 所以这条历史消息永不重绘。表格画不出来（宽度不够）时退回旧形态（正文末行挂 `└ `）。
+	 * （`table.ts`）、同一份快照形状（`details.tasks` / `details.tableNow` / `details.focusId`）、
+	 * 同一条几何规则 —— 右侧留 `TABLE_RIGHT_MARGIN`，正文树**不闭合**、`└ ` 交给表格顶边框。
+	 * 读快照不读注册表，所以这条历史消息永不重绘。表格画不出来（宽度不够）时退回旧形态
+	 * （正文末行挂 `└ `）。
+	 *
+	 * 表里只列**在跑的 + 刚结束的这个**（用户 2026-11-01 定），后者排最后并带 `→ ` 标记：
+	 * 通知讲的正是它，而历史终态任务已经各自报告过了。`details.focusId` 由 `finishTask` 写。
 	 *
 	 * 不套 Box 也意味着不再用 `outputPad` 做水平内边距：圆点**顶格**（列 0），与 self 壳的
 	 * 工具块对齐 —— 两种块相邻时树才对得上。上方仍有一行空行，那是 `CustomMessageComponent`
@@ -1042,9 +1064,11 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	pi.registerMessageRenderer<{
 		kind: string;
 		task: Record<string, unknown>;
-		/** 任务总览表的快照（旧消息没有这两个字段，那就退回旧形态）。 */
+		/** 任务总览表的快照（旧消息没有这几个字段，那就退回旧形态）。 */
 		tasks?: unknown;
 		tableNow?: unknown;
+		/** 这条通知讲的那个任务（渲染时进表并带 `→ `；旧消息没有）。 */
+		focusId?: unknown;
 	}>(CUSTOM_TYPE, (message, _options, theme) => {
 		const body = typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("\n");
 		const details = message.details;
@@ -1058,6 +1082,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 		const snapshot = taskSnapshot(details);
 		const tableTasks = snapshot?.tasks ?? [];
 		const tableNow = snapshot?.now ?? 0;
+		const tableFocus = snapshot?.focusId;
 		// 通知是静态的，按 width 缓存排版（与工具块同一套做法）
 		const cache = new Map<number, string[]>();
 		return {
@@ -1087,6 +1112,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 								renderTaskTable(tableTasks as unknown as Parameters<typeof renderTaskTable>[0], {
 									width: tableWidthFor(bodyWidth),
 									now: tableNow,
+									focusId: tableFocus,
 									widthOf: (text: string) => piTui.visibleWidth(text),
 								}),
 								theme,

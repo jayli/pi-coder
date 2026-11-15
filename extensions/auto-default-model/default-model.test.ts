@@ -136,7 +136,7 @@ async function switchModel(
 			{
 				type: "model_select",
 				model: { provider, id },
-				previousModel: { provider: "litellm-any", id: "qwen3.8-df-qd-claude" },
+				previousModel: { provider: "litellm-any", id: "qwen4-df-qd-claude" },
 				source: options.source ?? "set",
 			},
 			{
@@ -162,7 +162,7 @@ test("切模型后把 defaultProvider/defaultModel 写成启动默认，settings
 		writeSettings(workspace.agentDir, {
 			theme: "coffee",
 			defaultProvider: "litellm-any",
-			defaultModel: "qwen3.8-df-qd-claude",
+			defaultModel: "qwen4-df-qd-claude",
 			markdown: { mermaid: "streaming" },
 			packages: ["npm:pi-subagents"],
 		});
@@ -217,7 +217,7 @@ test("磁盘上已经是同一个模型就不写（不白动 settings.json）", 
 test("source=restore（恢复旧会话带回的模型）不改全局默认", { skip }, async () => {
 	const workspace = makeWorkspace();
 	try {
-		const raw = '{"defaultProvider":"litellm-any","defaultModel":"qwen3.8-df-qd-claude"}';
+		const raw = '{"defaultProvider":"litellm-any","defaultModel":"qwen4-df-qd-claude"}';
 		writeSettings(workspace.agentDir, undefined, raw);
 
 		await switchModel(workspace.agentDir, workspace.projectDir, "litellm-any", "deepseek-flash", { source: "restore" });
@@ -231,7 +231,7 @@ test("source=restore（恢复旧会话带回的模型）不改全局默认", { s
 test("PI_AUTO_DEFAULT_MODEL=off 整体关闭", { skip }, async () => {
 	const workspace = makeWorkspace();
 	try {
-		const raw = '{"defaultProvider":"litellm-any","defaultModel":"qwen3.8-df-qd-claude"}';
+		const raw = '{"defaultProvider":"litellm-any","defaultModel":"qwen4-df-qd-claude"}';
 		writeSettings(workspace.agentDir, undefined, raw);
 		process.env.PI_AUTO_DEFAULT_MODEL = "off";
 		try {
@@ -259,8 +259,10 @@ test("settings.json 坏掉时不当成写成功（notify 警告，文件保持�
 		assert.equal(notifications.length, 1);
 		assert.equal(notifications[0]?.type, "warning");
 		// 警告里要带上是哪个模型、以及 pi 记下的真实错误（解析失败原文），否则用户无从下手。
+		// 文案已改英文（commit bd872d8）：断言跟着 index.ts 的实际措辞走，不再用中文。
 		assert.match(notifications[0]?.message ?? "", /deepseek-flash/);
-		assert.match(notifications[0]?.message ?? "", /启动默认模型/);
+		assert.match(notifications[0]?.message ?? "", /startup default model/);
+		assert.match(notifications[0]?.message ?? "", /JSON/, "应带上解析失败的真实错误原文");
 		assert.equal(fs.readFileSync(path.join(workspace.agentDir, "settings.json"), "utf-8"), raw);
 	} finally {
 		workspace.cleanup();

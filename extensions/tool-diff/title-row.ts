@@ -1,5 +1,5 @@
 /**
- * title-row.ts — `Edit` / `Write` 标题行（`• Edit <path> (+3 -5)`）的纯排版逻辑。
+ * title-row.ts — `Edit` / `Write` 标题行（`• Edit <path> (+3 -5) [━━━━━━━───]`）的纯排版逻辑。
  * 工具名由调用方传入（`titleRow(theme, "Edit", …)`），本模块不认工具、只看宽度。
  *
  * 从 `tool-diff.ts` 抽出来的理由有两个：
@@ -13,6 +13,9 @@
  *      工具名 − 尾部」算；行首（状态圆点 + 缩进）与尾部（`+N -M` / 闪烁 `●`）任何一处宽度
  *      变化都会让截断窗口平移。所以行首按**实际字符串**量宽、尾部为 0 时整个省略；而闪灭
  *      两态必须等宽（`loadingSuffix` 灭态是 1 格空格而不是空串），否则路径每 500ms 左右挪一次。
+ *
+ * 行尾那条**红绿条**（`ratioBar`，用户 2026-10-30 定）也在这里：它是 `(+N -M)` 的图形化读数，
+ * 绿 `━` 占新增、红 `━` 占删除，固定 12 列（含两侧括号）。
  *
  * 模块放在 `extensions/tool-diff/` 这个**同名目录**下（`tool-diff.ts` 与 `tool-diff/` 可以
  * 并存）：目录里没有 `index.ts`，而 pi 的加载器只认 `extensions/<name>.ts` 与
@@ -136,6 +139,52 @@ export function statsSuffix(theme: TitleTheme, stats: TitleStats | undefined): s
 	return `${theme.fg("dim", "(")}${parts.join(" ")}${theme.fg("dim", ")")}`;
 }
 
+/** 红绿条的总列宽（含两侧括号）。用户 2026-10-30 定：固定 12 列。 */
+export const RATIO_BAR_WIDTH = 12;
+/** 条的格子字形：粗横线 `━`（U+2501，1 列宽）。 */
+export const RATIO_BAR_CELL = "\u2501";
+/** 括号之间的格数（12 − 两个括号）。 */
+const RATIO_BAR_CELLS = RATIO_BAR_WIDTH - 2;
+
+/**
+ * 红绿条：`[━━━━━━━───]` —— 绿段 = 新增占比 × 10 格（四舍五入），红段吃掉剩下的。
+ *
+ * 三条规则（用户 2026-10-30 定）：
+ *
+ *   1. **固定 12 列**（含括号），不随终端宽度伸缩。条是用来「一眼看比例」的，忽长忽短反而读不出
+ *      比例；固定之后同一个统计在任何终端里都画成同一条。
+ *   2. **两侧都非零时各留至少 1 格**。`+1 -99` 四舍五入后绿段是 0 格，纯红看起来像「整段删光」，
+ *      而实际是「加了一行」—— 最小 1 格保住「这一侧发生了改动」这个事实。只有那一侧真的是 0
+ *      时才整条给另一侧。
+ *   3. **不谎报精度**。条是连续量的粗略读数，先算比例再取整；精确值看旁边的 `+N -M`。
+ *
+ * `stats` 缺失 / 两侧都为 0 / 数字不是有限值 → 返回空串（无改动时不凭空多出一条空条）。
+ *
+ * 颜色与 statusline 分支后面那个 `(+333 -9)` **同一对槽**（用户 2026-10-30 定）：绿 `success`、红 `error`。
+ * 不是 diff 行用的 `toolDiffAdded` / `toolDiffRemoved` —— 两者在部分皮肤里不同值（1337 / coffee /
+ * nightfox 的 `toolDiffAdded` 是另一抹绿、catppuccin 的 `toolDiffRemoved` 是另一种红），而用户要的是
+ * 「跟状态栏那个计数同色」。
+ *
+ * 括号保持 `dim`，与 `statsSuffix` 一致。本函数返回的是已着色串，宽度靠 `RATIO_BAR_WIDTH` 恒等（ANSI 不计宽）。
+ */
+export function ratioBar(theme: TitleTheme, stats: TitleStats | undefined): string {
+	if (stats === undefined) return "";
+	const added = Number.isFinite(stats.added) && stats.added > 0 ? stats.added : 0;
+	const removed = Number.isFinite(stats.removed) && stats.removed > 0 ? stats.removed : 0;
+	const total = added + removed;
+	if (total === 0) return "";
+
+	let green: number;
+	if (removed === 0) green = RATIO_BAR_CELLS;
+	else if (added === 0) green = 0;
+	else green = Math.min(RATIO_BAR_CELLS - 1, Math.max(1, Math.round((added / total) * RATIO_BAR_CELLS)));
+	const red = RATIO_BAR_CELLS - green;
+
+	const greenPart = green > 0 ? theme.fg("success", RATIO_BAR_CELL.repeat(green)) : "";
+	const redPart = red > 0 ? theme.fg("error", RATIO_BAR_CELL.repeat(red)) : "";
+	return `${theme.fg("dim", "[")}${greenPart}${redPart}${theme.fg("dim", "]")}`;
+}
+
 /** 把 home 目录前缀缩写成 `~`，跟内置工具标题的惯例一致 */
 export function shortenPath(path: string, home: string): string {
 	if (home === "" || !path.startsWith(home)) return path;
@@ -176,10 +225,17 @@ export function truncateStartToWidth(
  * 标题行组件。用 `Text` 的话长路径会被折成两三行（工具名 / 路径 / 计数各一行），
  * 所以自己按宽度排版成**恒一行**。
  *
- * 排版：`<缩进><圆点> <工具名> <路径><尾部>`。优先级是工具名和尾部（`(+N -M)`）
+ * 排版：`<缩进><圆点> <工具名> <路径><尾部><红绿条>`。优先级是工具名和尾部（`(+N -M)`）
  * **永远完整**，路径吃剩下的宽度、超宽时从头部截断。尾部是这一行的信息量所在，被截掉
  * 就失去意义了；只有窄到连一个字符的路径都放不下时，才退回整行尾部截断（至少保住工具名）。
+ *
+ * **红绿条是第一个被牺牲的**：扣掉它之后路径还留得下 `MIN_PATH_COLS_WITH_BAR` 列才画。
+ * 理由是可读性排序 —— 数字（`+54 -7`）是精确信息，条只是它的粗略读数；为了条把路径压成
+ * 一个 `…` 是拿必有信息换补充信息。窄终端里丢掉条之后，形态与没有这个特性时逐列相同。
  */
+
+/** 画条之后路径至少要留的列数（`…` + 11 个字符，够认出是哪个文件）。 */
+export const MIN_PATH_COLS_WITH_BAR = 12;
 export class TitleRow {
 	// 字段显式声明 + 构造里赋值，**不用参数属性**（`constructor(private readonly x)`）：
 	// Node 的类型剥离不支持它（`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`），而本模块要能被
@@ -194,6 +250,8 @@ export class TitleRow {
 	private readonly path: string;
 	/** 已着色的尾部 */
 	private readonly suffix: string;
+	/** 已着色的红绿条（空串 = 不画条） */
+	private readonly bar: string;
 
 	constructor(
 		deps: TitleRowDeps,
@@ -202,6 +260,7 @@ export class TitleRow {
 		tool: string,
 		path: string,
 		suffix: string,
+		bar = "",
 	) {
 		this.deps = deps;
 		this.theme = theme;
@@ -209,6 +268,7 @@ export class TitleRow {
 		this.tool = tool;
 		this.path = path;
 		this.suffix = suffix;
+		this.bar = bar;
 	}
 
 	render(width: number): string[] {
@@ -220,11 +280,19 @@ export class TitleRow {
 		const available = Math.max(1, width - widthOf(lead));
 		const path = this.path === "" ? "" : shortenPath(this.path, this.deps.home ?? "");
 		const toolWidth = widthOf(this.tool);
-		// 尾部与路径各占一个分隔空格
+		// 尾部与红绿条各自占一个分隔空格
 		const suffixWidth = this.suffix === "" ? 0 : 1 + widthOf(this.suffix);
-		const pathBudget = available - toolWidth - suffixWidth - (path === "" ? 0 : 1);
+		const barWidth = this.bar === "" ? 0 : 1 + widthOf(this.bar);
+		const pathGap = path === "" ? 0 : 1;
+		// 条的取舍：扣掉它之后路径还留得下 MIN_PATH_COLS_WITH_BAR 列才画（见类注释）。
+		const showBar =
+			barWidth > 0 &&
+			path !== "" &&
+			available - toolWidth - suffixWidth - barWidth - pathGap >= MIN_PATH_COLS_WITH_BAR;
+		const pathBudget = available - toolWidth - suffixWidth - (showBar ? barWidth : 0) - pathGap;
 
 		if (path === "" || pathBudget < 1) {
+			// 兜底路径不画条：这里的整行截断会从尾部切，条被切掉一半反而在撒谎。
 			const fallback = [this.tool, path === "" ? "" : this.theme.fg("text", path), this.suffix]
 				.filter((part) => part !== "")
 				.join(" ");
@@ -233,7 +301,8 @@ export class TitleRow {
 
 		const shown = this.theme.fg("text", truncateStartToWidth(path, pathBudget, widthOf));
 		const tail = this.suffix === "" ? "" : ` ${this.suffix}`;
-		return [lead + `${this.tool} ${shown}${tail}`];
+		const bar = showBar ? ` ${this.bar}` : "";
+		return [lead + `${this.tool} ${shown}${tail}${bar}`];
 	}
 
 	invalidate(): void {}

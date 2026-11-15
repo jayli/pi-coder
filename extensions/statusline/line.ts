@@ -97,7 +97,7 @@ export const STATUSLINE_KEY = "statusline";
 export const STATUS_PRIORITY = ["plan-mode"] as const;
 const MAX_STATUS_ITEMS = 5;
 
-/** 主行：`🅼 x/xhigh[/1M] | Ctx 0.0% | \u15cc branch | (+a,-b)[ | 状态]`，各段已着色。 */
+/** 主行：`🅼 x/xhigh[/1M] | Ctx 0.0% | \u15cc branch (+a -b)[ | 状态]`，各段已着色。 */
 export function formatMainLine(
 	theme: StatuslineTheme,
 	source: StatuslineSource,
@@ -110,8 +110,7 @@ export function formatMainLine(
 	const segments = [
 		formatModelSegment(theme, source, usage?.contextWindow),
 		formatContextSegment(theme, usage),
-		formatBranchSegment(theme, branch),
-		formatDiffSegment(theme, branch, state.diffStat),
+		formatBranchSegment(theme, branch, state.diffStat),
 		formatStateSegment(theme, git, state),
 	].filter((segment): segment is string => Boolean(segment));
 	return segments.join(dim(theme, SEPARATOR));
@@ -234,18 +233,25 @@ function formatContextSegment(
 	return `${dim(theme, "Ctx")} ${theme.fg(contextColor(percent), percentText)}`;
 }
 
-function formatBranchSegment(theme: StatuslineTheme, branch: string | null): string {
-	if (!branch) return dim(theme, `${BRANCH_ICON} no git`);
-	return `${dim(theme, BRANCH_ICON)} ${theme.fg("accent", branch)}`;
-}
-
-function formatDiffSegment(
+/**
+ * 分支段：`\u15cc branch (+a -b)` —— 行变更计数**并在分支名后面**，不再单独占一段
+ * （用户 2026-10-31 定；此前是 `\u15cc branch | (+a,-b)`）。合并的两处细节：段间
+ * 分隔从 ` | ` 变成一个空格，括号内的 `,` 也换成空格。计数与分支同属「这个工作区的
+ * git 状态」，读起来是一件事，分开两段反而让主行多一个分隔符。
+ *
+ * 不在 git 仓库时只画 `\u15cc no git`：合并前那一段是 `\u15cc no git | (no git)`，
+ * 两个分支各说一遍同一件事；现在同处一段，重复的那半句直接去掉。
+ */
+function formatBranchSegment(
 	theme: StatuslineTheme,
 	branch: string | null,
 	diffStat: DiffStat | undefined,
 ): string {
-	if (!branch) return dim(theme, "(no git)");
-	return `${dim(theme, "(")}${theme.fg("success", `+${diffStat?.added ?? 0}`)}${dim(theme, ",")}${theme.fg("error", `-${diffStat?.deleted ?? 0}`)}${dim(theme, ")")}`;
+	if (!branch) return dim(theme, `${BRANCH_ICON} no git`);
+	return (
+		`${dim(theme, BRANCH_ICON)} ${theme.fg("accent", branch)} ` +
+		`${dim(theme, "(")}${theme.fg("success", `+${diffStat?.added ?? 0}`)}${dim(theme, " ")}${theme.fg("error", `-${diffStat?.deleted ?? 0}`)}${dim(theme, ")")}`
+	);
 }
 
 /**

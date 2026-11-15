@@ -8,6 +8,7 @@ import {
 	MARK_INDENT,
 	MARK_ROWS,
 	MARK_WIDTH,
+	POWERED_BY_SENTENCE,
 	attachSideText,
 	composeHeaderLines,
 	formatTitleLine,
@@ -114,23 +115,25 @@ test("每行可见宽度恒等于 MARK_WIDTH（挂不挂侧栏的行都等宽，
 	}
 });
 
-test("composeHeaderLines：印记下方留一个空行，提示行与说明段之间不留空行（两段都缩进一格）", () => {
-	// 印记段是「大 logo」，它下面那条空行必须保留（用户 2026-10-05 定）；要去掉的只是
-	// 提示行与说明段之间那一条 —— 两处空行不是同一条规则。
-	assert.deepEqual(composeHeaderLines({ logo: ["a", "b"], hints: "h", onboarding: ["o"] }), ["a", "b", "", " h", " o"]);
+test("composeHeaderLines：印记下方留一个空行，提示行与说明段之间也留一个空行（两段都缩进一格）", () => {
+	// 印记段是「大 logo」，它下面那条空行必须保留（用户 2026-10-05 定）；提示行与说明段
+	// 之间那条 2026-10-05 曾去掉，2026-11-01 用户又要求加回来 —— 两处空行不是同一条规则。
+	assert.deepEqual(composeHeaderLines({ logo: ["a", "b"], hints: "h", onboarding: ["o"] }), ["a", "b", "", " h", "", " o"]);
 	assert.deepEqual(composeHeaderLines({ logo: ["a"], hints: "h" }), ["a", "", " h"]);
 	assert.deepEqual(composeHeaderLines({ logo: ["a"], onboarding: ["o"] }), ["a", "", " o"]);
-	// 没有印记段就没有那条空行（窄终端回退时印记段仍在，这条钉的是「不凭空留行」）
-	assert.deepEqual(composeHeaderLines({ logo: [], hints: "h", onboarding: ["o"] }), [" h", " o"]);
+	// 没有印记段就没有那条空行（窄终端回退时印记段仍在，这条钉的是「不凭空留行」）；
+	// 提示行与说明段之间的空行只看这两段是否都在场，与印记段无关。
+	assert.deepEqual(composeHeaderLines({ logo: [], hints: "h", onboarding: ["o"] }), [" h", "", " o"]);
 	assert.deepEqual(composeHeaderLines({ logo: [] }), []);
 	assert.deepEqual(composeHeaderLines({ logo: [], onboarding: ["o"] }), [" o"]);
-	// 一句话说清：整份 header 里恰好一个空行，且紧跟在印记段最后一行之后
+	// 一句话说清：整份 header 里恰好两个空行 —— 印记下方一条、提示行与说明段之间一条
 	const all = composeHeaderLines({ logo: markLines(), hints: "h", onboarding: ["o"] });
-	assert.equal(all.filter((line) => line === "").length, 1, "空行只该有印记下方那一个");
-	assert.equal(all[MARK_ROWS], "", "空行紧跟在印记最后一行之后");
+	assert.equal(all.filter((line) => line === "").length, 2, "空行该有两条：印记下方 + 提示行与说明段之间");
+	assert.equal(all[MARK_ROWS], "", "第一条空行紧跟在印记最后一行之后");
+	assert.equal(all[MARK_ROWS + 2], "", "第二条空行在提示行与说明段之间");
 	for (const line of all) {
 		if (line === "") continue; // 空行本身就是空的，不适用「不顶格」
-		assert.ok(line.startsWith(MARK_INDENT), `除了那条空行，每一行都不能顶格：${JSON.stringify(line)}`);
+		assert.ok(line.startsWith(MARK_INDENT), `除了空行，每一行都不能顶格：${JSON.stringify(line)}`);
 	}
 });
 
@@ -138,11 +141,11 @@ test("composeHeaderLines：`leading` 在印记之前补一条空行（静音 pi 
 	// 用户 2026-10-22 定：pi 装内置 header 时自带 `Spacer(1) + header + Spacer(1)`，被静音后
 	// 那条 spacer 也没了，印记会直接贴终端顶边。这条空行由调用方按「本进程是否真静音」传入。
 	const withLeading = composeHeaderLines({ logo: ["a", "b"], hints: "h", onboarding: ["o"], leading: true });
-	assert.deepEqual(withLeading, ["", "a", "b", "", " h", " o"]);
+	assert.deepEqual(withLeading, ["", "a", "b", "", " h", "", " o"]);
 	assert.equal(withLeading[0], "", "顶部空行必须在第一行");
 	assert.equal(withLeading[1], "a", "顶部空行只一条，紧跟就是印记第一行");
-	// 印记下方那条不受影响：两条空行各管一处，不是同一条规则。
-	assert.equal(withLeading.filter((line) => line === "").length, 2);
+	// 其余两条不受影响：三条空行各管一处，不是同一条规则。
+	assert.equal(withLeading.filter((line) => line === "").length, 3);
 
 	// 不传就是原样（pi 自己那条 spacer 还在时，不要多补一条）。
 	assert.deepEqual(composeHeaderLines({ logo: ["a"], hints: "h" }), ["a", "", " h"]);
@@ -153,34 +156,34 @@ test("composeHeaderLines：`leading` 在印记之前补一条空行（静音 pi 
 	assert.deepEqual(composeHeaderLines({ logo: [], leading: true }), [""]);
 });
 
-test("poweredByLines：宽终端画三行 `@bachi/` + Pi-Coder 字形，窄终端退回整句", () => {
-	// 三行字形的原始字节（用户 2026-10-06 换的这一稿）。
-	const ART = ["╭─╮╷   ╭─╴╭─╮╶┬╮╭─╴╭─╮", "├─╯│╶─╴│  │ │ ││├╴ ├┬╯", "╵  ╵   ╰─╴╰─╯╶┴╯╰─╴╵╰╴"];
-	const PREFIX = "This pi harness is powered by latest @bachi/";
-	assert.equal(new Set(ART.map((line) => line.length)).size, 1, "这一稿三行天然等宽（各 22 列），不需要上一稿那种行尾补空格");
-	const wide = poweredByLines(identityTheme, 200).map(plain);
-	// 中间行是「整句 + 字形」，接缝处不补空格：`@bachi/` 的斜杠直接顶住字形的第一列
-	assert.deepEqual(wide, [
-		" ".repeat(PREFIX.length) + ART[0],
-		PREFIX + ART[1],
-		" ".repeat(PREFIX.length) + ART[2],
-	]);
-	for (const line of wide) assert.equal(line.length, PREFIX.length + 22, "三行必须等宽，否则字形会歪");
-	// 窄终端：整块（含 `composeHeaderLines` 补的那一格缩进）装不下就退回整句；
-	// 字形从 15 列变成 22 列，阈值也从 60 上移到 67（44 + 22 + 1）。
-	assert.deepEqual(poweredByLines(identityTheme, 66).map(plain), [`${PREFIX}pi-coder.`]);
-	assert.deepEqual(poweredByLines(identityTheme, 67).map(plain), wide);
+test("poweredByLines：说明段只剩一行普通字符的文案，方块字形一个都不留", () => {
+	const lines = poweredByLines(identityTheme).map(plain);
+	assert.deepEqual(lines, ["This pi harness is powered by latest @bachi/pi-coder"]);
+	assert.equal(lines[0], POWERED_BY_SENTENCE, "导出的整句常量必须与实际渲染一致");
+	for (const line of lines) {
+		assert.equal(/[╭╰╯╴╶─]/.test(line), false, `方块字形一个都不能留：${JSON.stringify(line)}`);
+	}
+	assert.equal(lines[0]!.endsWith("."), false, "用户给的文案没有尾部句点");
 });
 
-test("poweredByLines：句子与字形同走 dim（字形不再用 accent）", () => {
-	const marked = { fg: (color: string, text: string) => `<${color}>${text}</>`, bold: (text: string) => text };
-	const lead = " ".repeat("This pi harness is powered by latest @bachi/".length);
-	const lines = poweredByLines(marked, 200);
-	// 中间行整行一次上色：前缀与字形同色，合成一个 `dim` 段（比两段相邻转义少几个字节）
-	assert.equal(lines[1], `<dim>This pi harness is powered by latest @bachi/├─╯│╶─╴│  │ │ ││├╴ ├┬╯</>`);
-	assert.equal(lines[0], `${lead}<dim>╭─╮╷   ╭─╴╭─╮╶┬╮╭─╴╭─╮</>`, "首行的引导空格不上色（不可见，且省几个转义）");
-	for (const line of lines) assert.equal(line.includes("accent"), false, `字形不许再用 accent：${JSON.stringify(line)}`);
-	assert.deepEqual(poweredByLines(marked, 66), [`<dim>This pi harness is powered by latest @bachi/pi-coder.</>`]);
+test("poweredByLines：`@bachi/pi-coder` 加粗走前景色，句子其余部分仍走 dim", () => {
+	const slots: string[] = [];
+	const marked = {
+		fg: (color: string, text: string) => {
+			slots.push(color);
+			return `<${color}>${text}</>`;
+		},
+		bold: (text: string) => `<b>${text}</b>`,
+	};
+	const lines = poweredByLines(marked);
+	assert.equal(lines.length, 1);
+	// 前缀一个 `dim` 段，包名一个 `text`（前景色）段并整体加粗 —— 加粗包在色段外面，
+	// 与 `formatTitleLine` 里 `bold(fg("accent", …))` 的写法同构。
+	assert.equal(lines[0], "<dim>This pi harness is powered by latest </><b><text>@bachi/pi-coder</></b>");
+	assert.deepEqual(slots, ["dim", "text"], "只该用到 dim 与前景色两个槽");
+	for (const line of lines) {
+		assert.equal(line.includes("accent"), false, `说明段不许用 accent：${JSON.stringify(line)}`);
+	}
 });
 
 test("formatTitleLine：版本号后面跟模型与推理档位", () => {

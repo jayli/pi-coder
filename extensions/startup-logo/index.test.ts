@@ -287,17 +287,18 @@ test("session_start：header 是 logo（每行缩进一格、没有 /logo 提示
 
 		const lines = (tui.headerComponent as { render(w: number): string[] }).render(80);
 		const plain = lines.map(stripAnsi);
-		const firstWordmark = plain.findIndex((line, i) => i >= 4 && /[╭├╵]/.test(line));
-		// 印记下面那条空行**保留**，「提示行 → 说明段」之间那条不留（用户 2026-10-05 定）：
-		// 空行只属于「大 logo → 下面的文字」这一条缝，换成形状就是「整份 header 恰好一个空行、
-		// 且紧跟在四行印记之后」。提示行的去留仍不作断言（`keyHint` / `keyText` 在 `node --test`
-		// 里可能整段缺席，见下面）。
+		const firstWordmark = plain.findIndex((line, i) => i >= 4 && line.includes("This pi harness is powered by latest"));
+		const hintPresent = plain.some((line) => line.includes("commands"));
+		// 印记下面那条空行**保留**（用户 2026-10-05 定）；「提示行 → 说明段」之间那条
+		// 2026-10-05 曾去掉、2026-11-01 用户又要求加回来。提示行的去留仍不作断言
+		// （`keyHint` / `keyText` 在 `node --test` 里可能整段缺席，见下面），所以空行的
+		// 期望位置按提示行在不在场分两种形状。
 		assert.deepEqual(
 			plain.flatMap((line, i) => (line === "" ? [i] : [])),
-			[MARK_ROWS],
-			`header 里只该有印记下方那一个空行：${JSON.stringify(plain)}`,
+			hintPresent ? [MARK_ROWS, MARK_ROWS + 2] : [MARK_ROWS],
+			`空行该在印记下方（+ 提示行与说明段之间）：${JSON.stringify(plain)}`,
 		);
-		assert.equal(firstWordmark, plain.length - 3, "说明段的三行字形应该紧跟在提示行后面");
+		assert.equal(firstWordmark, plain.length - 1, "说明段那一行应该是 header 的最后一行");
 		// 前四行是印记：每行都以留白开头，第 0/3 行（没挂侧栏）等宽
 		for (const line of plain.slice(0, MARK_ROWS)) assert.ok(line.startsWith(" "), `印记行不能顶格：${JSON.stringify(line)}`);
 		assert.equal(plain[0]!.length, MARK_WIDTH, "没挂侧栏的印记行就是整行宽度");
@@ -317,16 +318,14 @@ test("session_start：header 是 logo（每行缩进一格、没有 /logo 提示
 		const hintLine = plain.find((line) => line.includes("commands"));
 		if (hintLine) assert.ok(hintLine.startsWith(" interrupt"), `提示行应该缩进一格：${JSON.stringify(hintLine)}`);
 		assert.ok(
-			plain.some((line) => line.includes("This pi harness is powered by latest @bachi/├─╯│╶─╴│")),
-			"说明行应该保留（尾部已换成字形，不再有 `pi-coder.`）",
+			plain.some((line) => line.includes("This pi harness is powered by latest @bachi/pi-coder")),
+			"说明行应该是用户 2026-11-01 定的那一整句（普通字符，没有方块字形）",
 		);
 		assert.equal(plain.some((line) => line.includes("/logo")), false, "`/logo toggles this header.` 提示已删掉");
 
-		// 说明段：80 列下是「`@bachi/` + Pi-Coder 字形」三行（用户 2026-10-05 定，字形 2026-10-06 换稿）
-		const artRows = plain.filter((line) => /[╭├╵]/.test(line));
-		assert.equal(artRows.length, 3, `说明段应该是三行字形：${JSON.stringify(artRows)}`);
-		assert.ok(artRows[1]!.includes("This pi harness is powered by latest @bachi/├─╯"), "句子与字形在中间行接在一起");
-		assert.equal(new Set(artRows.map((line) => line.length)).size, 1, "三行字形必须等宽，否则字形会歪");
+		// 说明段：80 列下就是那一行普通字符的文案（用户 2026-11-01 把三行方块字形换掉了）
+		assert.equal(plain.filter((line) => /[╭╰╯╴╶─]/.test(line)).length, 0, "方块字形一个都不该留");
+		assert.equal(plain.filter((line) => line.includes("@bachi/pi-coder")).length, 1, "整句只出现一次");
 
 		// 已加载资源清单：按 pi 的顺序填，四段连同各自的空行都不该进去（含开头那个额外空行）
 		const { loadedResourcesContainer: loaded } = tui;
@@ -379,7 +378,12 @@ test("顶部空行：静音后自己补一条；/clear 重载出来的新实例�
 		// 扩展自己打的那份补丁：`init()` 已经跑完，所以它只靠进程级事实拿到 `suppressed`。
 		assert.equal(plain[0], "", `静音后印记上方要有一条空行：${JSON.stringify(plain.slice(0, 3))}`);
 		assert.ok(plain[1]!.includes("█"), `空行之后应该直接是印记第一行：${JSON.stringify(plain.slice(0, 3))}`);
-		assert.equal(plain.filter((line) => line === "").length, 2, "一共两条：顶部那条 + 印记下方那条");
+		const hintPresent = plain.some((line) => line.includes("commands"));
+		assert.equal(
+			plain.filter((line) => line === "").length,
+			2 + (hintPresent ? 1 : 0),
+			"顶部那条 + 印记下方那条（+ 提示行在时它与说明段之间那条）",
+		);
 
 		// 对照：进程级事实不在时（`PI_LOGO_BOOT_SUPPRESS=off` / `--verbose` 那条路），不许自作多情补一条。
 		delete (globalThis as { [BOOT_SUPPRESSED_KEY]?: unknown })[BOOT_SUPPRESSED_KEY];
@@ -388,7 +392,12 @@ test("顶部空行：静音后自己补一条；/clear 重载出来的新实例�
 		await cleanExt.handlers.get("session_start")?.[0]!({}, createContext(cleanTui).ctx);
 		const cleanPlain = (cleanTui.headerComponent as { render(w: number): string[] }).render(80).map(stripAnsi);
 		assert.ok(cleanPlain[0]!.includes("█"), `没有静音就不补空行：${JSON.stringify(cleanPlain.slice(0, 2))}`);
-		assert.equal(cleanPlain.filter((line) => line === "").length, 1, "只剩印记下方那一条");
+		const cleanHintPresent = cleanPlain.some((line) => line.includes("commands"));
+		assert.equal(
+			cleanPlain.filter((line) => line === "").length,
+			1 + (cleanHintPresent ? 1 : 0),
+			"只剩印记下方那一条（+ 提示行在时它与说明段之间那条）",
+		);
 	} finally {
 		delete process.env.PI_LOGO_ANIMATION;
 		delete (globalThis as { [BOOT_SUPPRESSED_KEY]?: unknown })[BOOT_SUPPRESSED_KEY];
@@ -415,10 +424,9 @@ test("窄终端 / 超长模型 id：每一帧都不超过终端宽度（pi-tui �
 				assert.ok(stripAnsi(line).length <= width, `宽度 ${width} 下这行超了：${JSON.stringify(stripAnsi(line))}`);
 			}
 		}
-		// 窄终端（装不下「前缀 + 22 列字形」）时退回句，不把字形截成残片
+		// 说明段现在只有一行普通字符的文案，窄终端下由 clamp 兜底截断，不再有「整块退回」这回事
 		const narrow = component.render(59).map(stripAnsi);
-		assert.ok(narrow.some((line) => line.includes("@bachi/pi-coder.")), "59 列下应该退回整句");
-		assert.equal(narrow.some((line) => /[╭├╵]/.test(line)), false, "退回时一个字形都不能留");
+		assert.ok(narrow.some((line) => line.includes("@bachi/pi-coder")), "59 列下整句仍应完整（本体 52 列 + 缩进 1 列）");
 		// 长模型 id 真的被截（而不是把整行撑爆）：48 列下侧栏只剩 33 列可用
 		const longLine = stripAnsi(component.render(48)[1] ?? "");
 		assert.ok(longLine.endsWith("…"), `长模型 id 应该被截断：${JSON.stringify(longLine)}`);

@@ -142,7 +142,7 @@ test("edit / write 都注册出来了（跨扩展同名注册是 first wins）",
 	}
 });
 
-test("edit 定义体带 promptSnippet + 4 条 promptGuidelines（修复前是 undefined / 0 条）", {
+test("edit 定义体带 promptSnippet + promptGuidelines（修复前是 undefined / 0 条）", {
 	skip: pi === undefined ? SKIP : false,
 }, () => {
 	assert.ok(pi && registered);
@@ -153,16 +153,14 @@ test("edit 定义体带 promptSnippet + 4 条 promptGuidelines（修复前是 un
 	assert.equal(definition.promptSnippet, builtin.promptSnippet, "必须与 pi 内置 edit 的 snippet 逐字相同");
 	assert.ok(definition.promptSnippet!.includes("Make precise file edits"), "snippet 内容对不上 pi 的 edit 贡献");
 
+	// 条数与措辞不硬编码：pi 会随版本改 guidelines（1.5.0 把 4 条收成 2 条，测试因此挂过一次）。
+	// 本扩展的职责只是「元数据不被包装器剥掉」，所以只钉「与内置逐条相同 + 非空」。
 	assert.ok(Array.isArray(definition.promptGuidelines), "promptGuidelines 必须是数组");
 	assert.deepEqual(definition.promptGuidelines, builtin.promptGuidelines, "guidelines 必须与 pi 内置的逐条相同");
-	assert.equal(definition.promptGuidelines!.length, 4, "edit 有 4 条 guidance（少一条就说明又被剥了）");
-	assert.ok(
-		definition.promptGuidelines!.some((rule) => rule.includes("Use edit for precise changes")),
-		"必须含 <rules> 段里那条 'Use edit for precise changes…'",
-	);
+	assert.ok(definition.promptGuidelines!.length > 0, "guidelines 非空（0 条就说明又被剥了）");
 });
 
-test("write 定义体带 promptSnippet + 1 条 promptGuidelines（修复前是 undefined / 0 条）", {
+test("write 定义体带 promptSnippet + promptGuidelines（修复前是 undefined / 0 条）", {
 	skip: pi === undefined ? SKIP : false,
 }, () => {
 	assert.ok(pi && registered);
@@ -172,8 +170,9 @@ test("write 定义体带 promptSnippet + 1 条 promptGuidelines（修复前是 u
 	assert.equal(definition.promptSnippet, builtin.promptSnippet, "必须与 pi 内置 write 的 snippet 逐字相同");
 	assert.equal(definition.promptSnippet, "Create or overwrite files");
 
+	// 同 edit：措辞与条数交给 pi，这里只钉「没被剥掉」。
 	assert.deepEqual(definition.promptGuidelines, builtin.promptGuidelines, "guidelines 必须与 pi 内置的逐条相同");
-	assert.deepEqual(definition.promptGuidelines, ["Use write only for new files or complete rewrites."]);
+	assert.ok(definition.promptGuidelines!.length > 0, "guidelines 非空（0 条就说明又被剥了）");
 });
 
 test("包装器确实会剥掉元数据（钉住根因，别哪天又换回 createEditTool）", {

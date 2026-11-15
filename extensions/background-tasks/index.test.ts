@@ -1356,6 +1356,113 @@ test("总览表：表头四个格子加粗 + 刷 surface 底色，竖线与其�
 	await h.shutdown();
 });
 
+// =============================================================================
+// 总览表的焦点行：只列在跑的 + 当前这一个，并用 → 标出来（用户 2026-11-01 定）
+// =============================================================================
+
+test("总览表焦点：新建任务时只列在跑的，只有新建的那个带 →", { skip }, async () => {
+	const h = await loadHarness();
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	const now = 1_000_000;
+	const result = {
+		content: [{ type: "text", text: "已在后台启动 bg_3。" }],
+		details: {
+			ok: true,
+			tableNow: now,
+			focusId: "bg_3",
+			tasks: [
+				{ id: "bg_1", command: "old-and-done", status: "exited", startedAt: now - 90_000, endedAt: now - 80_000, exitCode: 0 },
+				{ id: "bg_2", command: "npm run build", status: "running", startedAt: now - 9_000, endedAt: undefined },
+				{ id: "bg_3", command: "sleep 3 && echo hello", status: "running", startedAt: now - 1_000, endedAt: undefined },
+			],
+		},
+	};
+	const lines = definition
+		.renderResult(result, { expanded: false, isPartial: false }, plainTheme, renderContext())
+		.render(80)
+		.map(plain);
+	const joined = lines.join("\n");
+	assert.ok(!joined.includes("old-and-done"), `已结束的任务不再进表：${JSON.stringify(lines)}`);
+	assert.match(joined, /│\s+bg_2 │ npm run build\s+│ running │ +9s │/, `在跑的那行不带标记：${JSON.stringify(lines)}`);
+	assert.match(joined, /│ → bg_3 │ sleep 3 && echo hello\s+│ running │ +1s │/, `新建的那个带 →：${JSON.stringify(lines)}`);
+	// 草图里的形态：在跑的几行 + 分隔线 + 焦点行
+	assert.equal(lines.filter((line: string) => line.startsWith("    ├")).length, 2, `表头分隔线 + 焦点分隔线：${JSON.stringify(lines)}`);
+	// 表格仍挂在正文树尾，几何不变（缩进在列 4、宽度封顶 55）
+	assert.ok(lines[1]!.startsWith("  └ ┌"), `正文末行让给表格首行：${JSON.stringify(lines[1])}`);
+	for (const line of lines.slice(1)) assert.equal(line.length, 4 + 55, `表格行宽度：${JSON.stringify(line)}`);
+	await h.shutdown();
+});
+
+test("总览表焦点：终态通知里刚结束的那个带 →，其它已结束的不显示", { skip }, async () => {
+	const h = await loadHarness();
+	const renderer = h.extension.messageRenderers.get("background-task") as any;
+	const now = 1_000_000;
+	const message = {
+		customType: "background-task",
+		content: "<background-task-notification>\nBackground task bg_3 finished successfully (exit 0), ran 4s.\nFull log: /tmp/bg_3.log\n</background-task-notification>",
+		display: true,
+		details: {
+			kind: "terminal",
+			task: { id: "bg_3", status: "exited", exitCode: 0 },
+			tableNow: now,
+			focusId: "bg_3",
+			tasks: [
+				{ id: "bg_1", command: "old-and-done", status: "exited", startedAt: now - 90_000, endedAt: now - 80_000, exitCode: 0 },
+				{ id: "bg_2", command: "npm run build", status: "running", startedAt: now - 9_000, endedAt: undefined },
+				{ id: "bg_3", command: "echo done", status: "exited", startedAt: now - 5_000, endedAt: now - 1_000, exitCode: 0 },
+			],
+		},
+	};
+	const lines = renderer(message, { expanded: false, outputPad: 1 }, plainTheme).render(80).map(plain);
+	const joined = lines.join("\n");
+	assert.ok(!joined.includes("old-and-done"), `历史终态任务不进表：${JSON.stringify(lines)}`);
+	assert.match(joined, /│\s+bg_2 │ npm run build\s+│ running │ +9s │/, `在跑的那行：${JSON.stringify(lines)}`);
+	assert.match(joined, /│ → bg_3 │ echo done\s+│ exit 0\s+│ +4s │/, `刚结束的那个带 →：${JSON.stringify(lines)}`);
+	await h.shutdown();
+});
+
+test("总览表焦点：旧快照（没 focusId）照旧全列 —— 历史消息重放不变形", { skip }, async () => {
+	const h = await loadHarness();
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	const now = 1_000_000;
+	const result = {
+		content: [{ type: "text", text: "已在后台启动 bg_2。" }],
+		details: {
+			ok: true,
+			tableNow: now,
+			tasks: [
+				{ id: "bg_1", command: "npm test", status: "exited", startedAt: now - 12_000, endedAt: now - 2_000, exitCode: 0 },
+				{ id: "bg_2", command: "sleep 2", status: "running", startedAt: now - 1_000, endedAt: undefined },
+			],
+		},
+	};
+	const lines = definition
+		.renderResult(result, { expanded: false, isPartial: false }, plainTheme, renderContext())
+		.render(80)
+		.map(plain);
+	const joined = lines.join("\n");
+	// 不过滤：已结束的 bg_1 仍在
+	assert.match(joined, /bg_1 +│ npm test +│ exit 0 +│ +10s/, `旧快照仍全列：${JSON.stringify(lines)}`);
+	// 不标记：没有箭头，也没有因 gutter 多出的空白
+	assert.ok(!joined.includes("→"), `旧快照不该出现 →：${JSON.stringify(lines)}`);
+	assert.match(joined, /│ bg_1 +│/, `id 不带 gutter：${JSON.stringify(lines)}`);
+	await h.shutdown();
+});
+
+test("总览表焦点：run_in_background 的 execute 把 focusId 写进快照", { skip }, async () => {
+	const h = await loadHarness();
+	const started = await h.tool("run_in_background", { command: "sleep 5" });
+	assert.equal(started.details.focusId, "bg_1", "新建任务时焦点就是它自己");
+	const second = await h.tool("run_in_background", { command: "sleep 5" });
+	assert.equal(second.details.focusId, "bg_2", "焦点跟着变成新建的那个");
+	assert.deepEqual(
+		second.details.tasks.map((task: any) => task.id),
+		["bg_1", "bg_2"],
+		"快照仍是完整列表（过滤在渲染层做，模型看到的 details 不丢任务）",
+	);
+	await h.shutdown();
+});
+
 test("预览截断：超过 10 行只画 10 行 + 提示行，展开态（ctrl+o）不裁", { skip }, async () => {	const h = await loadHarness();
 	const definition = h.extension.tools.get("background_output")!.definition as any;
 	// 14 行真输出（background_output 一次可返回 30000 字符，不裁就平铺满屏）

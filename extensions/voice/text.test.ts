@@ -463,7 +463,7 @@ test("stripSpokenNoise: 日期前缀的名字与量段不摘，型号还是摘",
 	for (const keep of ["2026-09-30-minecart", "2-as-written", "md5-identical", "fw2-backup", "19000-char", "1.5-2KB", "104-test"]) {
 		assert.equal(stripSpokenNoise(keep), keep, `不该动：${keep}`);
 	}
-	for (const strip of ["qwen3.8-df-qd-codex", "claude-opus-4-6", "task-8-report.md"]) {
+	for (const strip of ["qwen4-df-qd-codex", "claude-opus-4-6", "task-8-report.md"]) {
 		assert.equal(stripSpokenNoise(strip).trim(), "", `该摘：${strip}`);
 	}
 });

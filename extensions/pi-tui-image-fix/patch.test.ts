@@ -21,14 +21,15 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 import {
-	BACKUP_PATH,
 	PATCHED_GUARD,
 	PATCH_MARK,
 	applyPatch,
+	backupPathFor,
 	locateChunk,
 	restorePatch,
 	rewrite,
 	status,
+	unrewrite,
 	verifyPatch,
 } from "./patch.ts";
 
@@ -229,11 +230,17 @@ const realAnchor = realStatus && (realStatus.state === "unpatched" || realStatus
 const hasReal = Boolean(realAnchor);
 const skipReal = hasReal ? false : "本机 pi 的 bundle 里没有补丁锚点（上游可能已修，或版本结构变了）";
 
-/** 取上游原始字节：优先用备份，备份不在就要求现在是未打补丁状态。 */
+/**
+ * 取上游原始字节：从**当前** chunk 自己取，不碰任何备份文件。
+ *
+ * 已打补丁 ⇒ `unrewrite` 逆运算还原；未打补丁 ⇒ 直接读。以前的实现优先读全局备份文件，但备份
+ * 跨 pi 版本存活，升级后装的是上一个版本的字节（相对 import 全变）⇒ 行为用例
+ * `ERR_MODULE_NOT_FOUND`（2026-11-03 实测）。备份现在与 chunk 同目录，天然版本绑定。
+ */
 function pristineSource(): string | undefined {
-	if (fs.existsSync(BACKUP_PATH)) return fs.readFileSync(BACKUP_PATH, "utf8");
 	const st = status(realBundle!);
 	if (st.state === "unpatched") return fs.readFileSync(st.file, "utf8");
+	if (st.state === "patched") return unrewrite(fs.readFileSync(st.file, "utf8"));
 	return undefined;
 }
 
@@ -363,6 +370,60 @@ test("真实 pi：一轮多图会话里 0 次 wipe（原版同场景是每图一
 		if (tui.fullRedraws > before2) wipes++;
 	}
 	assert.equal(wipes, 0, "打补丁后一轮多图会话不应再有整屏重画/抹 scrollback");
+});
+
+test("unrewrite: rewrite 的逆运算，往返还原（真实安装已是补丁态时测试靠它取原始字节）", () => {
+	const source = `var x=1;function r(){for(let i=0;i<9;i++){${FAKE_GUARD}}}\n`;
+	const patched = rewrite(source)!;
+	assert.equal(unrewrite(patched), source, "改写后再逆运算必须逐字还原");
+	assert.equal(unrewrite(source), undefined, "未打补丁的源码没有 SCROLL_BRANCH，返回 undefined");
+	assert.equal(unrewrite(patched + patched), undefined, "补丁标记重复时拒绝还原");
+});
+
+test("restorePatch: 已打补丁但旁边没备份时，靠 unrewrite 逆运算还原（升级后自愈那份的形状）", () => {
+	const root = tmpRoot();
+	const bundle = makeFakeBundle(root);
+	const chunk = path.join(bundle, "chunks", "chunk-AAAAAAAA.js");
+	const original = fs.readFileSync(chunk, "utf8");
+
+	applyPatch({ bundleDir: bundle });
+	assert.equal(status(bundle).state, "patched");
+	// 模拟「补丁是升级前打的 / 由扩展自愈重新打的」：备份文件不在。
+	fs.rmSync(backupPathFor(chunk), { force: true });
+
+	const restored = restorePatch({ bundleDir: bundle });
+	assert.equal(restored.ok, true, `应能还原：${JSON.stringify(restored)}`);
+	assert.equal(restored.ok === true && restored.restored, true);
+	assert.equal(fs.readFileSync(chunk, "utf8"), original, "逆运算结果必须与上游原始字节逐字相同");
+	assert.equal(status(bundle).state, "unpatched");
+});
+
+test("备份与 chunk 同目录：跨版本不串台，过期备份不得用于 restore", () => {
+	const root = tmpRoot();
+	const bundle = makeFakeBundle(root);
+	const chunk = path.join(bundle, "chunks", "chunk-AAAAAAAA.js");
+	const original = fs.readFileSync(chunk, "utf8");
+
+	// 备份落在 chunk 旁边（而不是全局单文件）—— pi 升级换 chunk 名时备份天然跟着换。
+	assert.equal(backupPathFor(chunk), `${chunk}.imagefix.bak`);
+
+	applyPatch({ bundleDir: bundle });
+	assert.equal(fs.existsSync(backupPathFor(chunk)), true, "apply 后同目录应有备份");
+	assert.equal(fs.readFileSync(backupPathFor(chunk), "utf8"), original);
+
+	// 模拟「pi 升级后残留的旧版本备份」：不含锚点的外来字节。
+	fs.writeFileSync(backupPathFor(chunk), "var stale=1;\n");
+	const refused = restorePatch({ bundleDir: bundle });
+	assert.equal(refused.ok, false);
+	assert.equal(refused.ok === false && refused.reason, "backup-mismatch");
+	assert.equal(fs.readFileSync(chunk, "utf8"), rewrite(original)!, "拒绝后 chunk 必须保持补丁态");
+
+	// 备份换回正确字节后 restore 照常。
+	fs.writeFileSync(backupPathFor(chunk), original);
+	const restored = restorePatch({ bundleDir: bundle });
+	assert.equal(restored.ok, true);
+	assert.equal(restored.ok === true && restored.restored, true);
+	assert.equal(fs.readFileSync(chunk, "utf8"), original);
 });
 
 test("仓库镜像与安装副本一致（改了这边就要 cp 过去）", () => {

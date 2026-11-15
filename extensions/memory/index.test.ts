@@ -97,8 +97,14 @@ interface Harness {
 	selects: Array<{ title: string; options: string[] }>;
 	/** 下一次 ctx.ui.select 返回的选项（测试注入）。 */
 	selectReply: string | undefined;
+	/** 选择器模型调用的计数（召回接线验证用；默认 0，因为 ctx 没挂 model）。 */
+	selectorCalls: string[];
+	/** 选择器回答（注入后再手动造一个带 model/modelRegistry 的 ctx 才走得到）。 */
+	selectorReply: string | undefined;
 	tool(name: string, params: unknown): Promise<{ text: string; details: unknown }>;
-	beforeAgentStart(): Promise<{ sections: Record<string, string> }>;
+	beforeAgentStart(options?: { prompt?: string; messageType?: string; withSelector?: boolean }): Promise<{
+		sections: Record<string, string>;
+	}>;
 	command(args: string): Promise<void>;
 }
 
@@ -160,6 +166,8 @@ async function loadHarness(): Promise<Harness> {
 		tool: async () => ({ text: "", details: undefined }),
 		beforeAgentStart: async () => ({ sections: {} }),
 		command: async () => {},
+		selectorCalls: [],
+		selectorReply: undefined,
 	};
 
 	const ctx = {
@@ -186,11 +194,30 @@ async function loadHarness(): Promise<Harness> {
 		return { text, details: result.details };
 	};
 
-	harness.beforeAgentStart = async () => {
+	harness.beforeAgentStart = async (options) => {
 		const handlers = extension.handlers.get("before_agent_start") ?? [];
 		const sections: Record<string, string> = {};
-		const event = { type: "before_agent_start", prompt: "hi", systemPromptOptions: { sections } };
-		for (const handler of handlers) await handler(event, ctx);
+		const event = {
+			type: "before_agent_start",
+			messageType: options?.messageType ?? "user",
+			prompt: options?.prompt ?? "hi",
+			systemPromptOptions: { sections },
+		};
+		// withSelector：给 ctx 挂上 model/modelRegistry，让召回分支真的走到选择器
+		const runCtx = options?.withSelector
+			? {
+					...ctx,
+					model: { provider: "test", id: "selector" },
+					modelRegistry: {
+						streamSimple: (_model: unknown, context: { messages: Array<{ content: Array<{ text: string }> }> }) => {
+							harness.selectorCalls.push(context.messages.map((m) => m.content.map((c) => c.text).join("")).join("\n"));
+							const text = harness.selectorReply ?? '{"selected_memories":[]}';
+							return { result: async () => ({ content: [{ type: "text", text }] }) };
+						},
+					},
+				}
+			: ctx;
+		for (const handler of handlers) await handler(event, runCtx);
 		return { sections };
 	};
 
@@ -319,6 +346,86 @@ test("手改正文文件后索引自动跟上（幂等）", { skip }, async () =
 	const mtime = fs.statSync(path.join(h.memoryDir, "MEMORY.md")).mtimeMs;
 	await h.beforeAgentStart();
 	assert.equal(fs.statSync(path.join(h.memoryDir, "MEMORY.md")).mtimeMs, mtime);
+});
+
+test("索引未截断时不调用召回选择器（零开销）", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+
+	await h.tool("memory_write", { name: "a", description: "d", type: "user", content: "c" });
+	await h.beforeAgentStart({ withSelector: true });
+	assert.deepEqual(h.selectorCalls, [], "索引用得下时不得起选择器");
+});
+
+test("索引被截断时召回未进索引的条目并注入", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+
+	// 造出超过 25KB 索引的库：每条 description 拉到 ~150 字符，150 条即超 25KB。
+	// modified 必须错开：`memory_write` 连着写会落在同一毫秒，排序退化到 name 就让断言失去意义。
+	const longDesc = "x".repeat(150);
+	for (let i = 0; i < 150; i++) {
+		await h.tool("memory_write", {
+			name: `m-${String(i).padStart(3, "0")}`,
+			description: `${longDesc} ${i}`,
+			type: "project",
+			content: `body ${i}`,
+		});
+		// 把刚写的那条 modified 改成各不相同的时间戳（i 越大越新）
+		const file = path.join(h.memoryDir, `m-${String(i).padStart(3, "0")}.md`);
+		const text = fs.readFileSync(file, "utf-8");
+		const stamp = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+		fs.writeFileSync(file, text.replace(/  modified: .*/, `  modified: ${stamp}`), "utf-8");
+	}
+	// 最后一次写入会重建索引，所以让 before_agent_start 自己再重建一次
+	const index = await (async () => {
+		await h.beforeAgentStart({ messageType: "custom", withSelector: true });
+		return fs.readFileSync(path.join(h.memoryDir, "MEMORY.md"), "utf-8");
+	})();
+	assert.ok(!index.includes("m-000"), "最旧的那条应被索引丢掉（modified 序）");
+	assert.ok(index.includes("m-149"), "最新的那条必须保住");
+
+	await h.beforeAgentStart({ prompt: "tell me about m-000", withSelector: true });
+	assert.equal(h.selectorCalls.length, 1, "索引超限时必须起一次选择器");
+	assert.ok(h.selectorCalls[0].includes("m-000"), "候选里必须包含被索引丢掉的条目");
+});
+
+test("自定义 run（非 user 消息）不触发召回", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+
+	const longDesc = "y".repeat(150);
+	for (let i = 0; i < 150; i++) {
+		await h.tool("memory_write", {
+			name: `c-${String(i).padStart(3, "0")}`,
+			description: `${longDesc} ${i}`,
+			type: "project",
+			content: `body ${i}`,
+		});
+	}
+	await h.beforeAgentStart({ prompt: "anything", messageType: "custom", withSelector: true });
+	assert.deepEqual(h.selectorCalls, [], "自定义 run 不应起选择器（同 CC 跳过内建 run）");
+});
+
+test("选择器失败/超时降级为不召回，注入不受影响", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+
+	const longDesc = "z".repeat(150);
+	for (let i = 0; i < 150; i++) {
+		await h.tool("memory_write", {
+			name: `f-${String(i).padStart(3, "0")}`,
+			description: `${longDesc} ${i}`,
+			type: "project",
+			content: `body ${i}`,
+		});
+	}
+	// 选择器回一个垃圾回答：解析为空 ⇒ 不注入召回块，但索引仍在
+	h.selectorReply = "I cannot help with that.";
+	const out = await h.beforeAgentStart({ prompt: "q", withSelector: true });
+	assert.ok(out.sections.memory, "召回失败不能吞掉纪律 + 索引");
+	assert.match(out.sections.memory, /# auto memory/);
+	assert.ok(!out.sections.memory.includes("Recalled from memory"));
 });
 
 test("memory_read 读正文 / 列全部 / 未命中", { skip }, async () => {

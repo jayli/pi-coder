@@ -567,3 +567,52 @@ test("标题行与卡片内容的左边界：工具名在列 2，行号在列 3"
 	// 行号数字（两位数）从列 3 起，故意与工具名的 `E`（列 2）错开一格
 	assert.equal(/\d/.exec(bodyLine)?.index, 3, `行号的首位数字应在列 3：${JSON.stringify(bodyLine)}`);
 });
+
+/**
+ * 红绿条（用户 2026-10-30 定）：标题行尾部 `[━━━───]`，绿 = 新增、红 = 删除，
+ * 固定 12 列（含括号）。这里验的是**真主题的转义**与两个工具都走同一条路。
+ */
+test("标题行尾部有红绿条：绿 = 新增、红 = 删除，固定 12 列", { skip }, () => {
+	assert.ok(theme);
+	const cell = "\u2501";
+	// 色槽与 statusline 分支后面的 `(+333 -9)` 同一对（用户 2026-10-30 定）：`success` / `error`。
+	// 1337 / coffee / nightfox 的 `toolDiffAdded` 是另一抺绿、catppuccin 的 `toolDiffRemoved` 是另一种红 ——
+	// 这里刻意断言为 `success` / `error`，写错了在真皮肤上看得出来。
+	const green = theme.getFgAnsi("success");
+	const red = theme.getFgAnsi("error");
+	const dim = theme.getFgAnsi("dim");
+	// 注：内置 `dark` 主题里 `success` 与 `toolDiffAdded` 恰好同值，所以这里没法用「两者不等」做区分 ——
+	// 槽名本身由 `title-row.test.ts` 的 recorder 用例确定（`success` / `error`），本用例只核对真主题转义。
+
+	// edit：一处改动 3 行 → 1 行（+1 -2 一类的短改动也画得出来）
+	const editArgs = { path: "src/core/game.js", edits: [{ oldText: "a\nb\nc\n", newText: "z\n" }] };
+	const editLine = renderTitle("edit", { args: editArgs })[0] ?? "";
+	const editPlain = plain(editLine);
+	assert.ok(editPlain.endsWith("]"), `edit 标题应以条收尾：${JSON.stringify(editPlain)}`);
+	assert.ok(editPlain.includes("["), `edit 标题应带条：${JSON.stringify(editPlain)}`);
+	assert.ok(editLine.includes(`${green}${cell}`), "条里应有绿段（success 槽，与 statusline 计数同色）");
+	assert.ok(editLine.includes(`${red}${cell}`), "条里应有红段（error 槽，与 statusline 计数同色）");
+	assert.ok(editLine.includes(`${dim}[`), "左括号应用 dim");
+	assert.ok(editLine.includes(`${dim}]`), "右括号应用 dim");
+
+	// 条的可见宽度恒为 12（含括号），与数字、路径无关
+	const barText = /\[[^\]]*\]$/.exec(editPlain)?.[0] ?? "";
+	assert.equal(widthOf(barText), 12, `条应恰好 12 列：${JSON.stringify(barText)}`);
+
+	// write：整份新增 ⇒ 整条绿
+	const writeLine = renderTitle("write", { args: { path: "src/new.ts", content: "a\nb\n" } })[0] ?? "";
+	const writePlain = plain(writeLine);
+	assert.ok(writePlain.endsWith("]"), `write 标题应以条收尾：${JSON.stringify(writePlain)}`);
+	const writeBar = /\[[^\]]*\]$/.exec(writePlain)?.[0] ?? "";
+	assert.equal(writeBar, `[${cell.repeat(10)}]`, `整份新增应整条绿：${JSON.stringify(writeBar)}`);
+
+	// 窄到装不下时先丢条，数字与路径仍在
+	const narrow = plain(renderTitle("edit", { args: editArgs }, 34)[0] ?? "");
+	assert.equal(narrow.endsWith("]"), false, `34 列下应丢条：${JSON.stringify(narrow)}`);
+	assert.ok(narrow.includes("(+1 -2)") || /[+-]\d/.test(narrow), `数字必须还在：${JSON.stringify(narrow)}`);
+	assert.equal(widthOf(renderTitle("edit", { args: editArgs }, 34)[0] ?? "") <= 34, true);
+
+	// 没有改动时不该凭空多出一条空条
+	const noop = plain(renderTitle("edit", { args: { path: "src/a.ts", edits: [{ oldText: "a", newText: "a" }] } })[0] ?? "");
+	assert.equal(noop.includes("["), false, `零改动不画条：${JSON.stringify(noop)}`);
+});

@@ -240,8 +240,49 @@ export function truncateDescription(desc: string, max = DESCRIPTION_MAX_CHARS): 
 	return `${oneLine.slice(0, max - 1).trimEnd()}…`;
 }
 
-/** 读目录里全部记忆（跳过索引与隐藏文件），按 name 排序。损坏文件跳过。 */
-export function loadMemories(dir: string): MemoryEntry[] {
+/** 索引条目的排列顺序。`name` 是加互通前的旧行为，`modified` 与 CC 扫描一致（最新在前）。 */
+export const MEMORY_ORDERS = ["name", "modified"] as const;
+export type MemoryOrder = (typeof MEMORY_ORDERS)[number];
+
+/** `modified` frontmatter → 毫秒时间戳；缺失或不可解析返回 undefined。 */
+function parseModified(entry: MemoryEntry): number | undefined {
+	if (!entry.modified) return undefined;
+	const parsed = Date.parse(entry.modified);
+	return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+/**
+ * 按指定顺序排列条目（原地不改，返回新数组）。
+ *
+ * `modified` 就是 CC 2.1.308 的顺序：`pMr` 扫描 `.sort((P,A)=>A.mtimeMs-P.mtimeMs)`
+ * 最新在前，`JYe`/`xGo` 都沿用 ⇒ 索引超限时丢的是**最旧**的，最新的一定保住。
+ * 退化链：`modified` 缺失/不可解析 → 文件 mtime → name（保证排序稳定，不随 readdir 顺序抖动）。
+ */
+export function sortMemories(entries: MemoryEntry[], order: MemoryOrder = "name", dir?: string): MemoryEntry[] {
+	const sorted = [...entries];
+	if (order === "name") {
+		sorted.sort((a, b) => a.name.localeCompare(b.name));
+		return sorted;
+	}
+	const mtimeOf = (entry: MemoryEntry): number => {
+		const fromFrontmatter = parseModified(entry);
+		if (fromFrontmatter !== undefined) return fromFrontmatter;
+		if (dir) {
+			try {
+				return fs.statSync(path.join(dir, entry.filename)).mtimeMs;
+			} catch {
+				// 文件读不到就退到最后一条兜底
+			}
+		}
+		return 0;
+	};
+	const stamps = new Map(sorted.map((entry) => [entry, mtimeOf(entry)]));
+	sorted.sort((a, b) => (stamps.get(b) as number) - (stamps.get(a) as number) || a.name.localeCompare(b.name));
+	return sorted;
+}
+
+/** 读目录里全部记忆（跳过索引与隐藏文件）。损坏文件跳过。 */
+export function loadMemories(dir: string, order: MemoryOrder = "name"): MemoryEntry[] {
 	let files: string[] = [];
 	try {
 		files = fs.readdirSync(dir).filter((f) => f.endsWith(".md") && f !== INDEX_FILENAME && !f.startsWith("."));
@@ -267,8 +308,7 @@ export function loadMemories(dir: string): MemoryEntry[] {
 			// 损坏文件跳过，不让一条坏记忆挡住整个库
 		}
 	}
-	entries.sort((a, b) => a.name.localeCompare(b.name));
-	return entries;
+	return sortMemories(entries, order, dir);
 }
 
 export interface IndexBuildResult {
@@ -276,11 +316,19 @@ export interface IndexBuildResult {
 	/** 被上限截断的条目数（>0 时注入里要附警告）。 */
 	droppedCount: number;
 	totalCount: number;
+	/** 真正进了索引的条目名（召回层据此判断哪些没被加载）。 */
+	keptNames: string[];
 }
 
-/** 从记忆条目机械生成索引（每条一行）。超 200 行 / 25KB 时截断并报告。 */
+/**
+ * 从记忆条目机械生成索引（每条一行）。超 200 行 / 25KB 时截断并报告。
+ *
+ * 阈值与 CC 2.1.308 逐位一致（`eU=200`、`fce=25000`）。**调用方负责排序**：传
+ * `sortMemories(entries, "modified")` 才是 CC 的行为（丢最旧）；传名字序则丢字母序靠后的。
+ */
 export function buildIndex(entries: MemoryEntry[]): IndexBuildResult {
 	const lines: string[] = ["# Memory Index", ""];
+	const keptNames: string[] = [];
 	let bytes = 0;
 	let kept = 0;
 	for (const entry of entries) {
@@ -288,10 +336,16 @@ export function buildIndex(entries: MemoryEntry[]): IndexBuildResult {
 		const lineBytes = Buffer.byteLength(line, "utf-8") + 1;
 		if (kept + 2 > INDEX_MAX_LINES || bytes + lineBytes > INDEX_MAX_BYTES) break;
 		lines.push(line);
+		keptNames.push(entry.name);
 		bytes += lineBytes;
 		kept++;
 	}
-	return { content: lines.join("\n") + "\n", droppedCount: entries.length - kept, totalCount: entries.length };
+	return {
+		content: lines.join("\n") + "\n",
+		droppedCount: entries.length - kept,
+		totalCount: entries.length,
+		keptNames,
+	};
 }
 
 /** 关键词检索：frontmatter 命中权重 3、正文权重 1，返回 top N。 */
