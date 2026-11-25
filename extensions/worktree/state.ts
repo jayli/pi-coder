@@ -1,5 +1,5 @@
 /**
- * worktree/state.ts — 「模型工具已建好、等这一轮结束后再切」的待办单例。
+ * worktree/state.ts — 「模型工具已准备好、等这一轮结束后再切」的待办单例（进入与退出共用）。
  *
  * ## 为什么要挂 globalThis
  *
@@ -15,13 +15,20 @@
  * 再派发内部命令完成切换。
  */
 
-/** 待进入的 worktree。 */
+/** 待切换的目标（进入一棵 worktree，或退回主仓根）。 */
 export interface Pending {
-	/** worktree 的绝对路径。 */
+	/**
+	 * 方向：`enter` 进树，`exit` 回主仓。
+	 *
+	 * `agent_settled` 拿它决定派发 `/worktree __enter` 还是 `__exit`；两个内部命令共用
+	 * 同一条轮次边界通道（回合中途替换 runtime 会被 pi 判 stale）。
+	 */
+	kind: "enter" | "exit";
+	/** 目标的绝对路径（enter 是 worktree，exit 是主仓根）。 */
 	path: string;
-	/** 目标分支名。 */
+	/** 目标分支名（读不到就空串，续句会换成不提分支的说法）。 */
 	branch: string;
-	/** 主仓根：退出时要用。 */
+	/** 主仓根：exit 的目的地就是它，也是取证时「本来从哪里来」的记录。 */
 	repoRoot: string;
 	/** 登记时间（毫秒）。 */
 	requestedAt: number;

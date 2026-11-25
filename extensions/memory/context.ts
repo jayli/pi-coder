@@ -10,7 +10,12 @@
  * memory_write/forget 时变化，字节天然稳定，不需要 pi-memory 那套快照机制。
  */
 
-import { buildIndex, type MemoryEntry } from "./store.ts";
+import { buildIndex, truncateDescription, type MemoryEntry } from "./store.ts";
+
+/** 溢出清单最多列几条（每条 ~100 字符 ⇒ 约 2KB，远小于召回注入的 5 条全文）。 */
+export const OVERFLOW_LIST_MAX = 20;
+/** 溢出清单里单条描述的字符上限（只需要够判相关性，全文靠 memory_read）。 */
+export const OVERFLOW_DESC_CHARS = 80;
 
 /** 注入纪律文本（模型每次会话都看到的行为契约）。 */
 export const MEMORY_DISCIPLINE = `# auto memory
@@ -73,6 +78,16 @@ export function buildMemoryContext(entries: MemoryEntry[]): MemoryContextResult 
 			"",
 			`> WARNING: ${index.droppedCount} of ${index.totalCount} memories are over the index read limit and were NOT loaded. Merge or delete stale memories with memory_write / memory_forget.`,
 		);
+		// 溢出清单（2026-11-25）：只报数量时模型不知道被丢的是哪几条，连 memory_read 都发不起。
+		// 列名字 + 短描述，零模型成本（不跑选择器），模型自己判要不要取全文。
+		const shown = index.droppedEntries.slice(0, OVERFLOW_LIST_MAX);
+		parts.push("", "### Not loaded into the index (read with memory_read <name> if relevant)", "");
+		for (const entry of shown) {
+			const desc = truncateDescription(entry.description, OVERFLOW_DESC_CHARS) || "(no description)";
+			parts.push(`- ${entry.name} — ${desc}`);
+		}
+		const rest = index.droppedEntries.length - shown.length;
+		if (rest > 0) parts.push(`… +${rest} more (use memory_search to find them)`);
 	}
 	parts.push(
 		"",

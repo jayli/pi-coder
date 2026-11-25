@@ -216,8 +216,7 @@ export function listWorktrees(repoRoot: string, runGit: RunGit = defaultRunGit):
 /**
  * 删掉一个 worktree。**不带 `--force`**：带未提交改动的树删除会被 git 拒绝，
  * 我们原样把拒绝理由交回去（静默删掉别人的成果是比"删不掉"更糟的失败）。
- */
-export function removeWorktree(
+ */export function removeWorktree(
 	repoRoot: string,
 	target: string,
 	runGit: RunGit = defaultRunGit,
@@ -229,6 +228,32 @@ export function removeWorktree(
 	// `.git/worktrees/<name>` 的残记录用 prune 收尾；目录已由 remove 删掉
 	runGit(["worktree", "prune"], repoRoot);
 	return { ok: true };
+}
+
+export type ExitTargetResult =
+	| { ok: true; path: string; branch: string; needed: boolean }
+	| { ok: false; reason: string };
+
+/**
+ * 「退出要去哪里」—— `/worktree exit` 与模型工具的 `action:"exit"` 共用这一份。
+ *
+ * `path` 总是主仓根（`repoInfo` 的 `repoRoot`，linked worktree 里也指向主仓），`branch`
+ * 取主仓当前分支（读不到就空串，续句会换成不提分支的说法）。
+ *
+ * `needed` 把「该不该真的切」从调用方手里拿走：linked worktree 里要切，**cwd 已消失也要切**
+ * （典型形态：活干完、合并进主干、树被删掉，会话 cwd 还钉在原地 —— 此时祖先探测报
+ * `isLinkedWorktree=false`，但用户/模型恰恰最需要 exit）；已经在主仓根就不必白白重建 runtime。
+ */
+export function exitTarget(cwd: string, runGit: RunGit = defaultRunGit): ExitTargetResult {
+	const info = repoInfo(cwd, runGit);
+	if (!info.ok) return info;
+	const branch = listWorktrees(info.info.repoRoot, runGit).find((w) => w.path === info.info.repoRoot)?.branch ?? "";
+	return {
+		ok: true,
+		path: info.info.repoRoot,
+		branch,
+		needed: info.info.isLinkedWorktree || info.info.cwdMissing,
+	};
 }
 
 function realpath(target: string): string {

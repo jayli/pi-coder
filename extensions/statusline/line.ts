@@ -98,11 +98,20 @@ export const STATUS_PRIORITY = ["plan-mode"] as const;
 const MAX_STATUS_ITEMS = 5;
 
 /** 主行：`🅼 x/xhigh[/1M] | Ctx 0.0% | \u15cc branch (+a -b)[ | 状态]`，各段已着色。 */
+export interface MainLineOptions {
+	/**
+	 * false = 分支段只画 `\u15cc <branch>`，把 `(+a -b)` 留给调用方（`composeFooterLines`
+	 * 要把它钉在行尾，所以必须能单独拿到不带计数的那截）。默认 true。
+	 */
+	includeDiffStat?: boolean;
+}
+
 export function formatMainLine(
 	theme: StatuslineTheme,
 	source: StatuslineSource,
 	git: StatuslineGitSource,
 	state: StatuslineState,
+	options: MainLineOptions = {},
 ): string {
 	const branch = git.getGitBranch();
 	// 一次读两处用：上下文徽标与 `Ctx x%` 的分母必须是同一个窗口（虚拟模型的限额解析走它）。
@@ -110,7 +119,7 @@ export function formatMainLine(
 	const segments = [
 		formatModelSegment(theme, source, usage?.contextWindow),
 		formatContextSegment(theme, usage),
-		formatBranchSegment(theme, branch, state.diffStat),
+		formatBranchSegment(theme, branch, state.diffStat, options.includeDiffStat !== false),
 		formatStateSegment(theme, git, state),
 	].filter((segment): segment is string => Boolean(segment));
 	return segments.join(dim(theme, SEPARATOR));
@@ -118,12 +127,15 @@ export function formatMainLine(
 
 /**
  * footer 的完整输出：一个主行（+ 可选状态行 + 可选后台任务 dock 行），行首恒缩进一格，
- * 超长只截断省略、绝不折行。`truncate` 由 index.ts 注入 pi-tui 的 `truncateToWidth`
- * （ANSI / 宽字符安全），这样这条关键约定也能在单测里直接断言。
+ * 超长只截断省略、绝不折行。`truncate` / `measure` 由 index.ts 注入 pi-tui 的
+ * `truncateToWidth` / `visibleWidth`（ANSI / 宽字符安全），这样这条关键约定也能在单测里直接断言。
  *
  * dock 行（background-tasks 的保留键）从拼接的第二行里**抽出来**单独渲染成最后一行：
  * 它既不占 5 条 status 的预算，也不会与长 cwd 同行被截断 —— 用户要的就是「最底部
  * 永远看得见的后台任务状态」。
+ *
+ * 主行装不下时 **`(+a -b)` 优先**：分支名太长会把计数挤掉，而计数是用户 2026-11-23 点名
+ * 必须看得见的信息，所以它被钉到最右列、让其余部分让位（详见 `renderMainLine`）。
  */
 export function composeFooterLines(
 	theme: StatuslineTheme,
@@ -132,9 +144,10 @@ export function composeFooterLines(
 	state: StatuslineState,
 	width: number,
 	truncate: (text: string, width: number, ellipsis: string) => string,
+	measure: (text: string) => number,
 ): string[] {
 	if (width <= 0) return [];
-	const lines = [`${LEADING_INDENT}${formatMainLine(theme, source, git, state)}`];
+	const lines = [renderMainLine(theme, source, git, state, width, truncate, measure)];
 	const dock = git.getExtensionStatuses().get(BACKGROUND_DOCK_STATUS_KEY);
 	const statuses = formatExtensionStatuses(theme, git);
 	if (statuses) lines.push(`${LEADING_INDENT}${statuses}`);
@@ -150,7 +163,63 @@ export function composeFooterLines(
 			if (row.trim().length > 0) lines.push(`${LEADING_INDENT}${row}`);
 		}
 	}
-	return lines.map((line) => truncate(line, width, ELLIPSIS));
+	// 主行已经由 `renderMainLine` 收到宽度内（且已按需把计数钉到右边界），不能再截一道 ——
+	// 截两道会把 `…` 盖在计数上，正好是本轮要消灭的行为。
+	return lines.map((line, index) => (index === 0 ? line : truncate(line, width, ELLIPSIS)));
+}
+
+/**
+ * 主行：装得下就逐字节照旧；装不下时把 `(+a -b)` **钉在最右列**。
+ *
+ * 用户 2026-11-23 定的优先顺序：分支名可以被缩（它长），行变更计数不行 —— 它是「这轮改了多少」
+ * 的唯一读数。旧形态里计数跟在分支名后面，整行一过 `truncateToWidth` 先掉的就是它。
+ *
+ * 做法不是真去盖字（那要按列切 ANSI 字符串，宽字符 / 超链接全得自己算），而是截断 + 补空：
+ * 先把不带计数的整行截到 `width - 计数宽`，中间用空格补齐，计数落在最右列。可见结果与
+ * 「把右边的字用计数遮掉」逐个字形相同，而宽度仍然一行一格不超。
+ *
+ * 三种回退：
+ * - 主行本来就装得下（常见情况）—— 计数照旧紧跟分支名，一行不动；
+ * - 不在 git 仓库（没有计数可钉）—— 普通截断；
+ * - 连计数自己都放不下（极窄终端）—— 普通截断，不留半截计数。
+ */
+function renderMainLine(
+	theme: StatuslineTheme,
+	source: StatuslineSource,
+	git: StatuslineGitSource,
+	state: StatuslineState,
+	width: number,
+	truncate: (text: string, width: number, ellipsis: string) => string,
+	measure: (text: string) => number,
+): string {
+	const full = `${LEADING_INDENT}${formatMainLine(theme, source, git, state)}`;
+	if (measure(full) <= width) return full;
+	const pinned = pinDiffStat(theme, source, git, state, width, truncate, measure);
+	return pinned ?? truncate(full, width, ELLIPSIS);
+}
+
+function pinDiffStat(
+	theme: StatuslineTheme,
+	source: StatuslineSource,
+	git: StatuslineGitSource,
+	state: StatuslineState,
+	width: number,
+	truncate: (text: string, width: number, ellipsis: string) => string,
+	measure: (text: string) => number,
+): string | undefined {
+	if (!git.getGitBranch()) return undefined;
+	const stat = formatDiffStat(theme, state.diffStat);
+	const available = width - measure(LEADING_INDENT);
+	const statWidth = measure(stat);
+	if (statWidth >= available) return undefined;
+	const head = truncate(
+		`${LEADING_INDENT}${formatMainLine(theme, source, git, state, { includeDiffStat: false })}`,
+		available - statWidth,
+		ELLIPSIS,
+	);
+	// 截断后可能短于预算（宽字符挤不下整字素），补空格把计数推到右边界；至少留一格间隔。
+	const gap = " ".repeat(Math.max(1, width - measure(head) - statWidth));
+	return `${head}${gap}${stat}`;
 }
 
 /**
@@ -239,6 +308,9 @@ function formatContextSegment(
  * 分隔从 ` | ` 变成一个空格，括号内的 `,` 也换成空格。计数与分支同属「这个工作区的
  * git 状态」，读起来是一件事，分开两段反而让主行多一个分隔符。
  *
+ * 2026-11-23 加了 `withDiffStat = false` 那条路：`composeFooterLines` 在**主行装不下**时
+ * 要单独把计数钉到行尾（宁可盖掉后面的字，也不能让它被截掉），所以这一段得能只画分支名。
+ *
  * 不在 git 仓库时只画 `\u15cc no git`：合并前那一段是 `\u15cc no git | (no git)`，
  * 两个分支各说一遍同一件事；现在同处一段，重复的那半句直接去掉。
  */
@@ -246,11 +318,18 @@ function formatBranchSegment(
 	theme: StatuslineTheme,
 	branch: string | null,
 	diffStat: DiffStat | undefined,
+	withDiffStat: boolean,
 ): string {
 	if (!branch) return dim(theme, `${BRANCH_ICON} no git`);
+	const head = `${dim(theme, BRANCH_ICON)} ${theme.fg("accent", branch)}`;
+	return withDiffStat ? `${head} ${formatDiffStat(theme, diffStat)}` : head;
+}
+
+/** 行变更计数 `(+a -b)`：括号 `dim`、新增 `success`、删除 `error`。 */
+export function formatDiffStat(theme: StatuslineTheme, diffStat: DiffStat | undefined): string {
 	return (
-		`${dim(theme, BRANCH_ICON)} ${theme.fg("accent", branch)} ` +
-		`${dim(theme, "(")}${theme.fg("success", `+${diffStat?.added ?? 0}`)}${dim(theme, " ")}${theme.fg("error", `-${diffStat?.deleted ?? 0}`)}${dim(theme, ")")}`
+		`${dim(theme, "(")}${theme.fg("success", `+${diffStat?.added ?? 0}`)}${dim(theme, " ")}` +
+		`${theme.fg("error", `-${diffStat?.deleted ?? 0}`)}${dim(theme, ")")}`
 	);
 }
 

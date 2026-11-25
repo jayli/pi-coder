@@ -51,6 +51,14 @@ import {
 const plain: StatuslineTheme = { fg: (_color, text) => text };
 const painted: StatuslineTheme = { fg: (color, text) => `${color}(${text})` };
 
+/**
+ * `composeFooterLines` 的两个注入量：真实现是 pi-tui 的 `truncateToWidth` / `visibleWidth`，
+ * 用例里按码位算就够 —— 本文件出现的字符全是 1 列。
+ */
+const measure = (text: string) => [...text].length;
+const truncateByCodePoint = (text: string, max: number, ellipsis: string) =>
+	[...text].length > max ? `${[...text].slice(0, max - 1).join("")}${ellipsis}` : text;
+
 const FLASH = { id: "qwen3.8-flash" };
 const DOC = "\u{1f17c} qwen3.8-flash/xhigh | Ctx 0.0%";
 
@@ -355,6 +363,7 @@ describe("formatMainLine", () => {
 				stateOf(),
 				200,
 				(text) => text,
+				measure,
 			);
 			assert.ok(lines[0]?.endsWith(`| ${REPORTING_LABEL}`), lines[0]);
 			assert.equal(lines[1]?.includes(REPORTING_LABEL), false, `第二行不该重复：${lines[1]}`);
@@ -485,6 +494,7 @@ describe("composeFooterLines", () => {
 			stateOf(),
 			200,
 			truncate,
+			measure,
 		);
 		assert.equal(lines.length, 2);
 		for (const line of lines) {
@@ -497,19 +507,21 @@ describe("composeFooterLines", () => {
 	});
 
 	it("emits a single line when no other extension set a status", () => {
-		const lines = composeFooterLines(plain, sourceOf(), gitOf("main"), stateOf(), 200, (t) => t);
+		const lines = composeFooterLines(plain, sourceOf(), gitOf("main"), stateOf(), 200, (t) => t, measure);
 		assert.equal(lines.length, 1);
 	});
 
 	it("truncates an over-long line and leaves a short one intact", () => {
+		// 这一条走的是「没有 diff 计数可钉」的回退路（不在 git 仓库）；钉计数的行为见下一节。
 		const { calls, truncate } = recorder();
 		const lines = composeFooterLines(
 			plain,
 			sourceOf(),
-			gitOf("main", new Map([["cwd", " 📁 /tmp/repo"]])),
+			gitOf(null, new Map([["cwd", " 📁 /tmp/repo"]])),
 			stateOf(),
 			20,
 			truncate,
+			measure,
 		);
 		assert.equal(calls.length, 2);
 		assert.equal(calls[0]?.width, 20);
@@ -521,7 +533,10 @@ describe("composeFooterLines", () => {
 	});
 
 	it("renders nothing for a non-positive width", () => {
-		assert.deepEqual(composeFooterLines(plain, sourceOf(), gitOf("main"), stateOf(), 0, (t) => t), []);
+		assert.deepEqual(
+			composeFooterLines(plain, sourceOf(), gitOf("main"), stateOf(), 0, (t) => t, measure),
+			[],
+		);
 	});
 });
 
@@ -529,7 +544,15 @@ describe("composeFooterLines — background-task dock row", () => {
 	const DOCK = "⚙ bg_1 running 12s · npm run test --silent";
 
 	function lines(statuses: Map<string, string>, width = 200) {
-		return composeFooterLines(plain, sourceOf(), gitOf("main", statuses), stateOf(), width, (t) => t);
+		return composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", statuses),
+			stateOf(),
+			width,
+			(t) => t,
+			measure,
+		);
 	}
 
 	it("renders the dock as its own last row, out of the joined status line", () => {
@@ -566,6 +589,7 @@ describe("composeFooterLines — background-task dock row", () => {
 			stateOf(),
 			200,
 			(t) => t,
+			measure,
 		);
 		assert.equal(rendered.length, 2, "没有其它 status 时只有主行 + dock 行");
 		assert.equal(rendered[1], ` ${coloured}`, "不能再包一层 muted");
@@ -598,6 +622,7 @@ describe("composeFooterLines — background-task dock row", () => {
 			stateOf(),
 			30,
 			truncate,
+			measure,
 		);
 		assert.equal(rendered.length, 2);
 		const dock = rendered[1]!;
@@ -668,11 +693,108 @@ describe("composeFooterLines — background-task dock row", () => {
 			stateOf(),
 			30,
 			truncate,
+			measure,
 		);
 		assert.equal(rendered.length, 3);
 		for (const row of rendered.slice(1)) {
 			assert.ok([...row].length <= 30, `${row} 超宽`);
 		}
 		assert.ok(rendered[1]!.includes("bg_1 running 12s"), "第一行头部三段永远看得见");
+	});
+});
+
+describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）", () => {
+	const LONG_BRANCH = "feat/kv9-carbine-and-rainy-lighting-with-a-very-long-name";
+
+	function render(width: number, branch = LONG_BRANCH, diffStat = { added: 3, deleted: 23 }) {
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf(branch),
+			stateOf({ diffStat }),
+			width,
+			truncateByCodePoint,
+			measure,
+		);
+		return lines[0] ?? "";
+	}
+
+	it("把计数钉在最右列，分支名被截断", () => {
+		const line = render(50);
+		assert.equal([...line].length, 50, line);
+		assert.ok(line.endsWith("(+3 -23)"), `计数必须在行尾：${line}`);
+		assert.ok(line.includes(ELLIPSIS), `分支名该被截断：${line}`);
+		// 铺满 + 右对齐：省略号与计数之间只有一格间隔。
+		assert.ok(line.endsWith(`${ELLIPSIS} (+3 -23)`), line);
+	});
+
+	it("终端越宽，被保住的模型段与分支前缀越多，计数位置不变", () => {
+		for (const width of [46, 60, 80]) {
+			const line = render(width);
+			assert.equal([...line].length, width, `${width}: ${line}`);
+			assert.ok(line.endsWith("(+3 -23)"), `${width}: ${line}`);
+			assert.ok(line.startsWith(`${LEADING_INDENT}${DOC}`), `${width}: ${line}`);
+		}
+	});
+
+	it("主行装得下时一个字节都不改（计数照旧紧跟分支名）", () => {
+		const short = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main"),
+			stateOf({ diffStat: { added: 12, deleted: 3 } }),
+			200,
+			truncateByCodePoint,
+			measure,
+		);
+		assert.equal(short[0], ` ${DOC} | \u15cc main (+12 -3)`);
+	});
+
+	it("窄到连计数都放不下时退回普通截断，不留半截计数", () => {
+		const line = render(9);
+		assert.equal([...line].length, 9, line);
+		assert.equal(line.includes("(+3"), false, line);
+	});
+
+	it("不在 git 仓库时没有计数可钉，仍是普通截断", () => {
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf(null),
+			stateOf({ diffStat: { added: 3, deleted: 23 } }),
+			20,
+			truncateByCodePoint,
+			measure,
+		);
+		assert.equal([...(lines[0] ?? "")].length, 20, lines[0]);
+		assert.ok(lines[0]?.endsWith(ELLIPSIS), lines[0]);
+	});
+
+	it("着色槽不变：括号 dim、新增 success、删除 error", () => {
+		// 挪位置不改配色 —— 用户可以接受被盖住的字换色，但不是计数本身的颜色。
+		const lines = composeFooterLines(
+			painted,
+			sourceOf(),
+			gitOf(LONG_BRANCH),
+			stateOf({ diffStat: { added: 3, deleted: 23 } }),
+			50,
+			truncateByCodePoint,
+			measure,
+		);
+		assert.ok(lines[0]?.endsWith("dim(()success(+3)dim( )error(-23)dim())"), lines[0]);
+	});
+
+	it("第二行不受影响（钉计数只动主行）", () => {
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf(LONG_BRANCH, new Map([["cwd", " 📁 /tmp/repo"]])),
+			stateOf({ diffStat: { added: 3, deleted: 23 } }),
+			50,
+			truncateByCodePoint,
+			measure,
+		);
+		assert.equal(lines.length, 2);
+		assert.equal(lines[1], " 📁 /tmp/repo");
 	});
 });

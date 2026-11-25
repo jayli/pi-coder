@@ -152,6 +152,38 @@ function worktreeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 	return (env.PI_BACKGROUND_TASKS_WORKTREE ?? "").trim().toLowerCase() !== "off";
 }
 
+/**
+ * 命令前置 `set -o pipefail`（默认开）。`PI_BACKGROUND_PIPEFAIL=off` 退回旧语义。
+ *
+ * 为什么默认开：2026-11-25 mc-heavy 阴影会话里 71 个后台任务有 12 个日志写着
+ * `1 failed` 却报 `exit=0`，因为那 12 条全接了 `| tail -N`。模型据此把红当成绿。
+ * 代价（已知、写进工具描述）：`yes | head -1` 因上游 SIGPIPE 报 141、
+ * `cmd | grep -q` 不匹配报 1 —— 靠 grep 退出码当布尔用的命令需要这个退路。
+ */
+function pipefailEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return (env.PI_BACKGROUND_PIPEFAIL ?? "").trim().toLowerCase() !== "off";
+}
+
+/** 终态通知带日志尾部摘要（默认开）。`PI_BACKGROUND_NOTIFY_TAIL=off` 关掉。 */
+function notifyTailEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return (env.PI_BACKGROUND_NOTIFY_TAIL ?? "").trim().toLowerCase() !== "off";
+}
+
+/** 摘要带几行非空输出。三行足够装下 runner 的结论行，又不致于把通知撑成一屏。 */
+const NOTIFY_TAIL_LINES = 3;
+/** 单行摘要的字符上限（超出截尾）。 */
+const NOTIFY_TAIL_LINE_CHARS = 200;
+/** 读日志尾部时只看这么多字符（避免为一行摘要把十 MB 日志读进内存）。 */
+const NOTIFY_TAIL_READ_CHARS = 8_000;
+/**
+ * 终态通知的微批窗口（毫秒）。
+ *
+ * 400ms 是拿 `cleanupWorktree` 的实测量级（100–300ms）定的：同一批完成的任务要等
+ * 各自的 worktree 清完才会陆续到达，窗口太短就收不齐、合不成一条。
+ * 代价：单任务的通知晚 400ms 落地（相对于它本来就要等的 worktree 清理，不显著）。
+ */
+const NOTICE_BATCH_MS = 400;
+
 /** 日志根目录：`PI_BACKGROUND_TASKS_DIR` 覆盖，否则 `<agentDir>/bg-tasks`。 */
 function resolveLogRoot(env: NodeJS.ProcessEnv = process.env): string {
 	const override = env.PI_BACKGROUND_TASKS_DIR;
@@ -176,8 +208,67 @@ function taskDetails(task: BackgroundTask, now: number) {
 		endedAt: task.endedAt,
 		exitCode: task.exitCode,
 		signal: task.signal,
+		// 渲染器的结局灯要读它（exit 0 但输出写着失败 → 红点），所以必须进快照。
+		failureSignals: task.failureSignals,
 		elapsedMs: (task.endedAt ?? now) - task.startedAt,
 	};
+}
+
+/**
+ * 「exit 0 但输出报告失败」的并列陈述。
+ *
+ * 为什么需要它：`exitCode` 是事实、不改写，但 runner 把失败写进 stdout 却 exit 0
+ * 是真实存在的形态（脚本 `|| true`、自带吞错的 wrapper）。只报 exit 0 等于把红说成绿。
+ * 返回空数组 = 无矛盾（绝大多数任务）。
+ */
+function failureConflictLines(task: BackgroundTask): string[] {
+	if (task.status === "killed") return [];
+	if (task.exitCode !== 0) return []; // 已经报了失败，不需要并列
+	if (task.failureSignals.length === 0) return [];
+	return [
+		"WARNING: exit 0, but the output reports failures:",
+		...task.failureSignals.map((line) => `  ${line}`),
+	];
+}
+
+/**
+ * 日志尾部的非空行（给终态通知的摘要用）。
+ *
+ * **读文件而不读环形缓冲，也不调 readOutput**：后者会推进 `readOffset`，把模型下一次
+ * `background_output` 的增量起点悄悄吐掉一段（`/background <id>` 同样为此直读文件）。
+ */
+function logTailLines(task: BackgroundTask, count: number): string[] {
+	if (count <= 0) return [];
+	let text = "";
+	try {
+		const content = fs.readFileSync(task.logPath, "utf-8");
+		text = content.length > NOTIFY_TAIL_READ_CHARS ? content.slice(-NOTIFY_TAIL_READ_CHARS) : content;
+	} catch {
+		return [];
+	}
+	const lines = text.split("\n").map((line) => line.trimEnd()).filter((line) => line.trim() !== "");
+	return lines.slice(-count).map((line) => (line.length > NOTIFY_TAIL_LINE_CHARS ? `${line.slice(0, NOTIFY_TAIL_LINE_CHARS - 1)}…` : line));
+}
+
+/** 尾部摘要行（`PI_BACKGROUND_NOTIFY_TAIL=off` 时为空）。 */
+function outputTailLines(task: BackgroundTask): string[] {
+	if (!notifyTailEnabled()) return [];
+	const lines = logTailLines(task, NOTIFY_TAIL_LINES);
+	if (lines.length === 0) return [];
+	return ["Output tail:", ...lines.map((line) => `  ${line}`)];
+}
+
+/**
+ * 通知标题。单任务逐字节沿用旧文案；合并时列前两个 id，再多折成 `+N more`。
+ *
+ * 三个以上全列会把窄终端的标题行撑成两行，而标题只需要回答「哪一批结束了」。
+ */
+function notificationTitle(taskId: unknown, batch: unknown): string {
+	const ids = Array.isArray(batch) ? batch.map((id) => String(id)) : [];
+	if (ids.length <= 1) return `Background task ${String(taskId ?? "")} finished`;
+	const head = ids.slice(0, 2).join(", ");
+	const rest = ids.length > 2 ? ` +${ids.length - 2} more` : "";
+	return `Background tasks ${head}${rest} finished`;
 }
 
 /**
@@ -186,6 +277,9 @@ function taskDetails(task: BackgroundTask, now: number) {
  * **没有「这是终态事实，不需要再调 background_output 确认状态」那句**（用户 2026-10-18 定）：
  * 同一句话已经写在 `run_in_background` 的 description / promptGuidelines 里，通知里每次重复
  * 一遍是纯冗余。「别为了确认状态而轮询」这条纪律仍由工具描述承载。
+ *
+ * **尾部摘要（2026-11-25）**：带最后三行输出。不带它时通知只有「结束了 + 日志路径」，
+ * 模型拿不到任何结果信号，于是默认动作变成「先 background_output 拿正文」—— 实测 144 次。
  */
 function buildNotification(task: BackgroundTask, now: number, extraLines: readonly string[] = []): string {
 	const outcome =
@@ -198,7 +292,9 @@ function buildNotification(task: BackgroundTask, now: number, extraLines: readon
 		"<background-task-notification>",
 		`Background task ${task.id} ${outcome}, ran ${formatElapsed((task.endedAt ?? now) - task.startedAt)}.`,
 		`Command: ${truncateCommand(task.command, 120)}`,
+		...failureConflictLines(task),
 		...extraLines,
+		...outputTailLines(task),
 		`Full log: ${task.logPath}`,
 		"</background-task-notification>",
 	].join("\n");
@@ -608,6 +704,87 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	let disposed = false;
 	let logDir = "";
 
+	// ── 终态通知的去重与微批合并（2026-11-25）─────────────────────
+	//
+	// 实测（mc-heavy 阴影会话）：一个边界上一次性注入 **32 条**已经读过的终态通知，
+	// 模型在思考里写「These are all terminal notifications … I already read and consumed」。
+	// 根因两条：① 已经由 `background_output` 交付过结果的任务照发通知；
+	// ② `deliverAs:"followUp"` 的语义是「等 agent 没有更多工具调用」，于是同一批完成的
+	// 任务全堆到同一个边界。去重治①，微批合并治②。
+
+	/** 已经通过 `background_output` 把终态交给模型的任务 id。 */
+	const reportedTerminals = new Set<string>();
+	/** 待注入的终态（同一窗口内累积，flush 时合成一条）。 */
+	let pendingNotices: Array<{ task: BackgroundTask; notice: string | undefined }> = [];
+	let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/**
+	 * 排一次 flush。
+	 *
+	 * 窗口取 `NOTICE_BATCH_MS` 而不是 0：同一批完成的任务的 `exit` 事件要经过
+	 * `await cleanupWorktree`（每个 100–300ms）才陆续到达，0ms 收不齐它们；
+	 * 同时这段窗口也是模型「先 poll 拿到结果」的机会，flush 前再筛一道就能把
+	 * 那些已被工具交付的任务整条去掉。`unref`：不能吊住 pi 的退出。
+	 */
+	function armNoticeFlush(): void {
+		if (noticeTimer !== undefined) return;
+		const timer = setTimeout(() => {
+			noticeTimer = undefined;
+			flushNotices();
+		}, NOTICE_BATCH_MS);
+		timer.unref?.();
+		noticeTimer = timer;
+	}
+
+	/**
+	 * 把待注入的终态合成**一条**消息。
+	 *
+	 * 单个任务时正文与旧形态一致（只多了尾部摘要行）—— 21 个既有渲染用例靠这一点不动。
+	 * 多个时每个任务一段（各自的矛盾行 / worktree 处置 / 尾部摘要都在），
+	 * `details.task` 取**最后一个**（渲染器的标题与点色按它走），`details.batch` 记全部 id。
+	 */
+	function flushNotices(): void {
+		const batch = pendingNotices;
+		pendingNotices = [];
+		if (batch.length === 0) return;
+		const reg = registry;
+		if (disposed || reg === undefined) return;
+		// flush 前再筛一道：微批窗口里模型可能刚好把其中某个读走了。
+		const fresh = batch.filter((entry) => !reportedTerminals.has(entry.task.id));
+		if (fresh.length === 0) return;
+		const now = Date.now();
+		const last = fresh[fresh.length - 1]!;
+		const bodies = fresh.map((entry) => buildNotification(entry.task, now, entry.notice ? [entry.notice] : []));
+		// 单任务：逐字节沿用旧形态（包裹标签只有一层）。多任务：外层一层包裹，
+		// 内层各段去掉自己的包裹标签（否则模型会看到嵌套的同名标签）。
+		const content =
+			fresh.length === 1
+				? bodies[0]!
+				: [
+						"<background-task-notification>",
+						`${fresh.length} background tasks finished.`,
+						...bodies.map((body) => body.replace(/^<background-task-notification>\n?/, "").replace(/\n?<\/background-task-notification>$/, "")),
+						"</background-task-notification>",
+					].join("\n");
+		pi.sendMessage(
+			{
+				customType: CUSTOM_TYPE,
+				content,
+				display: true,
+				details: {
+					kind: "terminal",
+					task: taskDetails(last.task, now),
+					worktreeNotice: last.notice,
+					...(fresh.length > 1 ? { batch: fresh.map((entry) => entry.task.id) } : {}),
+					// 这块消息讲的是最后那个任务，表里只留「在跑的 + 它」并加 →
+					...taskSnapshotDetails(reg, now, last.task.id),
+				},
+			},
+			// 空闲 → 直接起一轮；流式中 → 排到本轮结束后（不打断当前推理）
+			{ triggerTurn: true, deliverAs: lastCtx?.isIdle?.() ? undefined : "followUp" },
+		);
+	}
+
 	// ── statusline 任务 dock ───────────────────────────────────────────────
 
 	const DOCK_DISABLED =
@@ -684,6 +861,9 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	// 新工厂重新跑，这里的复位不会漏。
 	pi.on("session_start", () => {
 		disposed = false;
+		// 新会话不继承上一会话的「已报告」名单与待注入队列。
+		reportedTerminals.clear();
+		pendingNotices = [];
 		// 新会话还没有「本轮」：不让上一轮的回合状态漏进来（否则第一轮刚起的长任务
 		// 会立刻被标成「本轮已结束」）。
 		turnSettledAt = undefined;
@@ -747,26 +927,11 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 			// 只认当前 registry 的任务：会话替换后新建了 registry，
 			// 旧会话被 killAll 的任务的迟到 exit 不该注入新会话。
 			if (disposed || reg !== registry) return;
-			// 终态报告的末尾也贴一张任务总览表（用户 2026-10-18 定：与 `run_in_background`
-			// 的块同一张表、同一份快照形状）。快照在**这个时刻**冻结 —— 通知落地后其他任务
-			// 的状态变化不会重绘这张表，与工具块的口径一致（`table.ts` 决定 1）。
-			const now = Date.now();
-			pi.sendMessage(
-				{
-					customType: CUSTOM_TYPE,
-					content: buildNotification(task, now, notice ? [notice] : []),
-					display: true,
-					details: {
-						kind: "terminal",
-						task: taskDetails(task, now),
-						worktreeNotice: notice,
-						// 这块消息讲的是 `task`，表里就只留「在跑的 + 刚结束的这个」并给它加 →
-						...taskSnapshotDetails(reg, now, task.id),
-					},
-				},
-				// 空闲 → 直接起一轮；流式中 → 排到本轮结束后（不打断当前推理）
-				{ triggerTurn: true, deliverAs: lastCtx?.isIdle?.() ? undefined : "followUp" },
-			);
+			// 去重（2026-11-25）：模型已经通过 `background_output` 读到终态了，
+			// 再发一条通知是纯噪音 —— 实测一次边界上堆了 32 条已读过的通知。
+			if (reportedTerminals.has(task.id)) return;
+			pendingNotices.push({ task, notice });
+			armNoticeFlush();
 			// dock 立刻换成终态文案（驻留窗口过后由秒级 tick 自己清掉）。
 			bumpDock();
 		}
@@ -778,6 +943,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 		}
 		logDir = path.join(resolveLogRoot(), sessionId);
 		const reg = createRegistry({
+			pipefail: pipefailEnabled(),
 			onTerminal: (task) => {
 				// 清理要无条件启动：`disposed` / registry 换了之后不再注入通知，
 				// 但该删的 worktree 仍然得删（shutdown 里 killAll 的任务也走这条路）。
@@ -802,6 +968,8 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 			"The command keeps running while you do other work. When it reaches a terminal state you are woken automatically by a <background-task-notification> message — do NOT sleep, poll, or call background_output merely to wait for it.",
 			"After starting a task, continue with independent work that does not depend on its result, or end the turn; the notification will bring you back.",
 			"Background commands do NOT run inside the seatbelt delete boundary that the foreground bash tool uses — treat them as the user having run `cmd &` themselves, and keep destructive work in the foreground.",
+			"Commands run with `set -o pipefail`, so a failing test piped into `tail`/`grep` still reports a non-zero exit code. Two consequences: `producer | head -N` can exit 141 (SIGPIPE) and `cmd | grep -q` exits 1 when there is no match — set PI_BACKGROUND_PIPEFAIL=off if you need the old last-stage-only semantics.",
+			"A task can also finish with exit 0 while its output reports test failures; the notification and background_output both print a WARNING line with those failure lines. Read it — exit 0 alone is not proof the tests passed.",
 		].join("\n"),
 		promptSnippet: "Start a long-running shell command in the background; a terminal notification wakes you, so never poll to wait.",
 		promptGuidelines: [
@@ -903,6 +1071,8 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 			}
 			const offset = typeof params?.offset === "number" ? params.offset : undefined;
 			const result = reg.readOutput(task, offset);
+			// 终态已经交到模型手里了 → 不再为它发终态通知（去重，2026-11-25）。
+			if (result.status !== "running") reportedTerminals.add(task.id);
 			const notes: string[] = [];
 			if (result.droppedBefore > 0)
 				notes.push(
@@ -914,6 +1084,8 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 				`${task.id}  ${result.status}${result.status === "running" ? `  running for ${formatElapsed(Date.now() - task.startedAt)}` : `  exit=${result.exitCode ?? task.signal ?? "?"}`}`,
 				`offset ${result.from} → ${result.to}${notes.length > 0 ? `  ${notes.join(" ")}` : ""}`,
 				`Log: ${task.logPath}`,
+				// 轮询路径也要看得到矛盾（否则模型只看 header 的 exit=0 就下结论）。
+				...failureConflictLines(task),
 			].join("\n");
 			return textResult(`${header}\n\n${body}`, { ok: true, task: taskDetails(task, Date.now()), read: result });
 		},
@@ -1069,13 +1241,15 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 		tableNow?: unknown;
 		/** 这条通知讲的那个任务（渲染时进表并带 `→ `；旧消息没有）。 */
 		focusId?: unknown;
+		/** 合并通知：本批全部任务 id（单任务通知没有这个字段）。 */
+		batch?: unknown;
 	}>(CUSTOM_TYPE, (message, _options, theme) => {
 		const body = typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("\n");
 		const details = message.details;
 		const task = details?.task;
 		const outcome = classifyBgNotificationOutcome(task);
 		const parts = bgNotificationTitleParts(outcome);
-		const title = `Background task ${String(task?.id ?? "")} finished`;
+		const title = notificationTitle(task?.id, details?.batch);
 		// 正文里的 <background-task-notification> 包裹标签是写给模型的，界面上不重复显示
 		const sourceLines = body.replace(/<\/?background-task-notification>/g, "").trim().split("\n");
 		// 总览表快照（与 `run_in_background` 的块同一份形状）。旧消息 / 没快照 → 不画表。

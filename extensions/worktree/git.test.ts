@@ -20,6 +20,7 @@ import {
 	branchExists,
 	createWorktreeAt,
 	ensureExclude,
+	exitTarget,
 	gitArgv,
 	listWorktrees,
 	removeWorktree,
@@ -244,4 +245,58 @@ test("默认执行器给每条 git 命令加上 --no-optional-locks（与 status
 	const info = repoInfo(repo);
 	assert.equal(info.ok, true);
 	assert.ok(listWorktrees(repo).length >= 1);
+});
+
+// =============================================================================
+// exitTarget —— 退出要去的目的地（命令与模型工具共用）
+// =============================================================================
+
+test("exitTarget：linked worktree 里指向主仓根，并带上主仓当前分支", () => {
+	const { repo } = makeRepo();
+	ensureExclude(repo);
+	const created = createWorktreeAt({ repoRoot: repo, name: "feat/leave-me" });
+	assert.equal(created.ok, true);
+	if (!created.ok) return;
+
+	const target = exitTarget(created.path);
+	assert.equal(target.ok, true);
+	if (!target.ok) return;
+	assert.equal(target.path, fs.realpathSync(repo), "要去主仓根，不是 .worktrees/");
+	assert.equal(target.branch, "main", "主仓分支要真的读出来（续句要用）");
+	assert.equal(target.needed, true, "在树里就是需要切");
+});
+
+test("exitTarget：已在主仓根时 needed=false（不该白白重建 runtime）", () => {
+	const { repo } = makeRepo();
+	const target = exitTarget(repo);
+	assert.equal(target.ok, true);
+	if (!target.ok) return;
+	assert.equal(target.path, fs.realpathSync(repo));
+	assert.equal(target.needed, false, "主仓根会话无需 exit");
+});
+
+test("exitTarget：worktree 已被删除、会话 cwd 还钉在原地时仍能给出主仓根", () => {
+	const { repo } = makeRepo();
+	ensureExclude(repo);
+	const created = createWorktreeAt({ repoRoot: repo, name: "gone" });
+	assert.equal(created.ok, true);
+	if (!created.ok) return;
+	assert.equal(removeWorktree(repo, created.path).ok, true);
+	assert.equal(fs.existsSync(created.path), false, "前置：目录要真的没了");
+
+	const target = exitTarget(created.path);
+	assert.equal(target.ok, true, "cwd 消失不能把会话困在死目录里");
+	if (!target.ok) return;
+	assert.equal(target.path, fs.realpathSync(repo));
+	assert.equal(target.needed, true, "目录没了正是最需要 exit 的时候");
+});
+
+test("exitTarget：非 git 目录报错，不编造目的地", () => {
+	const { root } = makeRepo();
+	const nogit = path.join(root, "nogit");
+	fs.mkdirSync(nogit);
+	const target = exitTarget(nogit);
+	assert.equal(target.ok, false);
+	if (target.ok) return;
+	assert.ok(target.reason.length > 0);
 });

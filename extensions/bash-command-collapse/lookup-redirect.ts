@@ -522,6 +522,14 @@ export function detectBashLookup(command: string): LookupRedirect | null {
 
 	if (families.length === 0 || stages.length === 0) return null;
 
+	// **多个真 stage ⇒ 放行**（2026-11-25）。与已有的「多路径 `ls a b`」
+	// 「多起点 `find src tests`」同一条规则，只是从**段内**推广到**段间**：
+	// 原生工具一次只能拿一个答案，而 `buildHint` 只取第一个 stage ⇒ 照抄建议会
+	// **静默漏掉其余**（`sed -n A && sed -n B` 只给 A、`ls src && cat src/a.ts` 只给 ls）。
+	// 实测：mc-heavy 阴影会话里这条闸拦下的 `sed -n A && sed -n B` 就属于这类。
+	// `cd X && <单一探查>` 不受影响（cd 归 skip），`| head -N` 也不受（截断习语跳过）。
+	if (stages.length > 1) return null;
+
 	// 优先级：grep > glob > find > ls > read。`cat f | grep pat` 的意图是 grep（path=f），
 	// 取最左会误判成 read；而 `find … -name` 现在归 glob —— 它与 grep 同现时（`find … -name x; grep foo`）
 	// 真正的目的是 grep（先用 find 挑文件再搜内容），所以 grep 仍在 glob 之前。

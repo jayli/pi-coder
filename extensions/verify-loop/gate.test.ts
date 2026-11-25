@@ -148,6 +148,60 @@ test("scanRun: bash 里的写操作不算 mutation（已知边界）", () => {
 	assert.equal(scan.mutations.length, 0);
 });
 
+// =============================================================================
+// 后台验证也算观察（2026-11-25 mc-heavy 阴影会话：两次拦截都是误报）
+// =============================================================================
+
+test("decideGate: 改完走 run_in_background 跑验证 → pass（本次误报的回归）", () => {
+	// 实测现场（转录 L1266 → L1268）：write 探针后走后台跑对照，闸却判「没跑过任何命令」。
+	const messages = [
+		user("修一下"),
+		assistantToolCalls({ name: "write", args: { path: "tests/tmp-probe.spec.mjs" } }),
+		toolResult(),
+		assistantToolCalls({ name: "run_in_background", args: { command: "npx playwright test tests/tmp-probe.spec.mjs" } }),
+		toolResult(),
+		assistantText("已验证"),
+	];
+	assert.equal(decideGate(messages, config()).action, "pass");
+});
+
+test("decideGate: background_output 读到终态 → pass（结果已在上下文里）", () => {
+	const messages = [
+		user("修一下"),
+		assistantToolCalls({ name: "edit", args: { path: "src/a.js" } }),
+		toolResult(),
+		assistantToolCalls({ name: "run_in_background", args: { command: "npm test" } }),
+		toolResult(),
+		assistantToolCalls({ name: "background_output", args: { id: "bg_1" } }),
+		{ role: "toolResult", content: [{ type: "text", text: "bg_1  exited  exit=0\n13 passed" }] },
+		assistantText("全绿"),
+	];
+	assert.equal(decideGate(messages, config()).action, "pass");
+});
+
+test("decideGate: 只轮询到 running（没拿到结果）不算观察 → 仍 block", () => {
+	const messages = [
+		user("修一下"),
+		assistantToolCalls({ name: "edit", args: { path: "src/a.js" } }),
+		toolResult(),
+		assistantToolCalls({ name: "background_output", args: { id: "bg_1" } }),
+		{ role: "toolResult", content: [{ type: "text", text: "bg_1  running  running for 7s\n(no new output)" }] },
+		assistantText("完成了"),
+	];
+	assert.equal(decideGate(messages, config()).action, "block");
+});
+
+test("scanRun: strict 口径下 run_in_background 里的测试命令同样算", () => {
+	const messages = [
+		user("改一下"),
+		assistantToolCalls({ name: "edit", args: { path: "src/a.js" } }),
+		toolResult(),
+		assistantToolCalls({ name: "run_in_background", args: { command: "node --test adapter/tests/a.test.js" } }),
+		toolResult(),
+	];
+	assert.equal(scanRun(messages, config({ verifyPattern: STRICT_VERIFY_PATTERN })).verificationsAfterLastMutation, 1);
+});
+
 test("scanRun: apply_patch / multiedit 也算 mutation（防未来/第三方注册）", () => {
 	const messages = [
 		user("改一下"),

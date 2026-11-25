@@ -11,9 +11,12 @@
  *   🅼 deepseek-flash/max/1M | Ctx 16.3% | ᗌ main (+0 -0)          ← 百万级上下文窗口
  *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main (+0 -0) | thinking   ← 生成中
  *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ no git                   ← 不在 git 仓库
+ *   🅼 deepseek-flash-qd/max/1M | Ctx 6.3% | ᗌ feat/kv9-carbine… (+3 -23)  ← 分支名太长时
  *
  * 行变更计数 `(+a -b)` **并在分支名后面**（用户 2026-10-31 定），不再单独占一段
  * （旧形态是 `ᗌ main | (+0,-0)`）；不在 git 仓库时也不再补一句 `(no git)`。
+ * **装不下时它优先**（用户 2026-11-23 定）：分支名被截、计数钉在最右列 —— 宁可盖掉中间的字，
+ * 也不让计数被截掉；具体见 `line.ts` 的 `renderMainLine`。
  *
  * 行首的 `🅼`（U+1F17C）是模型段图标（`line.ts` 的 `MODEL_ICON`，取代早期的 `Model:` 文字
  * 标签，省 4 列；再早一版是 `⚡️`）。它不是 RGI emoji，pi-tui 量 1 列（Ambiguous），终端同口径。
@@ -27,7 +30,8 @@
  * `syntaxFunction`。分隔的 `/` 一律 `dim`。
  *
  * 换行策略：宁可截断也不折行 —— 每行都过 `truncateToWidth(..., width, "…")`；行首恒留一个
- * 空格，不顶格。
+ * 空格，不顶格。主行装不下时 **`(+a -b)` 优先**（用户 2026-11-23 定）：分支名会让位，
+ * 计数被钉在最右列 —— 做法与三种回退见 `line.ts` 的 `renderMainLine`。
  *
  * 拆四个模块：`line.ts`（纯格式化）+ `git.ts`（读 diff，注入 exec）+ `footer-guard.ts`
  * （换会话期间冻结 footer，防默认 footer 闪一帧）+ 本文件（pi 事件接线）。
@@ -49,7 +53,7 @@
 
 import { FooterComponent as PiFooterComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { readGitDiffStat } from "./git.ts";
 import { findRenderContainer, freezeFooterContainer, releaseFooterGuard } from "./footer-guard.ts";
 import { suppressBuiltInFooter } from "./footer-suppress.ts";
@@ -209,8 +213,16 @@ export default function statusline(pi: ExtensionAPI) {
 				},
 				invalidate() {},
 				render(width: number): string[] {
-					// 截断 / 缩进 / 不折行的约定在 line.ts 里，统一由单测覆盖。
-					const lines = composeFooterLines(theme, ctx, footerData, state, width, truncateToWidth);
+					// 截断 / 缩进 / 不折行 / `(+a -b)` 优先的约定在 line.ts 里，统一由单测覆盖。
+					const lines = composeFooterLines(
+						theme,
+						ctx,
+						footerData,
+						state,
+						width,
+						truncateToWidth,
+						visibleWidth,
+					);
 					// 换会话时按身份比对我们是否还在容器里，不在就拿这份行重放（见 footer-guard.ts）。
 					lastFooterLines = lines;
 					return lines;

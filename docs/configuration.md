@@ -82,7 +82,7 @@ Interaction tools need no exclusion: `ask_user_question` checks `ctx.hasUI` and 
 
 `config/subagent/config.json` is **also not shipped**, though it is not machine-local: it holds `pi-subagents`' own `timeoutMs` (1 200 000), `checkpointBeforeDeadlineMs` (300 000) and `toolTimeoutMs` (600 000) tuning, and it belongs to `pi-subagents`, which works zero-config without it. The file it mirrors on a real machine is `~/.pi/agent/extensions/subagent/config.json` (note the path: `extensions/`, not the `config/` layout of this snapshot), and `pi-subagents` documents every key in its own `docs/configuration.md`.
 
-Provider and model registrations are machine-specific: this setup's `litellm-any` provider points at a LiteLLM gateway on `127.0.0.1:996` (LAN address on other machines), carries a compat configuration, and registers six model ids that must match the gateway's routes exactly. Shipping it would be wrong on every other machine, so it is excluded.
+Provider and model registrations are machine-specific: this setup's `litellm-any` provider points at a LiteLLM gateway on `127.0.0.1:996` (LAN address on other machines), carries a compat configuration, and registers five model ids that must match the gateway's routes exactly (eight until 2.5.8's upstream window, when three qoder routes were retired). Shipping it would be wrong on every other machine, so it is excluded.
 
 The settings keys that select a model were removed along with it:
 

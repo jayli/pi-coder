@@ -62,3 +62,16 @@ export function continuationText(path: string, branch: string): string {
 	const where = branch ? `Entered git worktree ${path} on branch ${branch}` : `Entered ${path}`;
 	return `${where}. The session working directory is now ${path} — continue the original task from here.`;
 }
+
+/**
+ * 切回主仓根之后发给模型的那一句。
+ *
+ * 与进入续句刻意分开：进入是「从这里续原任务」，退出是「收尾阶段到了」。最后那句
+ * 「现在删那棵 worktree 是安全的」是承重的 —— 2026-11-15 那次事故里，模型把 bash 里的
+ * `cd <主仓>` 当成了会话 cwd 已切走，于是删树之后 bash 在 spawn 阶段就彻底不可用。
+ * 只有这条续句能确定地告诉它：会话真的出来了。
+ */
+export function exitContinuationText(mainRoot: string, branch: string): string {
+	const where = branch ? `on branch ${branch}` : "in the main checkout";
+	return `Left the worktree: the session working directory is now ${mainRoot} (${where}). It is now safe to remove that worktree — bash spawns from here, so \`git worktree remove\` will no longer break the session. Finish the cleanup from this directory.`;
+}

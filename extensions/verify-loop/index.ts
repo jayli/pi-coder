@@ -64,7 +64,7 @@
  *                                      「为什么 verification 是『跑过命令』」）；strict = 只认测试/构建/lint 形状
  *   PI_VERIFY_DOC_EXT=.md,.txt        改这些扩展名不算 mutation（空串 = 不排除）
  *   PI_GOAL_CAP=<n>                   /goal 的续跑上限，默认 8（CC 的数字）
- *   PI_VERIFY_EVALUATOR_MODEL=p/m     评估器模型，缺省找 litellm-any/qwen3.8-flash，再退回当前会话模型
+ *   PI_VERIFY_EVALUATOR_MODEL=p/m     评估器模型，缺省找 litellm-any/deepseek-flash-qd，再退回当前会话模型
  *   PI_GOAL_CONTEXT_CHARS=<n>         给评估器的对话字符上限，默认 120000
  *   PI_GOAL_TIMEOUT_MS=<n>            评估调用超时，默认 45000
  *
@@ -75,7 +75,7 @@
  * - **评估器 fail-open**：调用失败 / 超时 / 解析不出裁决 → 放行回合并 notify。
  *   CC 的 hook 失败同样不拦回合；评估器是增强，不该因为自己坏了把 pi 弄停摆。
  * - **评估调用要付 thinking**：本网关路由的 `thinking: {type: enabled}` 是
- *   `gateway/config.yaml` 钉死的，客户端关不掉（models.json 里 qwen3.8-flash 的
+ *   `gateway/config.yaml` 钉死的，客户端关不掉（models.json 里 deepseek-flash-qd 的
  *   `thinkingLevelMap.off` 就是 null），实测一次 3-20s。/goal 是每会话主动选择，成本可见。
  * - 闸只看**本次 run**（最后一条 user 消息之后）：上一轮跑过的测试不能为本轮的改动作证
  *   （verification-before-completion 的铁律是 FRESH evidence）。
@@ -127,8 +127,8 @@ import {
 /** 评估调用超时（本网关路由带强制 thinking，实测 3-20s，比 recap 的 30s 再宽一点）。 */
 const DEFAULT_GOAL_TIMEOUT_MS = 45_000;
 
-/** 缺省评估器模型：本机最便宜的一档（qoder 网关的 Qwen3.8-Flash）。 */
-const DEFAULT_EVALUATOR_SPEC = "litellm-any/qwen3.8-flash";
+/** 缺省评估器模型：本机最便宜的一档（qoder 网关的 DeepSeek-Flash，与 voice 摘要同一个）。 */
+const DEFAULT_EVALUATOR_SPEC = "litellm-any/deepseek-flash-qd";
 
 const STATUS_KEY = "verify-goal";
 

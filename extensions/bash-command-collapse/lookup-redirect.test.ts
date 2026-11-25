@@ -223,6 +223,33 @@ test("不拦：一次列多个路径 —— 原生 ls 只收一个 path，照抄
 	assert.equal(gated('find a b -type d'), null);
 });
 
+// =============================================================================
+// 段间多段放行（2026-11-25）—— 与上面「段内多路径」同一条规则，推广到段间
+// =============================================================================
+
+test("不拦：同一 family 的多个段 —— 一次 read/grep 只能拿一个答案", () => {
+	// 实测被误拦的形态（mc-heavy 阴影会话 L61）：两段 sed -n 拼 &&，
+	// 拦截语只给第一段的 offset/limit，照抄就静默漏掉第二段。
+	assert.equal(gated('sed -n "44880,44930p" a.js && sed -n "44170,44200p" a.js'), null);
+	assert.equal(gated('sed -n "1,20p" a.js && sed -n "30,40p" b.js'), null);
+	assert.equal(gated("grep -n foo a.ts && grep -n bar b.ts"), null);
+	assert.equal(gated("grep -n foo a.ts; grep -n foo b.ts"), null);
+	assert.equal(gated("cat a.js && cat b.js"), null);
+});
+
+test("不拦：跳 family 的多段 —— 建议只能表达其中一个", () => {
+	assert.equal(gated("ls src && cat src/a.ts"), null);
+	assert.equal(gated("grep -n foo a.ts; ls"), null);
+});
+
+test("仍拦：`cd X && 单一探查` 与 `| head -N` 不受影响", () => {
+	// cd 归 skip、截断习语被跳过 ⇒ 那两种形态仍只有一个真 stage。
+	assert.equal(detectBashLookup("cd /x && grep -n foo a.ts")?.tool, "grep");
+	assert.equal(detectBashLookup("grep -n foo a.ts | head -20")?.tool, "grep");
+	assert.equal(detectBashLookup("cat a.js")?.tool, "read");
+	assert.equal(detectBashLookup("cd /x && sed -n '1,20p' a.ts")?.tool, "read");
+});
+
 test("拦：`head -n N f` 也要给出 limit（与 `head -N f` 同口径）", () => {
 	// 原先只认 `-20` 那种写法，`-n 20` 拦下来却只给 `read({path})`，行数信息静默丢失。
 	assert.equal(detectBashLookup("head -n 20 app.ts")?.hint?.args?.limit, 20);

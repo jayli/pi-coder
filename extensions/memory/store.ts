@@ -318,6 +318,14 @@ export interface IndexBuildResult {
 	totalCount: number;
 	/** 真正进了索引的条目名（召回层据此判断哪些没被加载）。 */
 	keptNames: string[];
+	/**
+	 * 被上限挤出去的条目（按传入顺序，即 modified 降序里靠后的那批）。
+	 *
+	 * 为什么要留它们（2026-11-25）：旧实现只报一个 `droppedCount`，模型知道「有 5 条没加载」
+	 * 却**不知道是哪 5 条**，于是连 `memory_read` 都无法发起。mc-heavy 阴影会话实测：
+	 * 会话中期写的五轮失败复盘被挤出去，模型整场没读到它。
+	 */
+	droppedEntries: Array<{ name: string; description: string; type: MemoryType }>;
 }
 
 /**
@@ -329,12 +337,17 @@ export interface IndexBuildResult {
 export function buildIndex(entries: MemoryEntry[]): IndexBuildResult {
 	const lines: string[] = ["# Memory Index", ""];
 	const keptNames: string[] = [];
+	const droppedEntries: Array<{ name: string; description: string; type: MemoryType }> = [];
 	let bytes = 0;
 	let kept = 0;
 	for (const entry of entries) {
 		const line = `- [${entry.name}](${entry.filename}) — ${entry.type} — ${truncateDescription(entry.description) || "(no description)"}`;
 		const lineBytes = Buffer.byteLength(line, "utf-8") + 1;
-		if (kept + 2 > INDEX_MAX_LINES || bytes + lineBytes > INDEX_MAX_BYTES) break;
+		if (kept + 2 > INDEX_MAX_LINES || bytes + lineBytes > INDEX_MAX_BYTES) {
+			// 不能 break：剩下的条目还要进 `droppedEntries`（溢出清单靠它）。
+			droppedEntries.push({ name: entry.name, description: entry.description, type: entry.type });
+			continue;
+		}
 		lines.push(line);
 		keptNames.push(entry.name);
 		bytes += lineBytes;
@@ -345,6 +358,7 @@ export function buildIndex(entries: MemoryEntry[]): IndexBuildResult {
 		droppedCount: entries.length - kept,
 		totalCount: entries.length,
 		keptNames,
+		droppedEntries,
 	};
 }
 

@@ -140,6 +140,7 @@ export function classifyBgToolOutcome(isError: boolean, details: unknown): BgToo
  *
  *   exit 0                    → success（绿 `•`）
  *   被 kill / 非 0 退出      → error（红 `•`）
+ *   exit 0 但 failureSignals 非空 → error（红 `•`；2026-11-25，管道吞码 / 脚本自己吞错）
  *   task 缺失 / 形状认不出   → error（旧形状或异常路径，画红比画绿诚实）
  *
  * 只有两态，**刻意不用四态里的 declined**：改形之前本渲染器就是一个二值判定
@@ -150,9 +151,12 @@ export function classifyBgToolOutcome(isError: boolean, details: unknown): BgToo
  */
 export function classifyBgNotificationOutcome(task: unknown): BgToolOutcome {
 	if (task === null || typeof task !== "object") return "error";
-	const record = task as { status?: unknown; exitCode?: unknown };
+	const record = task as { status?: unknown; exitCode?: unknown; failureSignals?: unknown };
 	if (record.status === "killed") return "error";
 	if (typeof record.exitCode === "number" && record.exitCode !== 0) return "error";
+	// exit 0 但输出里写着失败（2026-11-25）：这也是没干成，画绿点等于把红说成绿。
+	// 旧消息没这个字段 → undefined → 照旧绿（历史块重放不变形）。
+	if (Array.isArray(record.failureSignals) && record.failureSignals.length > 0) return "error";
 	return "success";
 }
 

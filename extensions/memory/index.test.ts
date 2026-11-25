@@ -106,6 +106,10 @@ interface Harness {
 		sections: Record<string, string>;
 	}>;
 	command(args: string): Promise<void>;
+	/** 投一条真实 user 消息进投影（非 user 回合的召回要倒序找它当 request）。 */
+	pushUserMessage(text: string): void;
+	/** 触发 session_start（重置召回节流与索引指纹）。 */
+	sessionStart(): Promise<void>;
 }
 
 async function loadHarness(): Promise<Harness> {
@@ -166,9 +170,14 @@ async function loadHarness(): Promise<Harness> {
 		tool: async () => ({ text: "", details: undefined }),
 		beforeAgentStart: async () => ({ sections: {} }),
 		command: async () => {},
+		pushUserMessage: () => {},
+		sessionStart: async () => {},
 		selectorCalls: [],
 		selectorReply: undefined,
 	};
+
+	/** 投影（只装召回需要的最小面：倒序找最近一条 user 消息）。 */
+	const branch: Array<Record<string, unknown>> = [];
 
 	const ctx = {
 		mode: "tui",
@@ -183,6 +192,10 @@ async function loadHarness(): Promise<Harness> {
 				harness.selects.push({ title, options });
 				return harness.selectReply;
 			},
+		},
+		// 非 user 回合的召回要从投影里倒序找最近一条 user 消息当 request。
+		sessionManager: {
+			getBranch: () => branch,
 		},
 	};
 
@@ -225,6 +238,16 @@ async function loadHarness(): Promise<Harness> {
 		const command = extension.commands.get("memory");
 		assert.ok(command, "本扩展必须注册 /memory 命令");
 		await command.handler(args, ctx);
+	};
+
+	harness.pushUserMessage = (text: string) => {
+		branch.push({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+	};
+
+	harness.sessionStart = async () => {
+		for (const handler of extension.handlers.get("session_start") ?? []) {
+			await handler({ type: "session_start", reason: "startup" }, ctx);
+		}
 	};
 
 	return harness;
@@ -390,7 +413,7 @@ test("索引被截断时召回未进索引的条目并注入", { skip }, async (
 	assert.ok(h.selectorCalls[0].includes("m-000"), "候选里必须包含被索引丢掉的条目");
 });
 
-test("自定义 run（非 user 消息）不触发召回", { skip }, async () => {
+test("自定义 run：索引自上次召回后未变 → 不重复付选择器成本", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
 
@@ -403,8 +426,72 @@ test("自定义 run（非 user 消息）不触发召回", { skip }, async () => 
 			content: `body ${i}`,
 		});
 	}
+	// 先走一次 user 回合把指纹记下（同时受 60s 节流保护）
+	h.pushUserMessage("阴影跳变怎么修");
+	await h.beforeAgentStart({ prompt: "阴影跳变怎么修", withSelector: true });
+	const after = h.selectorCalls.length;
 	await h.beforeAgentStart({ prompt: "anything", messageType: "custom", withSelector: true });
-	assert.deepEqual(h.selectorCalls, [], "自定义 run 不应起选择器（同 CC 跳过内建 run）");
+	assert.equal(h.selectorCalls.length, after, "索引未变 + 节流窗口内 → 不该再起选择器");
+});
+
+// =============================================================================
+// 召回触发放宽（2026-11-25：mc-heavy 阴影会话整场 0 次召回）
+// =============================================================================
+
+/** 造一个索引装不下的库（150 条 × 150 字符描述），modified 逐条递增。 */
+async function seedOverflowingLibrary(h: Harness, prefix: string): Promise<void> {
+	const longDesc = "q".repeat(150);
+	for (let i = 0; i < 150; i++) {
+		const name = `${prefix}-${String(i).padStart(3, "0")}`;
+		await h.tool("memory_write", { name, description: `${longDesc} ${i}`, type: "project", content: `body ${i}` });
+		const file = path.join(h.memoryDir, `${name}.md`);
+		const text = fs.readFileSync(file, "utf-8");
+		const stamp = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+		fs.writeFileSync(file, text.replace(/  modified: .*/, `  modified: ${stamp}`), "utf-8");
+	}
+}
+
+test("非 user 回合 + 索引刚变 → 触发召回（拿最近一条 user 消息当 request）", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	await seedOverflowingLibrary(h, "n");
+	h.pushUserMessage("阴影为何跳变");
+	// 自定义 run（后台通知唤醒的那一种）：旧实现在这里直接 return，整场 0 次召回。
+	await h.beforeAgentStart({ messageType: "custom", withSelector: true });
+	assert.equal(h.selectorCalls.length, 1, "索引有缺口 + 首次 → 应该召回");
+	assert.match(h.selectorCalls[0]!, /阴影为何跳变/, "request 要用最近一条真实 user 消息");
+});
+
+test("节流：同一会话内两次召回间隔 <60s 时不重复", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	await seedOverflowingLibrary(h, "t");
+	h.pushUserMessage("q");
+	await h.beforeAgentStart({ prompt: "q", withSelector: true });
+	assert.equal(h.selectorCalls.length, 1);
+	// 再写一条（索引变了）但仍在 60s 内
+	await h.tool("memory_write", { name: "t-new", description: "z".repeat(150), type: "project", content: "b" });
+	await h.beforeAgentStart({ prompt: "q", withSelector: true });
+	assert.equal(h.selectorCalls.length, 1, "节流窗口内不重复付成本");
+	// session_start 重置节流（新会话 / resume）
+	await h.sessionStart();
+	await h.beforeAgentStart({ prompt: "q", withSelector: true });
+	assert.equal(h.selectorCalls.length, 2, "session_start 后节流重置");
+});
+
+test("PI_MEMORY_RECALL=off：不起选择器，但溢出清单仍在", { skip }, async () => {
+	const saved = process.env.PI_MEMORY_RECALL;
+	process.env.PI_MEMORY_RECALL = "off";
+	cleanup.push(() => {
+		if (saved === undefined) delete process.env.PI_MEMORY_RECALL;
+		else process.env.PI_MEMORY_RECALL = saved;
+	});
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	await seedOverflowingLibrary(h, "o");
+	const out = await h.beforeAgentStart({ prompt: "q", withSelector: true });
+	assert.deepEqual(h.selectorCalls, [], "开关关掉时不得调选择器");
+	assert.match(out.sections.memory!, /Not loaded into the index/, "溢出清单是机械注入，不受开关影响");
 });
 
 test("选择器失败/超时降级为不召回，注入不受影响", { skip }, async () => {

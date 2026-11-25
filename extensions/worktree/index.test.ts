@@ -497,6 +497,120 @@ test("/worktree exit 的续句报出主仓路径与主仓分支（不出现空�
 	assert.match(h.continuation[0], new RegExp(repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 	assert.match(h.continuation[0], /main/, "主仓分支是 main，续句应当带上");
 	assert.doesNotMatch(h.continuation[0], /branch \./, "不能留下空分支残句");
+	// 退出续句不能沿用「续原任务」的进入语义，且要点明现在删树是安全的
+	assert.doesNotMatch(h.continuation[0], /continue the original task/);
+	assert.match(h.continuation[0], /safe to remove/i, "2026-11-15 事故：模型得知道删树现在不会弄坏 bash");
+});
+
+// =============================================================================
+// 模型侧的退出：action:"exit" —— 2026-11-15 事故的修法
+// =============================================================================
+
+test("模型工具 action:exit 在 worktree 里：落 kind=exit 待办 + terminate，本轮不切", { skip }, async () => {
+	const { repo } = makeRepo();
+	clearPending();
+	const setup = await loadHarness({ cwd: repo });
+	await setup.command("new feat/to-leave");
+	const wtPath = path.join(repo, ".worktrees", "feat", "to-leave");
+
+	const h = await loadHarness({ cwd: wtPath });
+	h.setConfirm(false); // 退出不能问：收尾必须能在 headless / 子代理里自主完成
+	const r = await h.tool("worktree", { action: "exit" });
+	assert.equal(r.terminate, true, "与进入同形：本轮必须结束，切换才能发生");
+	assert.equal(h.switches.length, 0, "工具执行期不能替换 runtime");
+	const pending = getPending();
+	assert.equal(pending?.kind, "exit");
+	assert.equal(pending?.repoRoot, repo, "目的地是主仓根");
+	assert.equal(pending?.branch, "main");
+	assert.match(r.text, /do not run/i, "要挡住「本轮就删树」——cwd 还指在树里");
+	clearPending();
+});
+
+test("agent_settled 按 kind 分派：exit 待办发 /worktree __exit，__exit 切到主仓根并清待办", { skip }, async () => {
+	const { repo } = makeRepo();
+	clearPending();
+	const setup = await loadHarness({ cwd: repo });
+	await setup.command("new feat/dispatch-exit");
+	const wtPath = path.join(repo, ".worktrees", "feat", "dispatch-exit");
+
+	const h = await loadHarness({ cwd: wtPath });
+	await h.tool("worktree", { action: "exit" });
+
+	h.sent.length = 0;
+	await h.settled();
+	assert.equal(h.sent.length, 1, "待办存在时要派发");
+	assert.equal(h.sent[0].message, "/worktree __exit", "kind=exit 必须走 __exit，不能当进入处理");
+	assert.equal(h.sent[0].options?.expandPromptTemplates, true);
+
+	// 同一条待办不再重复派发
+	h.sent.length = 0;
+	await h.settled();
+	assert.equal(h.sent.length, 0, "已派发的不再派发");
+
+	await h.command("__exit");
+	assert.equal(h.switches.length, 1, "__exit 要真的切回去");
+	assert.equal(h.switches[0].options.cwdOverride, repo, "目的地是主仓根，不是 .worktrees/");
+	assert.equal(getPending(), undefined, "命令消费后待办要清掉");
+});
+
+test("模型工具 action:exit 已在主仓根：不 terminate、不落待办，给一句「可以删树了」", { skip }, async () => {
+	const { repo } = makeRepo();
+	clearPending();
+	const h = await loadHarness({ cwd: repo });
+	const r = await h.tool("worktree", { action: "exit" });
+	assert.equal(r.terminate, undefined, "白白重建 runtime 是代价，不该结束本轮");
+	assert.equal(getPending(), undefined);
+	assert.equal(h.switches.length, 0);
+	assert.equal(r.details?.needed, false);
+	assert.match(r.text, /already at the main checkout/);
+	assert.match(r.text, /safe to remove/i, "告知它删树从这里就能做");
+});
+
+test("模型工具 action:exit 在 worktree 已被删除、cwd 还钉在原地时仍可用", { skip }, async () => {
+	const { repo } = makeRepo();
+	clearPending();
+	const setup = await loadHarness({ cwd: repo });
+	await setup.command("new merged-away-tool");
+	const wtPath = path.join(repo, ".worktrees", "merged-away-tool");
+
+	const h = await loadHarness({ cwd: wtPath });
+	// 模拟事故：树删了，会话 cwd 还指在原地
+	spawnSync("git", ["worktree", "remove", wtPath], { cwd: repo, encoding: "utf8" });
+	assert.equal(fs.existsSync(wtPath), false, "前置：目录要真的没了");
+
+	const r = await h.tool("worktree", { action: "exit" });
+	assert.equal(r.terminate, true, "死目录里正是最需要退出的时候");
+	assert.equal(getPending()?.kind, "exit");
+	assert.equal(getPending()?.repoRoot, repo);
+
+	await h.command("__exit");
+	assert.equal(h.switches[0].options.cwdOverride, repo);
+	assert.equal(h.notifies.filter((n) => n.level === "error").length, 0, "不该报错");
+});
+
+test("模型工具 action:enter 缺 name：报错、不建目录、不落待办、不 terminate", { skip }, async () => {
+	const { repo } = makeRepo();
+	clearPending();
+	const h = await loadHarness({ cwd: repo });
+	h.setConfirm(true);
+	const r = await h.tool("worktree", { action: "enter" });
+	assert.equal(r.terminate, undefined);
+	assert.equal(getPending(), undefined);
+	assert.equal(h.switches.length, 0);
+	assert.match(r.text, /name must not be empty/);
+	assert.equal(fs.existsSync(path.join(repo, ".worktrees")), false, "不能凭空建出东西");
+});
+
+test("模型工具不带 action（老形状 {name}）仍按进入处理", { skip }, async () => {
+	const { repo } = makeRepo();
+	clearPending();
+	const h = await loadHarness({ cwd: repo });
+	h.setConfirm(true);
+	const r = await h.tool("worktree", { name: "legacy-shape" });
+	assert.equal(r.terminate, true);
+	assert.equal(getPending()?.kind, "enter", "默认方向必须是 enter（向后兼容）");
+	assert.ok(fs.existsSync(path.join(repo, ".worktrees", "legacy-shape")));
+	clearPending();
 });
 
 test("/worktree（无参数）在 cwd 已消失时点明并指路 exit", { skip }, async () => {

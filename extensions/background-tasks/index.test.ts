@@ -444,6 +444,126 @@ test("非零退出与失败措辞", { skip }, async () => {
 	await h.shutdown();
 });
 
+// =============================================================================
+// 退出码的两道防线（2026-11-25 mc-heavy 阴影会话：12 次「测试红了却报 exit=0」）
+// =============================================================================
+
+test("pipefail：`false | tail -1` 不再报 exit 0（本次 12 次假绿的回归）", { skip }, async () => {
+	const h = await loadHarness();
+	await h.tool("run_in_background", { command: "false | tail -1" });
+	await waitFor(() => h.sent.length > 0, 8000, "终态通知被注入");
+	const sent = h.sent[0];
+	assert.match(sent.message.content, /failed \(exit=1\)/, `管道首段非零必须传出来：${sent.message.content}`);
+	assert.equal((sent.message.details as any).task.exitCode, 1);
+	await h.shutdown();
+});
+
+test("失败信号兜底：exit 0 但输出写着 1 failed → 通知并列矛盾且点色红", { skip }, async () => {
+	const h = await loadHarness();
+	// 脚本自己吞掉退出码（`|| true`）—— pipefail 接不住，只能靠日志扫描。
+	await h.tool("run_in_background", { command: "printf '  1 failed\\n  12 passed\\n' || true" });
+	await waitFor(() => h.sent.length > 0, 8000, "终态通知被注入");
+	const sent = h.sent[0];
+	assert.match(sent.message.content, /exit 0, but the output reports failures/);
+	assert.match(sent.message.content, /1 failed/);
+	assert.equal((sent.message.details as any).task.exitCode, 0, "退出码是事实，不改写");
+	assert.deepEqual((sent.message.details as any).task.failureSignals, ["1 failed"]);
+	// 渲染器的结局灯读同一份快照 → 红点
+	const renderer = h.extension.messageRenderers.get("background-task") as any;
+	const lines = renderer(sent.message, { expanded: false, outputPad: 1 }, paintedTheme).render(80).map(plain);
+	assert.ok(lines[0]!.includes("error("), `失败信号非空时圆点必须红：${JSON.stringify(lines[0])}`);
+	await h.shutdown();
+});
+
+test("全绿任务不带矛盾行（不误报）", { skip }, async () => {
+	const h = await loadHarness();
+	await h.tool("run_in_background", { command: "printf '  13 passed\\n'" });
+	await waitFor(() => h.sent.length > 0, 8000, "终态通知被注入");
+	assert.match(h.sent[0].message.content, /finished successfully \(exit 0\)/);
+	assert.doesNotMatch(h.sent[0].message.content, /reports failures/);
+	await h.shutdown();
+});
+
+test("background_output 的 header 也带矛盾行（轮询路径同样看得到）", { skip }, async () => {
+	const h = await loadHarness();
+	await h.tool("run_in_background", { command: "printf '  2 failing\\n' || true" });
+	await waitFor(() => h.sent.length > 0, 8000, "终态");
+	const out = await h.tool("background_output", { id: "bg_1", offset: 0 });
+	assert.match(out.text, /exit=0/);
+	assert.match(out.text, /output reports failures/);
+	assert.match(out.text, /2 failing/);
+	await h.shutdown();
+});
+
+// =============================================================================
+// 终态通知：去重 / 合并 / 尾部摘要
+// （2026-11-25：实测一次性注入 32 条已读过的通知；144 次 background_output 占 21% 响应）
+// =============================================================================
+
+test("去重：已经 background_output 读到终态的任务不再注入通知", { skip }, async () => {
+	const h = await loadHarness();
+	h.idle = false; // 流式中：终态排到本轮结束
+	// 任务要跑得比一次轮询久，否则 exit 事件在首次 poll 之前就到了 —— 那是真实竞态，
+	// 不是本用例要验的形态（要验的是「模型先拿到结果，通知才落地」）。
+	await h.tool("run_in_background", { command: "sleep 0.4; echo consumed-by-tool" });
+	let seen = "";
+	for (let i = 0; i < 80; i++) {
+		const out = await h.tool("background_output", { id: "bg_1" });
+		seen = out.text;
+		if (/exited/.test(seen)) break;
+		await new Promise((r) => setTimeout(r, 30));
+	}
+	assert.match(seen, /exited/, "任务应已结束");
+	// 再给微批窗口足够时间 flush
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(h.sent.length, 0, `结果已由工具交付，不应再注入通知：${JSON.stringify(h.sent.map((s) => s.message.content))}`);
+	await h.shutdown();
+});
+
+test("合并：同一 tick 结束的多个任务只注入一条通知", { skip }, async () => {
+	const h = await loadHarness();
+	h.idle = false;
+	// 两个瞬时命令：exit 事件落在同一个宏任务队列里
+	await h.tool("run_in_background", { command: "echo one" });
+	await h.tool("run_in_background", { command: "echo two" });
+	await waitFor(() => h.sent.length > 0, 8000, "合并通知");
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(h.sent.length, 1, `两个任务应合成一条：${JSON.stringify(h.sent.map((s) => s.message.content))}`);
+	const details = h.sent[0].message.details as any;
+	assert.deepEqual(details.batch, ["bg_1", "bg_2"]);
+	assert.match(h.sent[0].message.content, /bg_1/);
+	assert.match(h.sent[0].message.content, /bg_2/);
+	await h.shutdown();
+});
+
+test("尾部摘要：通知带 Output tail 三行，模型不必再读一次日志", { skip }, async () => {
+	const h = await loadHarness();
+	await h.tool("run_in_background", { command: "printf 'l1\\nl2\\nl3\\nl4\\nl5\\n'" });
+	await waitFor(() => h.sent.length > 0, 8000, "终态通知");
+	const body = h.sent[0].message.content;
+	assert.match(body, /Output tail:/);
+	// 只看摘要段：`Command:` 行里本来就带着整条 printf 命令（含 l1）。
+	const tail = body.slice(body.indexOf("Output tail:"));
+	assert.match(tail, /l5/, "最后一行必须在");
+	assert.match(tail, /l3/, "倒数第三行在");
+	assert.ok(!/\bl1\b/.test(tail), `只带尾三行，不该把 l1 也带上：${tail}`);
+	await h.shutdown();
+});
+
+test("PI_BACKGROUND_NOTIFY_TAIL=off 时不带摘要（旧形态）", { skip }, async () => {
+	const saved = process.env.PI_BACKGROUND_NOTIFY_TAIL;
+	process.env.PI_BACKGROUND_NOTIFY_TAIL = "off";
+	cleanup.push(() => {
+		if (saved === undefined) delete process.env.PI_BACKGROUND_NOTIFY_TAIL;
+		else process.env.PI_BACKGROUND_NOTIFY_TAIL = saved;
+	});
+	const h = await loadHarness();
+	await h.tool("run_in_background", { command: "printf 'tail-me\\n'" });
+	await waitFor(() => h.sent.length > 0, 8000, "终态通知");
+	assert.doesNotMatch(h.sent[0].message.content, /Output tail:/);
+	await h.shutdown();
+});
+
 test("background_kill 真把进程停掉，终态是 killed", { skip }, async () => {
 	const h = await loadHarness();
 	const started = await h.tool("run_in_background", { command: "sleep 30" });

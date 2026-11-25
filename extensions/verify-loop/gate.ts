@@ -38,8 +38,10 @@
  *   （默认排除 `.md`/`.txt`：本仓库 AGENTS.md 编辑极频繁，不排除会把闸磨成噪音）。
  * - **bash 里的写操作（`sed -i` / 重定向 / 脚本改文件）不计为 mutation**——
  *   词法判定不做数据流分析，这是写进文档的已知边界，不是实现疏漏。
- * - verification：**任何一次 `bash` 调用**（成功或失败都算）。口径为什么这么宽，见下面
- *   「为什么 verification 是「跑过命令」而不是「跑过测试」」。
+ * - verification：**任何一次 `bash` 或 `run_in_background` 调用**（成功或失败都算），
+ *   外加拿到终态结果的 `background_output`。口径为什么这么宽，见下面
+ *   「为什么 verification 是「跑过命令」而不是「跑过测试」」；为什么必须包含后台工具，
+ *   见 `COMMAND_TOOLS` 的注释（2026-11-25 实测两次误报）。
  */
 
 /** 投影消息的最小结构鸭子类型（不 import pi，保持可单测）。 */
@@ -63,6 +65,16 @@ export type InjectKind = "gate" | "goal-not-met" | "goal-met" | "goal-impossible
 
 /** 会改文件的工具名。pi 0.87.1 内置只有 edit/write；其余是防未来/第三方。 */
 export const MUTATION_TOOLS = new Set(["edit", "write", "apply_patch", "multiedit"]);
+
+/**
+ * 跑命令的工具名 —— 两者都算一次「观察实际状态」。
+ *
+ * **`run_in_background` 必须在内**（2026-11-25）：AGENTS.md 与工具描述都要求「预计 >1 分钟
+ * 的命令走后台」，而旧口径只认 `bash` ⇒ **越是遵守那条规则的会话越容易被误拦**。
+ * mc-heavy 阴影会话实测两次拦截（转录 L1274 / L1339）现场都已经跑了验证，
+ * 只是走的 `run_in_background`；模型被迫在回复里跟一个误报的闸辞。
+ */
+export const COMMAND_TOOLS = new Set(["bash", "run_in_background"]);
 
 /**
  * 严格识别式：只认测试/构建/lint 形状的命令。
@@ -188,6 +200,38 @@ export function countInjected(messages: readonly GateMessage[], kind: InjectKind
 }
 
 /**
+ * 这条 `background_output` 之后紧跟着的结果是不是**终态**。
+ *
+ * 只看下一条 `toolResult`（并行工具时可能隔着几条，所以往后扫到第一条为止）。
+ * 终态的特征字面：`exited` / `exit=` / `killed`（与 `background-tasks` 的 header 同形）。
+ * 找不到结果消息时返回 true（拿不准就算观察，宁可漏拦不可误拦）。
+ */
+function terminalReadFollows(messages: readonly GateMessage[], callIndex: number): boolean {
+	for (let i = callIndex + 1; i < messages.length; i += 1) {
+		const message = messages[i];
+		if (message.role === "assistant") return true; // 下一条助手消息都到了，不再往后找
+		if (message.role !== "toolResult") continue;
+		const text = blocksText(message.content);
+		if (text === "") return true;
+		return /\bexited\b|\bexit=|\bkilled\b/.test(text);
+	}
+	return true;
+}
+
+/** 把消息 content 里的 text 块拼起来（鸭子类型，不 import pi）。 */
+function blocksText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((item) => {
+			if (typeof item !== "object" || item === null) return "";
+			const text = (item as { text?: unknown }).text;
+			return typeof text === "string" ? text : "";
+		})
+		.join("\n");
+}
+
+/**
  * 扫描窗口内的工具调用事件。
  *
  * `startIndex` 缺省 = run 窗口起点；goal 的无进展检测传「上一条注入消息之后」
@@ -207,12 +251,21 @@ export function scanRun(
 		if (messages[i].role !== "assistant") continue;
 		for (const block of asToolCallBlocks(messages[i].content)) {
 			scan.toolCallCount += 1;
-			if (block.name === "bash") {
+			if (COMMAND_TOOLS.has(block.name)) {
 				const command = block.arguments.command;
 				if (typeof command !== "string") continue;
-				// 默认口径：任何 bash 调用都算一次观察；配了识别式则只认匹配的。
+				// 默认口径：任何命令调用都算一次观察；配了识别式则只认匹配的。
 				if (verifyPattern !== undefined && !verifyPattern.test(command)) continue;
 				// 顺序统计：只有出现在最后一次 mutation 之后的验证才计数
+				if (scan.mutations.length > 0) scan.verificationsAfterLastMutation += 1;
+				continue;
+			}
+			// `background_output` 拿到**终态**结果也算一次观察：证据（测试输出）已经在上下文里。
+			// 只轮询到 `running` 不算 —— 那什么都没观察到（本次实测 63 次空轮询）。
+			// 判据取紧随其后那条 toolResult 的文本（鸭子类型，不 import 后台扩展）；
+			// 拿不到下一条时**算观察**（宁可漏拦不可误拦，与本闸一贯取向一致）。
+			if (block.name === "background_output") {
+				if (!terminalReadFollows(messages, i)) continue;
 				if (scan.mutations.length > 0) scan.verificationsAfterLastMutation += 1;
 				continue;
 			}

@@ -17,15 +17,23 @@
  * 切换后 runtime 整体重建：`ctx.cwd`、cwd-bound 的服务、资源发现、statusline 全部跟上。
  * 完整设计与实测见 docs/superpowers/specs/2026-10-30-pi-worktree-design.md。
  *
- * ## 两条入口
+ * ## 三条入口
  *
- *   /worktree new <名>    用户自己敲 → 不问，直接建 + 切
- *   worktree 工具 {name}  模型决定 → 先 ctx.ui.confirm 得到同意，建树 + 登记，并返回
- *                        `terminate: true` —— 这一轮**立刻结束**，agent_settled 随即派发
- *                        内部命令 /worktree __enter 完成切换
+ *   /worktree new <名>           用户自己敲 → 不问，直接建 + 切
+ *   worktree 工具 {name}         模型决定 → 先 ctx.ui.confirm 得到同意，建树 + 登记，并返回
+ *                               `terminate: true` —— 这一轮**立刻结束**，agent_settled 随即派发
+ *                               内部命令 /worktree __enter 完成切换
+ *   worktree 工具 {action:"exit"} 模型收尾 → 不问（不删任何东西，只是回主检出），登记 + terminate，
+ *                               agent_settled 派发 /worktree __exit 切回主仓根
+ *
+ * 为什么 exit 必须也是**工具**：pi 不把已注册命令暴露成工具，`switchSession` 只在
+ * `ExtensionCommandContext` 上（模型工具拿到的 `ExtensionToolContext` 没有它）。只有 `/worktree exit`
+ * 时模型根本调不到退出 —— 2026-11-15 mc-heavy 实测：模型 `tool_search("… exit worktree")` 一无所获，
+ * 于是按技能「platform 没提供 exit 工具就留在原地」放弃清理，下一轮又把 bash 里的 `cd <主仓>`
+ * 误当成会话 cwd 已切走，删树之后 bash 在 spawn 阶段就彻底不可用，整场会话只剩原生工具。
  *
  * 为什么工具不当场切：它跑在一个正在执行的回合里，那时替换 runtime 会让 pi 判旧 ctx 过期，
- * 还会把这一轮的结果写丢。
+ * 还会把这一轮的结果写丢。两个方向共用同一条 pending → agent_settled → 内部命令通道。
  *
  * 为什么必须 terminate：不 terminate 时本轮会继续跑（pi 的 agent loop 只在**整批**工具结果
  * 都终止时才早退），模型于是把整段活干完才结束轮次 —— 那段时间会话 cwd 仍在主仓，
@@ -45,8 +53,8 @@ import { Type } from "typebox";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { linkIgnoredDirs } from "../background-tasks/worktree.ts";
-import { branchFor, continuationText, validateName, worktreePath } from "./layout.ts";
-import { createWorktreeAt, ensureExclude, listWorktrees, removeWorktree, repoInfo } from "./git.ts";
+import { branchFor, continuationText, exitContinuationText, validateName, worktreePath } from "./layout.ts";
+import { createWorktreeAt, ensureExclude, exitTarget, listWorktrees, removeWorktree, repoInfo } from "./git.ts";
 import { clearPending, getPending, markDispatched, setPending } from "./state.ts";
 
 /** 关闭续句时读这个环境变量（执行期读，便于一次会话内切换）。 */
@@ -84,7 +92,7 @@ type CmdCtx = ExtensionContext & {
  */
 async function enter(
 	ctx: CmdCtx,
-	target: { path: string; branch: string },
+	target: { path: string; branch: string; kind?: "enter" | "exit" },
 	piModule: SessionModule,
 ): Promise<EnterResult> {
 	const source = ctx.sessionManager.getSessionFile();
@@ -96,11 +104,15 @@ async function enter(
 	if (!file) return { ok: false, reason: `无法为目标目录创建会话文件：${target.path}` };
 
 	const sendContinuation = !CONTINUE_DISABLED();
+	const exiting = target.kind === "exit";
 	await ctx.switchSession(file, {
 		cwdOverride: target.path,
 		withSession: async (next) => {
 			if (sendContinuation) {
-				await next.sendUserMessage(continuationText(target.path, target.branch));
+				const text = exiting
+					? exitContinuationText(target.path, target.branch)
+					: continuationText(target.path, target.branch);
+				await next.sendUserMessage(text);
 			}
 		},
 	});
@@ -197,21 +209,29 @@ export default function worktreeExtension(pi: ExtensionAPI, piModule?: SessionMo
 					if (!result.ok) fail(result.reason);
 					return;
 				}
-				case "exit": {
-					const info = repoInfo(commandCtx.cwd);
-					if (!info.ok) return fail(info.reason);
-					// cwd 已消失（worktree 合并后被删、会话 cwd 还钉在原地）同样要放行：
-					// 此时祖先探测报 isLinkedWorktree=false，但用户恰恰最需要 exit 回主仓。
-					if (!info.info.isLinkedWorktree && !info.info.cwdMissing) {
-						return fail("当前不在 worktree 里，无需 exit");
-					}
-					// 回主仓根：分支取主仓当前分支（拿不到就留空，续句会换成“回到主仓”的说法）
-					const mainBranch = listWorktrees(info.info.repoRoot).find(
-						(w) => w.path === info.info.repoRoot,
-					)?.branch;
+				case "__exit": {
+					// 内部命令：与 __enter 同形，只是方向相反（工具 action:"exit" → agent_settled）
+					const pending = getPending();
+					if (!pending) return fail("没有待退出的 worktree（这个命令只由工具触发）");
+					clearPending();
 					const result = await enter(
 						commandCtx,
-						{ path: info.info.repoRoot, branch: mainBranch ?? "" },
+						{ path: pending.repoRoot, branch: pending.branch, kind: "exit" },
+						await moduleOf(),
+					);
+					if (!result.ok) fail(result.reason);
+					return;
+				}
+				case "exit": {
+					const target = exitTarget(commandCtx.cwd);
+					if (!target.ok) return fail(target.reason);
+					// needed 把「linked worktree 或 cwd 已消失」两种形态合在一处：
+					// 树合并后被删、会话 cwd 还钉在原地时祖先探测报 isLinkedWorktree=false，
+					// 但用户恰恰最需要 exit 回主仓。
+					if (!target.needed) return fail("当前不在 worktree 里，无需 exit");
+					const result = await enter(
+						commandCtx,
+						{ path: target.path, branch: target.branch, kind: "exit" },
 						await moduleOf(),
 					);
 					if (!result.ok) fail(result.reason);
@@ -255,43 +275,81 @@ export default function worktreeExtension(pi: ExtensionAPI, piModule?: SessionMo
 		},
 	});
 
-	// ── worktree 工具（模型入口，必须先 ask） ────────────────────────────
+	// ── worktree 工具（模型入口：进入必须先 ask，退出不问） ──────────────
 
 	pi.registerTool({
 		name: "worktree",
 		label: "Worktree",
 		description: [
-			"Enter an isolated git worktree for the current session, and end this turn so the switch happens immediately.",
+			"Enter an isolated git worktree for the current session, or leave it back to the main checkout. Either way it ends this turn so the switch happens immediately.",
 			"A `cd` inside a shell command does NOT change the session: the session cwd, native tools, @ completion and the statusline's git read all stay where they were. Use this tool to really move the session.",
-			"The worktree lives at <repo>/.worktrees/<name> on a branch of the same name. The user must approve: this tool asks before creating anything.",
+			"action \"enter\" (default): the worktree lives at <repo>/.worktrees/<name> on a branch of the same name. The user must approve — this asks before creating anything.",
+			"action \"exit\": switches the session back to the main repo root. No approval needed, it deletes nothing. Call it before removing a worktree: while the session cwd still points into that tree, `git worktree remove` leaves the session pinned to a deleted directory and bash stops working entirely for the rest of the session.",
 			"When the task needs isolation, call it before any read, edit or bash call: everything you touch before the switch lands in the main checkout, not in the worktree.",
 			"Its result ends the turn, which is what lets the session switch. Early termination needs every tool result in the batch to agree, so call it alone — not batched with other tools.",
-			"The switch is announced by the user's own session — do not claim you are inside the worktree before that message arrives.",
+			"The switch is announced by the user's own session — do not claim you have moved before that message arrives.",
 		].join("\n"),
 		promptSnippet:
-			"Enter an isolated git worktree as the first action of the task; it ends this turn so the switch takes effect immediately. Never fake isolation with `cd`.",
+			"Enter an isolated git worktree as the first action of the task, and leave it with action \"exit\" before removing that tree; either call ends this turn so the switch takes effect immediately. Never fake the move with `cd`.",
 		promptGuidelines: [
 			"When the task needs an isolated checkout, call this tool first and alone — before any read, edit or bash call. Work done before the switch happens in the main checkout.",
+			"When the work is integrated and the tree is about to go, call it with action \"exit\" first and alone. Removing the tree while the session cwd still points into it breaks bash for the rest of the session — `cd` in a shell command is not a way out.",
 			"Never batch it with other tool calls: pi only ends the turn when every result in the batch terminates.",
 			"Never prefix shell commands with `cd <worktree> &&` and call that isolation.",
-			"Pass a short branch-style name (letters, digits, `.`, `_`, `-`, optional `/`); it becomes both the directory name and the branch.",
-			"The turn ends with this result and the session switches; when the new cwd is announced, continue the task there.",
+			"For action \"enter\" pass a short branch-style name (letters, digits, `.`, `_`, `-`, optional `/`); it becomes both the directory name and the branch. Action \"exit\" takes no name.",
+			"The turn ends with this result and the session switches; when the new cwd is announced, continue from there.",
 		],
 		parameters: Type.Object({
-			name: Type.String({
-				description: "Worktree name; becomes <repo>/.worktrees/<name> and the branch name (e.g. feat/login).",
-			}),
+			action: Type.Optional(
+				Type.Union([Type.Literal("enter"), Type.Literal("exit")], {
+					description: "\"enter\" (default) moves the session into a worktree; \"exit\" moves it back to the main repo root.",
+				}),
+			),
+			name: Type.Optional(
+				Type.String({
+					description: "Worktree name for action \"enter\"; becomes <repo>/.worktrees/<name> and the branch name (e.g. feat/login).",
+				}),
+			),
 			create: Type.Optional(
 				Type.Boolean({
-					description: "Create the worktree if it does not exist. Default true; false requires an existing one.",
+					description: "action \"enter\" only: create the worktree if it does not exist. Default true; false requires an existing one.",
 				}),
 			),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const raw = params as { name?: unknown; create?: unknown };
-			const name = String(raw?.name ?? "").trim();
-			if (!name) return textResult("name must not be empty.", { ok: false });
+			const raw = params as { action?: unknown; name?: unknown; create?: unknown };
+			const action = String(raw?.action ?? "enter").trim().toLowerCase() === "exit" ? "exit" : "enter";
 			const commandCtx = ctx as unknown as CmdCtx;
+
+			// ── 退出：不问（不删任何东西，只是回主检出），但同样只能走轮次边界 ──
+			if (action === "exit") {
+				const target = exitTarget(commandCtx.cwd);
+				if (!target.ok) return textResult(target.reason, { ok: false });
+				if (!target.needed) {
+					// 已在主仓根：不 terminate、不落 pending，让本轮照常继续（重建 runtime 是白代价）
+					return textResult(
+						`The session is already at the main checkout ${target.path}; there is nothing to exit. It is safe to remove worktrees from here.`,
+						{ ok: true, path: target.path, branch: target.branch, needed: false },
+					);
+				}
+				// pending 的 path/repoRoot 都是主仓根：__exit 读 repoRoot 作目的地，path 留给取证
+				setPending({
+					kind: "exit",
+					path: target.path,
+					branch: target.branch,
+					repoRoot: target.path,
+					requestedAt: Date.now(),
+				});
+				return textResult(
+					`Leaving the worktree: the session will switch to ${target.path}${target.branch ? ` on branch ${target.branch}` : ""}. This turn ends here — wait for the new-cwd announcement, then remove the worktree from there. Do not run \`git worktree remove\` in this turn: the session cwd still points into that tree until the switch lands.`,
+					{ ok: true, path: target.path, branch: target.branch, needed: true },
+					true,
+				);
+			}
+
+			// ── 进入 ──
+			const name = String(raw?.name ?? "").trim();
+			if (!name) return textResult('name must not be empty (required for action "enter").', { ok: false });
 			const info = repoInfo(commandCtx.cwd);
 			if (!info.ok) return textResult(info.reason, { ok: false });
 
@@ -310,7 +368,13 @@ export default function worktreeExtension(pi: ExtensionAPI, piModule?: SessionMo
 				if (!created.ok) return textResult(created.reason, { ok: false });
 				target = { path: created.path, branch: created.branch };
 			}
-			setPending({ path: target.path, branch: target.branch, repoRoot: info.info.repoRoot, requestedAt: Date.now() });
+			setPending({
+				kind: "enter",
+				path: target.path,
+				branch: target.branch,
+				repoRoot: info.info.repoRoot,
+				requestedAt: Date.now(),
+			});
 			return textResult(
 				`Worktree ${target.path} on branch ${target.branch} is ready. This turn ends here and the session switches immediately — do not claim you are already there; wait for the new-cwd announcement, then continue the task there.`,
 				{ ok: true, path: target.path, branch: target.branch },
@@ -324,11 +388,13 @@ export default function worktreeExtension(pi: ExtensionAPI, piModule?: SessionMo
 	// 模型工具的待办在这里落地：这一轮真的结束了，替换 runtime 才安全。
 	// 只负责「派发」，待办由命令消费后清空（清早了命令就不知道要切哪里）；
 	// 已有 dispatchedAt 就不再派发 —— settled 每次运行结束都会触发。
+	// kind 决定方向：两个内部命令共用同一条通道，区别只在切回哪里。
 	pi.on("agent_settled", () => {
 		const pending = getPending();
 		if (!pending || pending.dispatchedAt !== undefined) return;
 		markDispatched();
-		pi.sendUserMessage("/worktree __enter", { expandPromptTemplates: true });
+		const command = pending.kind === "exit" ? "/worktree __exit" : "/worktree __enter";
+		pi.sendUserMessage(command, { expandPromptTemplates: true });
 	});
 
 	// linked worktree 里在主行之外再挂一个 🌳 名，让"我在哪"一眼可见

@@ -17,6 +17,7 @@ import {
 	formatElapsed,
 	formatTaskLine,
 	formatTaskList,
+	scanFailureSignals,
 	truncateCommand,
 	type BackgroundTask,
 	type ChildLike,
@@ -429,6 +430,102 @@ test("formatElapsed / truncateCommand / formatTaskLine / formatTaskList", () => 
 		assert.match(doneLine, /exited/);
 		assert.match(doneLine, /exit=2/);
 		assert.equal(formatTaskList([], now()), "No background tasks.");
+		registry.dispose();
+	} finally {
+		cleanup();
+	}
+});
+
+// =============================================================================
+// pipefail 与失败信号（2026-11-25：mc-heavy 阴影会话 12 次「测试红了却报 exit=0」）
+// =============================================================================
+
+test("spawn 默认前置 set -o pipefail —— 管道不再吞掉测试的退出码", () => {
+	const { logDir, cleanup } = makeLogDir();
+	try {
+		const seen: string[][] = [];
+		const fake = makeFakeSpawn();
+		const spawn: SpawnFn = (file, args, options) => {
+			seen.push(args);
+			return fake.spawn(file, args, options);
+		};
+		const registry = createRegistry({ spawn });
+		registry.startTask({ command: "npm test 2>&1 | tail -20", cwd: logDir, logDir });
+		assert.equal(seen.length, 1);
+		assert.equal(seen[0]![0], "-c");
+		// 换行而非 `;`：用户命令首行是注释时 `;` 会把整条命令注释掉。
+		assert.equal(seen[0]![1], "set -o pipefail\nnpm test 2>&1 | tail -20");
+		registry.dispose();
+	} finally {
+		cleanup();
+	}
+});
+
+test("pipefail:false 时命令逐字节原样交给 bash（旧语义退路）", () => {
+	const { logDir, cleanup } = makeLogDir();
+	try {
+		const seen: string[][] = [];
+		const fake = makeFakeSpawn();
+		const spawn: SpawnFn = (file, args, options) => {
+			seen.push(args);
+			return fake.spawn(file, args, options);
+		};
+		const registry = createRegistry({ spawn, pipefail: false });
+		registry.startTask({ command: "yes | head -1", cwd: logDir, logDir });
+		assert.equal(seen[0]![1], "yes | head -1");
+		registry.dispose();
+	} finally {
+		cleanup();
+	}
+});
+
+test("scanFailureSignals 认各家 runner 的失败摘要，且只认数字 > 0", () => {
+	// playwright / node --test / mocha / jest / pytest 的真实形态
+	assert.deepEqual(scanFailureSignals("  1 failed\n"), ["1 failed"]);
+	assert.deepEqual(scanFailureSignals("  2 failing\n"), ["2 failing"]);
+	assert.deepEqual(scanFailureSignals("ℹ fail 3\n"), ["ℹ fail 3"]);
+	assert.deepEqual(scanFailureSignals("FAILED tests/test_x.py\n"), ["FAILED tests/test_x.py"]);
+	assert.deepEqual(scanFailureSignals("✘ 用例甲 (12ms)\n"), ["✘ 用例甲 (12ms)"]);
+	// 全绿：0 一律不算（否则每个通过的 runner 都会被误报）
+	assert.deepEqual(scanFailureSignals("  0 failed\n"), []);
+	assert.deepEqual(scanFailureSignals("ℹ fail 0\n"), []);
+	assert.deepEqual(scanFailureSignals("  12 passed\n"), []);
+	assert.deepEqual(scanFailureSignals(""), []);
+	// 混排：只摘失败行，且最多 3 条
+	const mixed = ["✘ a", "✘ b", "✘ c", "✘ d", "  4 failed"].join("\n");
+	assert.equal(scanFailureSignals(mixed).length, 3);
+});
+
+test("scanFailureSignals 只看尾部 —— 早期输出里的字样不算终态结论", () => {
+	const early = "  1 failed\n" + "ok\n".repeat(4000);
+	assert.deepEqual(scanFailureSignals(early), [], "超出尾部窗口的旧失败行不该被当成结论");
+});
+
+test("finish 后 failureSignals 从输出尾部填好（exit 0 也填）", () => {
+	const { logDir, cleanup } = makeLogDir();
+	try {
+		const fake = makeFakeSpawn();
+		const registry = createRegistry({ spawn: fake.spawn });
+		const task = registry.startTask({ command: "t | tail -5", cwd: logDir, logDir });
+		fake.children[0].stdout.emit("data", Buffer.from("Running 13 tests\n  1 failed\n  12 passed\n"));
+		fake.children[0].emit("exit", 0, null);
+		assert.equal(task.exitCode, 0, "退出码是事实，不改写");
+		assert.deepEqual(task.failureSignals, ["1 failed"]);
+		registry.dispose();
+	} finally {
+		cleanup();
+	}
+});
+
+test("全绿任务的 failureSignals 为空", () => {
+	const { logDir, cleanup } = makeLogDir();
+	try {
+		const fake = makeFakeSpawn();
+		const registry = createRegistry({ spawn: fake.spawn });
+		const task = registry.startTask({ command: "t", cwd: logDir, logDir });
+		fake.children[0].stdout.emit("data", Buffer.from("  13 passed\n"));
+		fake.children[0].emit("exit", 0, null);
+		assert.deepEqual(task.failureSignals, []);
 		registry.dispose();
 	} finally {
 		cleanup();
