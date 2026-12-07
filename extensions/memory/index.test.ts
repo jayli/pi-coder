@@ -13,6 +13,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { INDEX_MAX_LINES } from "./store.ts";
+
 const EXTENSION_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.ts");
 
 // =============================================================================
@@ -97,19 +99,13 @@ interface Harness {
 	selects: Array<{ title: string; options: string[] }>;
 	/** 下一次 ctx.ui.select 返回的选项（测试注入）。 */
 	selectReply: string | undefined;
-	/** 选择器模型调用的计数（召回接线验证用；默认 0，因为 ctx 没挂 model）。 */
-	selectorCalls: string[];
-	/** 选择器回答（注入后再手动造一个带 model/modelRegistry 的 ctx 才走得到）。 */
-	selectorReply: string | undefined;
+	/** 带 model/modelRegistry 的 ctx：任何模型调用都会触发 onCall（验证钩子内零网络调用）。 */
+	ctxWithModel(onCall: () => void): unknown;
 	tool(name: string, params: unknown): Promise<{ text: string; details: unknown }>;
-	beforeAgentStart(options?: { prompt?: string; messageType?: string; withSelector?: boolean }): Promise<{
+	beforeAgentStart(options?: { prompt?: string; messageType?: string }): Promise<{
 		sections: Record<string, string>;
 	}>;
 	command(args: string): Promise<void>;
-	/** 投一条真实 user 消息进投影（非 user 回合的召回要倒序找它当 request）。 */
-	pushUserMessage(text: string): void;
-	/** 触发 session_start（重置召回节流与索引指纹）。 */
-	sessionStart(): Promise<void>;
 }
 
 async function loadHarness(): Promise<Harness> {
@@ -170,14 +166,8 @@ async function loadHarness(): Promise<Harness> {
 		tool: async () => ({ text: "", details: undefined }),
 		beforeAgentStart: async () => ({ sections: {} }),
 		command: async () => {},
-		pushUserMessage: () => {},
-		sessionStart: async () => {},
-		selectorCalls: [],
-		selectorReply: undefined,
+		ctxWithModel: () => ({}),
 	};
-
-	/** 投影（只装召回需要的最小面：倒序找最近一条 user 消息）。 */
-	const branch: Array<Record<string, unknown>> = [];
 
 	const ctx = {
 		mode: "tui",
@@ -192,10 +182,6 @@ async function loadHarness(): Promise<Harness> {
 				harness.selects.push({ title, options });
 				return harness.selectReply;
 			},
-		},
-		// 非 user 回合的召回要从投影里倒序找最近一条 user 消息当 request。
-		sessionManager: {
-			getBranch: () => branch,
 		},
 	};
 
@@ -216,21 +202,7 @@ async function loadHarness(): Promise<Harness> {
 			prompt: options?.prompt ?? "hi",
 			systemPromptOptions: { sections },
 		};
-		// withSelector：给 ctx 挂上 model/modelRegistry，让召回分支真的走到选择器
-		const runCtx = options?.withSelector
-			? {
-					...ctx,
-					model: { provider: "test", id: "selector" },
-					modelRegistry: {
-						streamSimple: (_model: unknown, context: { messages: Array<{ content: Array<{ text: string }> }> }) => {
-							harness.selectorCalls.push(context.messages.map((m) => m.content.map((c) => c.text).join("")).join("\n"));
-							const text = harness.selectorReply ?? '{"selected_memories":[]}';
-							return { result: async () => ({ content: [{ type: "text", text }] }) };
-						},
-					},
-				}
-			: ctx;
-		for (const handler of handlers) await handler(event, runCtx);
+		for (const handler of handlers) await handler(event, ctx);
 		return { sections };
 	};
 
@@ -240,15 +212,16 @@ async function loadHarness(): Promise<Harness> {
 		await command.handler(args, ctx);
 	};
 
-	harness.pushUserMessage = (text: string) => {
-		branch.push({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
-	};
-
-	harness.sessionStart = async () => {
-		for (const handler of extension.handlers.get("session_start") ?? []) {
-			await handler({ type: "session_start", reason: "startup" }, ctx);
-		}
-	};
+	harness.ctxWithModel = (onCall: () => void) => ({
+		...ctx,
+		model: { provider: "test", id: "selector" },
+		modelRegistry: {
+			streamSimple: () => {
+				onCall();
+				return { result: async () => ({ content: [{ type: "text", text: '{"selected_memories":[]}' }] }) };
+			},
+		},
+	});
 
 	return harness;
 }
@@ -302,7 +275,7 @@ test("memory_write 落盘 + 机械重建索引", { skip }, async () => {
 
 	const index = fs.readFileSync(path.join(h.memoryDir, "MEMORY.md"), "utf-8");
 	assert.match(index, /^# Memory Index/);
-	assert.match(index, /- \[gitlab-push-rule\]\(gitlab-push-rule\.md\) — project — GitLab 拒绝非白名单邮箱提交/);
+	assert.match(index, /- \[gitlab-push-rule\]\(gitlab-push-rule\.md\) — GitLab 拒绝非白名单邮箱提交/);
 });
 
 test("memory_write 同名更新而非重复", { skip }, async () => {
@@ -371,148 +344,87 @@ test("手改正文文件后索引自动跟上（幂等）", { skip }, async () =
 	assert.equal(fs.statSync(path.join(h.memoryDir, "MEMORY.md")).mtimeMs, mtime);
 });
 
-test("索引未截断时不调用召回选择器（零开销）", { skip }, async () => {
+test("before_agent_start 不碰 model/modelRegistry（索引溢出也不发请求）", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
-
-	await h.tool("memory_write", { name: "a", description: "d", type: "user", content: "c" });
-	await h.beforeAgentStart({ withSelector: true });
-	assert.deepEqual(h.selectorCalls, [], "索引用得下时不得起选择器");
-});
-
-test("索引被截断时召回未进索引的条目并注入", { skip }, async () => {
-	const h = await loadHarness();
-	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
-
-	// 造出超过 25KB 索引的库：每条 description 拉到 ~150 字符，150 条即超 25KB。
-	// modified 必须错开：`memory_write` 连着写会落在同一毫秒，排序退化到 name 就让断言失去意义。
-	const longDesc = "x".repeat(150);
-	for (let i = 0; i < 150; i++) {
+	// 造溢出：条目数超过索引行上限
+	for (let i = 0; i < INDEX_MAX_LINES + 20; i++) {
 		await h.tool("memory_write", {
 			name: `m-${String(i).padStart(3, "0")}`,
-			description: `${longDesc} ${i}`,
-			type: "project",
-			content: `body ${i}`,
-		});
-		// 把刚写的那条 modified 改成各不相同的时间戳（i 越大越新）
-		const file = path.join(h.memoryDir, `m-${String(i).padStart(3, "0")}.md`);
-		const text = fs.readFileSync(file, "utf-8");
-		const stamp = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
-		fs.writeFileSync(file, text.replace(/  modified: .*/, `  modified: ${stamp}`), "utf-8");
-	}
-	// 最后一次写入会重建索引，所以让 before_agent_start 自己再重建一次
-	const index = await (async () => {
-		await h.beforeAgentStart({ messageType: "custom", withSelector: true });
-		return fs.readFileSync(path.join(h.memoryDir, "MEMORY.md"), "utf-8");
-	})();
-	assert.ok(!index.includes("m-000"), "最旧的那条应被索引丢掉（modified 序）");
-	assert.ok(index.includes("m-149"), "最新的那条必须保住");
-
-	await h.beforeAgentStart({ prompt: "tell me about m-000", withSelector: true });
-	assert.equal(h.selectorCalls.length, 1, "索引超限时必须起一次选择器");
-	assert.ok(h.selectorCalls[0].includes("m-000"), "候选里必须包含被索引丢掉的条目");
-});
-
-test("自定义 run：索引自上次召回后未变 → 不重复付选择器成本", { skip }, async () => {
-	const h = await loadHarness();
-	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
-
-	const longDesc = "y".repeat(150);
-	for (let i = 0; i < 150; i++) {
-		await h.tool("memory_write", {
-			name: `c-${String(i).padStart(3, "0")}`,
-			description: `${longDesc} ${i}`,
-			type: "project",
-			content: `body ${i}`,
+			description: "d", type: "project", content: "b",
 		});
 	}
-	// 先走一次 user 回合把指纹记下（同时受 60s 节流保护）
-	h.pushUserMessage("阴影跳变怎么修");
-	await h.beforeAgentStart({ prompt: "阴影跳变怎么修", withSelector: true });
-	const after = h.selectorCalls.length;
-	await h.beforeAgentStart({ prompt: "anything", messageType: "custom", withSelector: true });
-	assert.equal(h.selectorCalls.length, after, "索引未变 + 节流窗口内 → 不该再起选择器");
-});
-
-// =============================================================================
-// 召回触发放宽（2026-11-25：mc-heavy 阴影会话整场 0 次召回）
-// =============================================================================
-
-/** 造一个索引装不下的库（150 条 × 150 字符描述），modified 逐条递增。 */
-async function seedOverflowingLibrary(h: Harness, prefix: string): Promise<void> {
-	const longDesc = "q".repeat(150);
-	for (let i = 0; i < 150; i++) {
-		const name = `${prefix}-${String(i).padStart(3, "0")}`;
-		await h.tool("memory_write", { name, description: `${longDesc} ${i}`, type: "project", content: `body ${i}` });
-		const file = path.join(h.memoryDir, `${name}.md`);
-		const text = fs.readFileSync(file, "utf-8");
-		const stamp = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
-		fs.writeFileSync(file, text.replace(/  modified: .*/, `  modified: ${stamp}`), "utf-8");
+	let called = 0;
+	const ctx = h.ctxWithModel(() => { called++; });
+	const sections: Record<string, string> = {};
+	for (const handler of h.extension.handlers.get("before_agent_start") ?? []) {
+		await handler({ type: "before_agent_start", messageType: "user", prompt: "hi",
+			systemPromptOptions: { sections } }, ctx);
 	}
-}
-
-test("非 user 回合 + 索引刚变 → 触发召回（拿最近一条 user 消息当 request）", { skip }, async () => {
-	const h = await loadHarness();
-	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
-	await seedOverflowingLibrary(h, "n");
-	h.pushUserMessage("阴影为何跳变");
-	// 自定义 run（后台通知唤醒的那一种）：旧实现在这里直接 return，整场 0 次召回。
-	await h.beforeAgentStart({ messageType: "custom", withSelector: true });
-	assert.equal(h.selectorCalls.length, 1, "索引有缺口 + 首次 → 应该召回");
-	assert.match(h.selectorCalls[0]!, /阴影为何跳变/, "request 要用最近一条真实 user 消息");
+	assert.equal(called, 0, "召回层已删除：钩子内不得调用任何模型");
+	assert.ok(sections.memory!.includes("## Memory index"), "索引仍要注入");
+	assert.match(sections.memory!, /were NOT loaded/, "溢出清单仍在");
 });
 
-test("节流：同一会话内两次召回间隔 <60s 时不重复", { skip }, async () => {
+test("memory_write 超单文件上限：结果含 Error 与一事实一文件建议，但写入成功", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
-	await seedOverflowingLibrary(h, "t");
-	h.pushUserMessage("q");
-	await h.beforeAgentStart({ prompt: "q", withSelector: true });
-	assert.equal(h.selectorCalls.length, 1);
-	// 再写一条（索引变了）但仍在 60s 内
-	await h.tool("memory_write", { name: "t-new", description: "z".repeat(150), type: "project", content: "b" });
-	await h.beforeAgentStart({ prompt: "q", withSelector: true });
-	assert.equal(h.selectorCalls.length, 1, "节流窗口内不重复付成本");
-	// session_start 重置节流（新会话 / resume）
-	await h.sessionStart();
-	await h.beforeAgentStart({ prompt: "q", withSelector: true });
-	assert.equal(h.selectorCalls.length, 2, "session_start 后节流重置");
-});
-
-test("PI_MEMORY_RECALL=off：不起选择器，但溢出清单仍在", { skip }, async () => {
-	const saved = process.env.PI_MEMORY_RECALL;
-	process.env.PI_MEMORY_RECALL = "off";
-	cleanup.push(() => {
-		if (saved === undefined) delete process.env.PI_MEMORY_RECALL;
-		else process.env.PI_MEMORY_RECALL = saved;
+	const r = await h.tool("memory_write", {
+		name: "big", description: "d", type: "project", content: "x".repeat(5000),
 	});
-	const h = await loadHarness();
-	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
-	await seedOverflowingLibrary(h, "o");
-	const out = await h.beforeAgentStart({ prompt: "q", withSelector: true });
-	assert.deepEqual(h.selectorCalls, [], "开关关掉时不得调选择器");
-	assert.match(out.sections.memory!, /Not loaded into the index/, "溢出清单是机械注入，不受开关影响");
+	assert.match(r.text, /Saved memory "big"/, "写入照样成功");
+	assert.match(r.text, /^Error:/m, "回压文案以 Error 开头");
+	assert.match(r.text, /one fact per file/);
+	assert.ok((r.details as any).lints.some((l: any) => l.kind === "file-size" && l.over));
+	assert.ok(fs.existsSync(path.join(h.memoryDir, "big.md")), "文件确实落盘");
 });
 
-test("选择器失败/超时降级为不召回，注入不受影响", { skip }, async () => {
+test("memory_write 体积闸量整文件（含 frontmatter），不只量正文", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	// 正文刻意卡在 4096 之下，但加上 frontmatter 后整文件超限 —— CC 的 d4t 量的是整文件。
+	const body = "x".repeat(4000);
+	const r = await h.tool("memory_write", { name: "edge", description: "d", type: "project", content: body });
+	const onDisk = fs.statSync(path.join(h.memoryDir, "edge.md")).size;
+	assert.ok(onDisk > 4096, `整文件应超限：实际 ${onDisk}`);
+	assert.ok(
+		(r.details as any).lints.some((l: any) => l.kind === "file-size" && l.over),
+		`整文件 ${onDisk}B 已超 4096，必须报 file-size over`,
+	);
+});
 
-	const longDesc = "z".repeat(150);
-	for (let i = 0; i < 150; i++) {
-		await h.tool("memory_write", {
-			name: `f-${String(i).padStart(3, "0")}`,
-			description: `${longDesc} ${i}`,
-			type: "project",
-			content: `body ${i}`,
-		});
-	}
-	// 选择器回一个垃圾回答：解析为空 ⇒ 不注入召回块，但索引仍在
-	h.selectorReply = "I cannot help with that.";
-	const out = await h.beforeAgentStart({ prompt: "q", withSelector: true });
-	assert.ok(out.sections.memory, "召回失败不能吞掉纪律 + 索引");
-	assert.match(out.sections.memory, /# auto memory/);
-	assert.ok(!out.sections.memory.includes("Recalled from memory"));
+test("memory_write 续接命名 + 前序存在 → continuation 回压", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	await h.tool("memory_write", { name: "foo", description: "d", type: "project", content: "b" });
+	const r = await h.tool("memory_write", { name: "foo-2", description: "d", type: "project", content: "b" });
+	assert.match(r.text, /continuation of/);
+	assert.ok((r.details as any).lints.some((l: any) => l.kind === "continuation"));
+});
+
+test("memory_write description 超 300 字符 → long-description 回压", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const r = await h.tool("memory_write", {
+		name: "ld", description: "x".repeat(301), type: "project", content: "b",
+	});
+	assert.match(r.text, /shorten it to one specific line/);
+});
+
+test("memory_write 正常小记忆：无任何回压文案", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const r = await h.tool("memory_write", { name: "ok", description: "d", type: "project", content: "b" });
+	assert.deepEqual((r.details as any).lints, []);
+	assert.ok(!/^Error:/m.test(r.text));
+});
+
+test("memory_forget 删到空库不炸、不报接近上限", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	await h.tool("memory_write", { name: "only", description: "d", type: "project", content: "b" });
+	const r = await h.tool("memory_forget", { name: "only" });
+	assert.deepEqual((r.details as any).lints, []);
 });
 
 test("memory_read 读正文 / 列全部 / 未命中", { skip }, async () => {

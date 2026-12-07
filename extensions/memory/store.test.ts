@@ -11,6 +11,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+	INDEX_LINE_MAX_CHARS,
 	INDEX_MAX_LINES,
 	buildIndex,
 	findProjectRoot,
@@ -159,6 +160,35 @@ test("buildIndex 每条一行，超限截断并报告 dropped", () => {
 	assert.equal(result.totalCount, many.length);
 	const dataLines = result.content.split("\n").filter((l) => l.startsWith("- "));
 	assert.ok(dataLines.length <= INDEX_MAX_LINES);
+});
+
+test("buildIndex 用 CC 行格式：无 type 段，整行 150 字符预算", () => {
+	const e = entry({ name: "abc", filename: "abc.md", description: "a sample memory", type: "project" });
+	const line = buildIndex([e]).content.split("\n").find((l) => l.startsWith("- "))!;
+	assert.equal(line, "- [abc](abc.md) — a sample memory");
+	assert.ok(!line.includes("— project —"), "CC 格式没有 type 段");
+});
+
+test("buildIndex 描述按整行预算裁剪（head 越长留得越少）", () => {
+	const longName = "n".repeat(60);
+	const e = entry({ name: longName, filename: `${longName}.md`, description: "x".repeat(300) });
+	const line = buildIndex([e]).content.split("\n").find((l) => l.startsWith("- "))!;
+	assert.ok(line.length <= INDEX_LINE_MAX_CHARS, `整行不超 150：实际 ${line.length}`);
+	assert.ok(line.endsWith("…"), "裁剪用省略号");
+});
+
+test("buildIndex 超长 name 吃光额度时只输出 head，不留尾随破折号", () => {
+	const longName = "n".repeat(80);
+	const e = entry({ name: longName, filename: `${longName}.md`, description: "desc" });
+	const line = buildIndex([e]).content.split("\n").find((l) => l.startsWith("- "))!;
+	assert.equal(line, `- [${longName}](${longName}.md)`);
+	assert.ok(!line.endsWith("—"), "不得留尾随破折号");
+});
+
+test("buildIndex 空描述只输出 head", () => {
+	const e = entry({ name: "abc", filename: "abc.md", description: "" });
+	const line = buildIndex([e]).content.split("\n").find((l) => l.startsWith("- "))!;
+	assert.equal(line, "- [abc](abc.md)");
 });
 
 test("loadMemories 跳过索引与隐藏文件，损坏文件不炸", () => {

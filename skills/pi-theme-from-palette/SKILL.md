@@ -23,6 +23,10 @@ description: 从一份现成配色（vim colorscheme / tmTheme plist / codex 主
 
 **22 个主色槽位 —— 必须来自用户给的配色，逐个重定：**
 
+> 唯一的例外是 `toolTitle`：它的值固定等于配色的**正文前景色**（`Normal` / `foreground`），不自由挑色 ——
+> 用户 2026-12-05 定「标题词一律前景色 + 加粗」，五套现有皮肤已全部如此。选哪条前景色仍由你决定
+> （例如 ayu 用的是它的 `fg #BFBDB6`，而 `userMessageText` 另取了更亮的 `textColor`）。
+
 | 槽位 | 语义 | 1337 现值 |
 | --- | --- | --- |
 | `accent` | 强调色（logo / 选中项 / 光标） | `#8cdaff` |
@@ -32,7 +36,7 @@ description: 从一份现成配色（vim colorscheme / tmTheme plist / codex 主
 | `success` | 成功 | `#a6e22e` |
 | `error` | 错误 | `#e27878` |
 | `warning` | 警告 | `#fdb082` |
-| `toolTitle` | 工具标题 | `#8cdaff` |
+| `toolTitle` | 工具标题（`• Run` / `• Edit` …） | `#f8f8f2`（`foreground`）—— **固定取配色的正文前景色，不另取色** |
 | `mdHeading` | Markdown 标题 | `#ff8942` |
 | `mdLink` | Markdown 链接 | `#63a8f8` |
 | `mdCode` | Markdown 行内代码 | `#63a8f8` |
@@ -66,7 +70,7 @@ description: 从一份现成配色（vim colorscheme / tmTheme plist / codex 主
 ## 两条最容易违反的规则
 
 **1. 判定"次要槽位有没有变"，比的是解析后的颜色值，不是 `colors` 里的变量名。**
-`colors` 的值大多是 `vars` 引用，改一个共享变量会连带改掉一串槽位。共享变量至少包括：`selection`（border / selectedBg / thinkingMinimal）、`comment`（dim / thinkingText / scrollbarThumb / mdLinkUrl / mdHr / syntaxComment）、`funcBlue`（toolTitle / syntaxFunction / syntaxType / accent 的旧值）、`number`（warning / syntaxNumber）、`softFg`（toolOutput / toolDiffContext / mdQuote）。
+`colors` 的值大多是 `vars` 引用，改一个共享变量会连带改掉一串槽位。共享变量至少包括：`selection`（border / selectedBg / thinkingMinimal）、`comment`（dim / thinkingText / scrollbarThumb / mdLinkUrl / mdHr / syntaxComment）、`funcBlue`（syntaxFunction / syntaxType / accent 的旧值）、`number`（warning / syntaxNumber）、`softFg`（toolOutput / toolDiffContext / mdQuote）。
 
 因此规则是：**新的主色值必须挂自己的新变量名**（如 `snGold`），**不得修改 1337 已有变量的值**。落盘后逐 token 用下面「验证」一节的脚本比对解析值 —— 变量名相同≠值相同。
 
@@ -98,14 +102,14 @@ description: 从一份现成配色（vim colorscheme / tmTheme plist / codex 主
 | `accent` | `Title` `ModeMsg` `TabLineSel` `Visual` | `markup.heading` / 主色 | 来源的"强调/选中"色 |
 | `border` / `selectedBg` | `StatusLineNC` `CursorLine` `Pmenu` / `Visual` `PmenuSel` | 面板与选区底 | 边框常是面板底色 |
 | `success` / `error` / `warning` | `String` `DiffAdd` / `Error` `ErrorMsg` | `diff.inserted` / `invalid` | |
-| `toolTitle` | 同 `syntaxFunction` 或 `accent` | | 1337 里与函数名同值但**独立取变量** |
+| `toolTitle` | `Normal` 前景（正文色） | | 用户 2026-12-05 定：标题词一律前景色 + 加粗，与 codex 的 `• `（dim）+ 标题（bold）同形。五套皮肤同批跟上，新皮肤照此办理（取新配色的正文前景色，不要另配） |
 | `mdHeading` | `Statement` `Title` | `markup.heading` | |
 | `mdLink` | `Statement` `Label` | `markup.underline.link` | |
 | `mdCode` | `Special` `PreProc` | `markup.raw` | |
 | `mdListBullet` | `SpecialComment` `Type` | `markup.list` | |
 | `bashMode` | `Special` `WarningMsg` | | 与 `warning` 同源但独立取变量 |
 
-一个来源色服务多个槽位是正常的（1337 里 `funcBlue` 同时给 `toolTitle` 和 `syntax*`），**但必须各自独立取变量名**，否则日后调一个会连带改另一个。
+一个来源色服务多个槽位是正常的（1337 里 `funcBlue` 同时给 `syntaxFunction` / `syntaxType`），**但必须各自独立取变量名**，否则日后调一个会连带改另一个。
 
 ## 落盘与结构规则
 

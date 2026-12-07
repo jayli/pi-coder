@@ -52,7 +52,7 @@
     "toolPendingBg": "toolSuccessBg",
     "toolSuccessBg": "toolSuccessBg",
     "toolErrorBg": "toolErrorBg",
-    "toolTitle": "accent",
+    "toolTitle": "fg",
     "toolOutput": "fg",
     "mdHeading": "orange",
     "mdLink": "entityBlue",

@@ -64,7 +64,7 @@
     "toolPendingBg": "successCard",
     "toolSuccessBg": "successCard",
     "toolErrorBg": "errorCard",
-    "toolTitle": "funcBlue",
+    "toolTitle": "fg",
     "toolOutput": "softFg",
     "mdHeading": "constantLanguage",
     "mdLink": "mdLinkBlue",

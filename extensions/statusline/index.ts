@@ -12,6 +12,13 @@
  *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main (+0 -0) | thinking   ← 生成中
  *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ no git                   ← 不在 git 仓库
  *   🅼 deepseek-flash-qd/max/1M | Ctx 6.3% | ᗌ feat/kv9-carbine… (+3 -23)  ← 分支名太长时
+ *   🅼 qwen3.8-flash/xhigh | Ctx ~6.2% | ᗌ main (+0 -0)            ← 压缩后本地估算（`~`）
+ *   🅼 qwen3.8-flash/xhigh | Ctx ? | ᗌ main (+0 -0)                ← 连估算都拿不到
+ *
+ * `Ctx` 段的**三级读数**：pi 的 `getContextUsage()` → 压缩后的本地估算 → `?`。第二级是为了补
+ * pi 明确报 `percent: null` 的那个窗口（最近一次压缩后、下一条响应到达前 —— 实测中位 72s、
+ * p90 464s、最长 9.2 小时），估算值带 `~` 前缀以免冒充实测值。细节见 `context-estimate.ts`
+ * 的文件头，接线在本文件的 `contextSource` / `estimateContextUsage`。
  *
  * 行变更计数 `(+a -b)` **并在分支名后面**（用户 2026-10-31 定），不再单独占一段
  * （旧形态是 `ᗌ main | (+0,-0)`）；不在 git 仓库时也不再补一句 `(no git)`。
@@ -57,9 +64,11 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { readGitDiffStat } from "./git.ts";
 import { findRenderContainer, freezeFooterContainer, releaseFooterGuard } from "./footer-guard.ts";
 import { suppressBuiltInFooter } from "./footer-suppress.ts";
+import { estimateContextTokens } from "./context-estimate.ts";
 import {
 	STATUSLINE_KEY,
 	ELLIPSIS,
+	type StatuslineSource,
 	type StatuslineState,
 	composeFooterLines,
 } from "./line.ts";
@@ -169,6 +178,43 @@ export default function statusline(pi: ExtensionAPI) {
 		state.diffStat = undefined;
 	};
 
+	/**
+	 * `Ctx` 段的数据源：pi 的 `getContextUsage()` + 压缩后的本地估算兜底。
+	 *
+	 * 只包这两个方法（而不是把整个 ctx 传进去），因为 ctx 在换会话 / `/reload` 后会被作废：
+	 * `getContextUsage()` 也会在 stale ctx 上抛，而渲染路径上的异常没人接得住。
+	 * `line.ts` 对两个 getter 都有 try/catch，这里再包一层只是为了即使读完 `isIdle`
+	 * 之前 ctx 就已经换掉也不会把整帧弄挂。
+	 */
+	const contextSource = (ctx: ExtensionContext): StatuslineSource => ({
+		get model() {
+			return ctx.model;
+		},
+		get thinkingLevel() {
+			return ctx.thinkingLevel;
+		},
+		getContextUsage: () => ctx.getContextUsage(),
+		getEstimatedContextUsage: () => estimateContextUsage(ctx),
+	});
+
+	/**
+	 * 压缩之后、下一条响应到达前的那段「未知」窗口里，拿会话投影现算一个估算值。
+	 * 只在 pi 自己说 `percent: null` 时才被 `line.ts` 调到，所以不需要在这里判断状态。
+	 *
+	 * 为什么不是直接读 `ctx.getContextUsage().tokens`：pi 在那个窗口里把 `tokens` 也设成
+	 * `null`（它的意思就是「不可信」），没有可以借用的数字。投影与估算的取舍见
+	 * `context-estimate.ts` 的文件头。
+	 */
+	const estimateContextUsage = (
+		ctx: ExtensionContext,
+	): { tokens: number; contextWindow: number } | undefined => {
+		const usage = ctx.getContextUsage();
+		const contextWindow = usage?.contextWindow;
+		if (!contextWindow || contextWindow <= 0) return undefined;
+		const projection = ctx.sessionManager.buildSessionProjection();
+		return { tokens: estimateContextTokens(projection.messages), contextWindow };
+	};
+
 	const installFooter = (ctx: ExtensionContext) => {
 		// 先交还上一段换会话窗口的冻结再装新 footer：两步在同一个同步块里，中间出不了帧。
 		guardRelease?.();
@@ -186,6 +232,8 @@ export default function statusline(pi: ExtensionAPI) {
 			return;
 		}
 		const target = activeTarget;
+		// 渲染只读这两个 getter，所以在挂 footer 前构一次（省得每帧再建对象）。
+		const source = contextSource(ctx);
 
 		// 挂上我们的组件前先交还内置那只：两条语句之间是同一个同步块，出不了帧。
 		// 放在 `setFooter` 之前（而不是之后）是为了万一它抛错也不会让底部空着。
@@ -213,10 +261,11 @@ export default function statusline(pi: ExtensionAPI) {
 				},
 				invalidate() {},
 				render(width: number): string[] {
-					// 截断 / 缩进 / 不折行 / `(+a -b)` 优先的约定在 line.ts 里，统一由单测覆盖。
+					// 截断 / 缩进 / 不折行 / `(+a -b)` 优先的约定在 line.ts 里，统一由单测覆盖；
+					// `Ctx` 段的估算兜底也在那一层（`source.getEstimatedContextUsage`）。
 					const lines = composeFooterLines(
 						theme,
-						ctx,
+						source,
 						footerData,
 						state,
 						width,
@@ -289,6 +338,11 @@ export default function statusline(pi: ExtensionAPI) {
 	});
 
 	pi.on("model_select", () => render());
+
+	// 压缩结束（手动 / 阈值 / 溢出恢复）会换掉整份投影，但不会发任何 assistant 消息 ——
+	// pi 自己会重绘 footer（`getContextUsage()` 此刻翻成 `null`），我们只需主动排一帧，
+	// 否则估算值要等到下一次工具调用才出现。手动 `/compact` 时连 agent 事件都没有。
+	pi.on("session_compact", () => render());
 
 	pi.on("thinking_level_select", () => render());
 

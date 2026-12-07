@@ -13,7 +13,7 @@
  * （`<agentDir>/memory/<slug>/`），`PI_MEMORY_DIR` 仍然覆盖「根」。
  *
  * 两边都不把 MEMORY.md 当事实来源：索引由各自的程序从正文 frontmatter 现场重建，
- * 且重建时排除 MEMORY.md 自身，所以索引格式差异（pi 多一段 type）不会互相污染。
+ * 且重建时排除 MEMORY.md 自身，所以索引格式差异不会互相污染。
  *
  * slug 规则照 CC / pi-claude-memory：项目根绝对路径的 `/` 与 `.` 换成 `-`，
  * 同一 git 仓库的所有 worktree 共享一个记忆目录（slug 取自**主仓库根**，见 `findProjectRoot`）。
@@ -27,6 +27,8 @@ export const INDEX_FILENAME = "MEMORY.md";
 export const DISABLED_MARKER = ".disabled";
 export const INDEX_MAX_LINES = 200;
 export const INDEX_MAX_BYTES = 25_000;
+/** 索引单行的**字符**预算（CC 2.1.308 `bGo=150`）：描述额度 = 150 - head.length - 3。 */
+export const INDEX_LINE_MAX_CHARS = 150;
 export const DESCRIPTION_MAX_CHARS = 150;
 
 export const MEMORY_TYPES = ["user", "feedback", "project", "reference"] as const;
@@ -331,8 +333,9 @@ export interface IndexBuildResult {
 /**
  * 从记忆条目机械生成索引（每条一行）。超 200 行 / 25KB 时截断并报告。
  *
- * 阈值与 CC 2.1.308 逐位一致（`eU=200`、`fce=25000`）。**调用方负责排序**：传
- * `sortMemories(entries, "modified")` 才是 CC 的行为（丢最旧）；传名字序则丢字母序靠后的。
+ * 阈值与行格式与 CC 2.1.308 逐位一致：`eU=200`、`fce=25000`、`bGo=150`，
+ * 行形式 `- [name](file) — desc`（**无 type 段**，同 CC `CGo`）。
+ * **调用方负责排序**：传 `sortMemories(entries, "modified")` 才是 CC 的行为（丢最旧）；传名字序则丢字母序靠后的。
  */
 export function buildIndex(entries: MemoryEntry[]): IndexBuildResult {
 	const lines: string[] = ["# Memory Index", ""];
@@ -341,7 +344,10 @@ export function buildIndex(entries: MemoryEntry[]): IndexBuildResult {
 	let bytes = 0;
 	let kept = 0;
 	for (const entry of entries) {
-		const line = `- [${entry.name}](${entry.filename}) — ${entry.type} — ${truncateDescription(entry.description) || "(no description)"}`;
+		const head = `- [${entry.name}](${entry.filename})`;
+		const desc = entry.description.replace(/\s+/g, " ").trim();
+		const room = INDEX_LINE_MAX_CHARS - head.length - 3;
+		const line = room <= 1 || desc === "" ? head : `${head} — ${truncateDescription(desc, room)}`;
 		const lineBytes = Buffer.byteLength(line, "utf-8") + 1;
 		if (kept + 2 > INDEX_MAX_LINES || bytes + lineBytes > INDEX_MAX_BYTES) {
 			// 不能 break：剩下的条目还要进 `droppedEntries`（溢出清单靠它）。

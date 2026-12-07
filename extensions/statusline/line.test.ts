@@ -297,6 +297,90 @@ describe("formatMainLine", () => {
 		assert.ok(colored(null).includes("dim(?)"));
 	});
 
+	// 压缩后、下一条响应到达前：pi 的 `getContextUsage()` 返回 `percent: null`（它明说那时候
+	// token 数不可信），statusline 靠本地估算补位 —— 否则每次 `/compact` 都会挂一段 `?`。
+	// 实测那段窗口的中位 72s、p90 464s、最长 9.2 小时（见 context-estimate.ts 文件头）。
+	describe("estimates the context while pi reports it unknown", () => {
+		function sourceWith(
+			usage: { percent: number | null; contextWindow?: number } | undefined,
+			estimate: { tokens: number; contextWindow: number } | undefined,
+		): StatuslineSource {
+			return {
+				model: FLASH,
+				thinkingLevel: "xhigh",
+				getContextUsage: () => usage,
+				getEstimatedContextUsage: () => estimate,
+			};
+		}
+
+		it("shows the estimate with a `~` marker instead of `?`", () => {
+			assert.equal(
+				formatMainLine(
+					plain,
+					sourceWith({ percent: null, contextWindow: 1_000_000 }, { tokens: 420_000, contextWindow: 1_000_000 }),
+					gitOf("main"),
+					stateOf(),
+				),
+				"\u{1f17c} qwen3.8-flash/xhigh/1M | Ctx ~42.0% | \u15cc main (+0 -0)",
+			);
+		});
+
+		it("keeps the estimate's `~` even in the warning / error bands", () => {
+			const colored = (tokens: number) =>
+				formatMainLine(
+					painted,
+					sourceWith({ percent: null, contextWindow: 100 }, { tokens, contextWindow: 100 }),
+					gitOf("main"),
+					stateOf(),
+				);
+			assert.ok(colored(50).includes("success(~50.0%)"));
+			assert.ok(colored(75).includes("warning(~75.0%)"));
+			assert.ok(colored(99).includes("error(~99.0%)"));
+		});
+
+		it("prefers pi's own number whenever it has one", () => {
+			// 估算值在也能拿到时**绝不**参与（带 `~` 的读数只在 pi 自己放弃时出现）
+			assert.ok(
+				formatMainLine(
+					plain,
+					sourceWith({ percent: 12.5, contextWindow: 1_000_000 }, { tokens: 900_000, contextWindow: 1_000_000 }),
+					gitOf("main"),
+					stateOf(),
+				).includes("Ctx 12.5%"),
+			);
+		});
+
+		it("falls back to `?` when there is nothing to estimate from", () => {
+			const cases: StatuslineSource[] = [
+				// 没有估算口（未接线 / 老 pi / print 模式）
+				sourceWith({ percent: null, contextWindow: 1_000_000 }, undefined),
+				// 有估算但没有分母
+				sourceWith({ percent: null }, { tokens: 420_000, contextWindow: 0 }),
+				// 估算口抛错
+				{
+					model: FLASH,
+					getContextUsage: () => ({ percent: null }),
+					getEstimatedContextUsage: () => {
+						throw new Error("projection unavailable");
+					},
+				},
+			];
+			for (const source of cases) assert.ok(formatMainLine(plain, source, gitOf("main"), stateOf()).includes("Ctx ?"));
+		});
+
+		it("keeps the context-window badge from pi's usage, not the estimate", () => {
+			// 分母必须与 `Ctx x%` 同一个窗口：估算侧只给 tokens，徽标仍取 pi 报的那个
+			assert.ok(
+				formatMainLine(
+					plain,
+					sourceWith({ percent: null }, { tokens: 420_000, contextWindow: 128_000 }),
+					gitOf("main"),
+					stateOf(),
+				).startsWith("\u{1f17c} qwen3.8-flash/xhigh | Ctx ~328.1%"),
+			);
+		});
+	});
+
 	it("paints the state segment warning and nothing when idle", () => {
 		assert.ok(
 			formatMainLine(painted, sourceOf(), gitOf("main"), stateOf({ streaming: true })).endsWith("dim( | )warning(thinking)"),

@@ -261,6 +261,10 @@ describe("色相工具", () => {
 		assert.ok(hexToChroma("#6d6d6d")! < 0.02, "#6d6d6d 是灰");
 		assert.ok(hexToChroma("#696969")! < 0.02, "#696969 是灰（thinkingXhigh 就是它）");
 		assert.ok(hexToChroma("#000000")! < 0.02, "黑色是灰");
+		// toolTitle 自 2026-12-05 四套皮肤全部改成前景色（1337 的 #f8f8f2、ayu 的 #BFBDB6），
+		// 这两个看着有暖色相，OKLab 色度却都在 0.01 以下 —— 所以它也该从起点白名单里退场。
+		assert.ok(hexToChroma("#f8f8f2")! < 0.02, "#f8f8f2（四套皮肤的 foreground）是灰");
+		assert.ok(hexToChroma("#BFBDB6")! < 0.02, "#BFBDB6（ayu 的 foreground）是灰");
 		for (const hex of ["#8cdaff", "#ff5e5e", "#E6B450", "#B7BDF8", "#A6E3A1"]) {
 			assert.ok(hexToChroma(hex)! > 0.03, `${hex} 是有色的`);
 		}
@@ -364,7 +368,7 @@ describe("pickStartToken：借一个色相带得动的主题色槽", () => {
 
 	it("白名单自身没有重复项，也不收背景 / 灰 / 状态类槽", () => {
 		assert.equal(new Set(MARK_ANIM_START_TOKENS).size, MARK_ANIM_START_TOKENS.length);
-		for (const banned of ["selectedBg", "toolSuccessBg", "muted", "dim", "syntaxComment", "thinkingXhigh", "scrollbarThumb"]) {
+		for (const banned of ["selectedBg", "toolSuccessBg", "muted", "dim", "syntaxComment", "thinkingXhigh", "scrollbarThumb", "toolTitle"]) {
 			assert.equal(MARK_ANIM_START_TOKENS.includes(banned), false, `${banned} 不该出现在起点白名单里`);
 		}
 	});

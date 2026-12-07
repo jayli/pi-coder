@@ -1,5 +1,5 @@
 /**
- * working-indicator.ts — 语义化 working spinner 文案 + 运行时长读秒 + bash 执行中行尾 ●
+ * working-indicator.ts — 语义化 working spinner 文案 + 运行时长读秒
  *
  * pi 内置的 working loader 在流式期间只显示一句固定的 "Working"，看不出当前
  * 在做什么、已经跑了多久。这个扩展用 `ctx.ui.setWorkingMessage()` 把它换成
@@ -141,9 +141,10 @@
  * ## 标签扫光（`label-shadow.ts`）
  *
  * 用户 2026-10-28 要的效果：一道有渐变的黑影**从左到右快速划过整个状态词**，像有个东西飞过去
- * 遮住了光，单词中间被压暗一下又立刻亮回来；**两秒一次**。范围是**所有状态词**（`Working` /
- * `Thinking` / `Editing` / `Writing` / `Reading` / `Tools Calling`，用户定），压暗方式是**字色
- * 混向黑**（用户定：不用 `\x1b[2m` 那种由终端自己决定深度的 faint，也不用主题的 muted 槽）。
+ * 遮住了光，单词中间被压暗一下又立刻亮回来；**两秒一次**。范围是 `Working` / `Reading` /
+ * `Tools Calling`（`Tools Calling` 由用户在 2026-12-05 纳入，与 `Working` 走同一道暗影）；
+ * `Thinking` / `Editing` / `Writing` 不扫。压暗方式是**字色混向黑**（用户定：不用 `\x1b[2m`
+ * 那种由终端自己决定深度的 faint，也不用主题的 muted 槽）。
  *
  * 时间轴是**恒定速度**而不是「每周期固定时长」（用户定：不管单词多长，划过的速度一样）：
  * 默认 20 列/秒，两秒一趟 ⇒ 一趟能走 40 列。`Working`（7 列）约 0.65s 飞过、剩下 1.35s 词上
@@ -170,27 +171,14 @@
  * `_BAND`（带宽列数）/ `_STRENGTH`（深处压暗比例，默认 0.72）四个旋钮，默认值见
  * `DEFAULT_SHADOW_TIMING`。
  *
- * ## bash 执行中 `●`（working 行尾）
+ * ## bash 行尾 `●`（2026-12-05 按用户要求整段删除）
  *
- * 需求原文：把 `●` 挂在 `⠼ Tools Calling (13m 59s)` 后面，bash 执行时长超过 1 秒后出现、
- * 执行结束后消失；多个 bash 同时在执行时，任意一个超过 1s 就闪，**所有** bash 都结束后才
- * 消失。这是退役的 bash 首行 `$ ` → `● ` spinner 的落点迁移（命令块里不再出现 `●`）：
- * 门槛 1s、亮 / 灭各 500ms、`PI_BASH_SPINNER=off` 关闭，都与旧版同契约。
+ * 曾经的做法：bash 执行超过 1 秒后在 `⠼ Tools Calling (…)` 行尾挂一颗 `●`，按 500ms 亮灭闪。
+ * 用户 2026-12-05 要求「闪烁动画去掉、`●` 本身也不要」：登记簿、门槛、亮灭节拍、排程定时器、
+ * 拼在左段末尾的那 2 列，全部从这里删掉；`bash-spinner.ts` 与它的用例保留但不再被引用。
  *
- * 实现分两半：纯逻辑在伴生模块 `bash-spinner.ts`（形态 / 门槛 / 并发登记簿，不 import pi，
- * `node --test` 用例在 `bash-spinner.test.ts`），定时器在 `index.ts`：
- *   - `tool_execution_start`（toolName=bash）落账、`tool_execution_end` 销账，`toolCallId`
- *     为键，天然支持并行多 bash；
- *   - 每次 `refresh()` 都跑 `driveBashSpinner(now)`：已跨过门槛 → 起 500ms 节拍（翻相位 +
- *     重绘）；还没跨过 → 按**最早**那个执行的截止点排一次性定时器，让 `●` 准时出现（非流式
- *     命令执行期间没有上游事件，不自驱就永不重绘）；
- *   - 标记段拼在左段（标签 + 统计段）末尾、摘要布局之前，恒 2 列（亮 `" ●"` / 灭两格空格），
- *     所以右对齐的提示词摘要不随亮灭左右蹦；
- *   - 停表三处：`agent_settled` / `session_shutdown`（回合结束、会话替换）、旧 ctx 的
- *     try/catch（`stopActivity`）、以及 `refresh()` 早退分支（不在回合内）。
- *   - 标签口径顺带修了一处：`executingTool` 从单字符串改成 `toolCallId → 工具名` 的 Map ——
- *     并行批次里先结束的工具不再把还在跑的工具名清掉（否则长 bash 的 `●` 会挂在 `Working`
- *     而不是 `Tools Calling` 后面）。标签仍取最后启动的那个，优先级语义不变。
+ * 同一轮修过的标签口径保留：`executingTools` 用 `toolCallId → 工具名` 的 Map —— 并行批次里
+ * 先结束的工具不会把还在跑的工具名清掉。标签仍取最后启动的那个。
  *
  * ## 回合结束符 `✻ Churned for 3m 37s · done 11:52 PM`（turn-marker.ts）
  *
@@ -246,12 +234,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import * as piTui from "@earendil-works/pi-tui";
 import {
-	BASH_SPINNER_BLINK_MS,
-	BASH_SPINNER_COLOR,
-	BashRunTracker,
-	bashSpinnerSuffix,
-} from "./bash-spinner.ts";
-import {
 	DEFAULT_MIN_GAP,
 	SUMMARY_MARKER,
 	availableSummaryTextWidth,
@@ -301,15 +283,14 @@ const TOOL_LABELS: Record<string, string> = {
 const THINKING_LABEL = "Thinking";
 const DEFAULT_LABEL = "Working";
 /**
- * **不参与标签扫光**的状态（用户 2026-10-28 定）：`Thinking` 与三个工具态
- * （`Tools Calling` / `Editing` / `Writing`）。保留扫光的只有 `Working` 与 `Reading`。
+ * **不参与标签扫光**的状态：`Thinking` 与两个编辑态（`Editing` / `Writing`）。
+ * `Tools Calling` 原本也在这里，用户 2026-12-05 要求它跟 `Working` 一样扫，于是移出。
  *
  * 从 `TOOL_LABELS` 派生而不是重写字符串：工具名 → 文案的映射只该有一处，否则改文案时
  * 这个集合会暗暗失效（表现是「刚排除掉的状态又开始扫了」，很难想到是这里）。
  */
 const SHADOW_EXCLUDED_LABELS: ReadonlySet<string> = new Set([
 	THINKING_LABEL,
-	TOOL_LABELS.bash,
 	TOOL_LABELS.edit,
 	TOOL_LABELS.write,
 ] as string[]);
@@ -399,17 +380,12 @@ const SUMMARY_MAX_ATTEMPTS = 2;
  */
 const SUMMARY_MAX_TOKENS = 1024;
 /**
- * 估算「左段（标签 + 统计段 + `●`）占多宽」的余量，只用于请求模型时算目标长度。
+ * 估算「左段（标签 + 统计段）占多宽」的余量，只用于请求模型时算目标长度。
  * 请求发生在 `input` 事件里，那时这一回合还没开始、真实左段不存在，只能按工具执行态
- * （最长的 `Tools Calling (↓ N tokens · D)` 加行尾 `●`）估一个偏保守的值：宽终端上真正
+ * （最长的 `Tools Calling (↓ N tokens · D)`）估一个偏保守的值：宽终端上真正
  * 起作用的是半屏上限，这个估计只在窄终端里生效，估小了反而会让摘要被截。
  */
 const SUMMARY_LEFT_WIDTH_ESTIMATE = 34;
-/**
- * bash 执行中 `●` 的开关。env 名沿用退役的 bash 首行 spinner（`PI_BASH_SPINNER`）：
- * 功能只是把落点从命令块挪到了 working 行尾。
- */
-const BASH_SPINNER_ENABLED = (process.env.PI_BASH_SPINNER ?? "").toLowerCase() !== "off";
 /**
  * 幻彩 spinner 开关（`PI_SPINNER_RAINBOW=off` 回到 pi 默认的单色 accent 十帧）。
  */
@@ -837,8 +813,8 @@ export default function (pi: ExtensionAPI) {
 	/**
 	 * 正在执行的工具：`toolCallId → 工具名`（`tool_execution_start` 落账、`_end` 销账）。
 	 * 一个批次里可能**并行**执行多个工具（pi 的 parallel tool mode），只留一个字符串会在
-	 * 先结束的那个上把名字清掉 —— 长 bash 还在跑、文案却掉回 `Working`，行尾的 `●` 就挂在
-	 * 了错的标签后面。标签取**最后启动**的那个（沿用原语义：执行态压过推理态，看启动序）。
+	 * 先结束的那个上把名字清掉 —— 长 bash 还在跑、文案却掉回 `Working`。标签取**最后启动**
+	 * 的那个（沿用原语义：执行态压过推理态，看启动序）。
 	 */
 	const executingTools = new Map<string, string>();
 
@@ -849,15 +825,6 @@ export default function (pi: ExtensionAPI) {
 		return name;
 	}
 
-	/**
-	 * 并发 bash 执行的登记簿（见 `bash-spinner.ts`）：门槛 / 粘性 / 消失条件都在它里面，
-	 * 这里只管「什么时候闪」的定时器。
-	 */
-	const bashRuns = new BashRunTracker();
-	/** 标记的亮 / 灭相位（`bashSpinnerSuffix` 用它出两态）。 */
-	let bashSpinOn = false;
-	let bashBlinkTimer: ReturnType<typeof setInterval> | null = null;
-	let bashArmTimer: ReturnType<typeof setTimeout> | null = null;
 	/** 参数正在流式生成的工具（`toolcall_start` → `toolcall_end`）。 */
 	let streamingTool: string | null = null;
 	/** 是否处于推理段（`thinking_start` → `thinking_end`）。 */
@@ -1011,10 +978,7 @@ export default function (pi: ExtensionAPI) {
 		// 弹窗期间不碰 UI：定时器已停，但 tool_execution_start 等事件路径仍可能调到这里。
 		if (uiPromptActive) return;
 		const ctx = ctxRef;
-		if (ctx === null || turnStartedAt === null) {
-			stopBashSpinner();
-			return;
-		}
+		if (ctx === null || turnStartedAt === null) return;
 		let message: string;
 		let shadowNextChange: number | null = null;
 		// 不带扫光的标签（watchdog）不参与影子动画，也不排下一帧。
@@ -1035,13 +999,11 @@ export default function (pi: ExtensionAPI) {
 				}
 				return;
 			}
-			driveBashSpinner(now);
 			const parts = buildParts(now);
 			const painted = paintWorkingLabel(ctx, parts.label, now);
 			shadowNextChange = painted.nextChangeMs;
 			animated = true;
-			let left = formatStyledWorkingMessage(ctx.ui.theme, painted.styled, parts.stats);
-			left += bashSpinnerText(ctx.ui.theme);
+			const left = formatStyledWorkingMessage(ctx.ui.theme, painted.styled, parts.stats);
 			// 模型摘要到达后顶掉原文；没到 / 失败就是截断后的原文。
 			const summarySource = promptSummaryText ?? promptText;
 			message = SUMMARY_ENABLED ? appendPromptSummary(ctx.ui.theme, left, summarySource) : left;
@@ -1136,7 +1098,6 @@ export default function (pi: ExtensionAPI) {
 			timer = null;
 		}
 		stopShadowTimer();
-		stopBashSpinner();
 		try {
 			ctx.ui.setWorkingIndicator({ frames: [ctx.ui.theme.fg("accent", FROZEN_SPINNER_FRAME)] });
 		} catch {
@@ -1171,78 +1132,6 @@ export default function (pi: ExtensionAPI) {
 			timer.unref?.();
 		}
 		refresh();
-	}
-
-	/** 停掉 `●` 的节拍 / 排程定时器并回到灭态（幂等）。 */
-	function stopBashSpinner(): void {
-		if (bashBlinkTimer !== null) {
-			clearInterval(bashBlinkTimer);
-			bashBlinkTimer = null;
-		}
-		if (bashArmTimer !== null) {
-			clearTimeout(bashArmTimer);
-			bashArmTimer = null;
-		}
-		bashSpinOn = false;
-	}
-
-	/**
-	 * 亮灭节拍：`●` 亮起后每 500ms 翻相位 + 重绘（与 tool-diff 的 `edit` / `write` 同节拍）。
-	 * 幂等：已在闪就不动（相位不重置，多 bash 并发时节拍连续）。
-	 */
-	function startBashBlink(): void {
-		if (bashBlinkTimer !== null) return;
-		bashSpinOn = true; // 首次亮相：到门槛那一刻就是亮的，不留 500ms 空窗
-		bashBlinkTimer = setInterval(() => {
-			bashSpinOn = !bashSpinOn;
-			refresh();
-		}, BASH_SPINNER_BLINK_MS);
-		bashBlinkTimer.unref?.();
-	}
-
-	/**
-	 * 门槛未到：起一次性定时器，到点重绘一次让 `●` **准时**出现（否则要等下一次别的重绘 ——
-	 * 非流式命令执行期间可能一个上游事件都没有）。幂等（已有排程 / 已在闪都直接返回）。
-	 */
-	function armBashSpinner(delayMs: number): void {
-		if (bashArmTimer !== null || bashBlinkTimer !== null) return;
-		bashArmTimer = setTimeout(() => {
-			bashArmTimer = null;
-			refresh();
-		}, Math.max(0, delayMs));
-		bashArmTimer.unref?.();
-	}
-
-	/**
-	 * 「这一批 bash 有没有谁跨过门槛」+ 定时器驱动，每次 refresh 都跑一遍。
-	 * 已跨过 → 停排程、起节拍；还没跨过 → 按最早截止点排一次性定时器；没有执行 / 开关关了
-	 * → 全部停掉。
-	 */
-	function driveBashSpinner(now: number): void {
-		if (!BASH_SPINNER_ENABLED || bashRuns.size === 0) {
-			stopBashSpinner();
-			return;
-		}
-		if (bashRuns.markCrossed(now)) {
-			if (bashArmTimer !== null) {
-				clearTimeout(bashArmTimer);
-				bashArmTimer = null;
-			}
-			startBashBlink();
-			return;
-		}
-		const delay = bashRuns.armDelay(now);
-		if (delay !== null) armBashSpinner(delay);
-	}
-
-	/**
-	 * 行尾标记段（含前导空格，**恒 2 列**；不显示时是空串）。上色在这里做：`Theme.fg`
-	 * 只重置前景色，拼在左段末尾不影响前面已有的色段。
-	 */
-	function bashSpinnerText(theme: WorkingMessageTheme | undefined): string {
-		if (!BASH_SPINNER_ENABLED || !bashRuns.shown) return "";
-		const text = bashSpinnerSuffix(bashSpinOn);
-		return theme === undefined ? text : theme.fg(BASH_SPINNER_COLOR, text);
 	}
 
 	/**
@@ -1317,8 +1206,6 @@ export default function (pi: ExtensionAPI) {
 	/** 旧 ctx（会话被替换 / `/reload`）：停掉所有定时器、清掉账本，别再拿它去碰 UI。 */
 	function stopActivity(): void {
 		stopTimer();
-		stopBashSpinner();
-		bashRuns.clear();
 		cancelSummaryRequest();
 		clearWatchdogHint();
 	}
@@ -1508,8 +1395,6 @@ export default function (pi: ExtensionAPI) {
 		resetCounter("thinking");
 		resetCounter("toolcall");
 		executingTools.clear();
-		bashRuns.clear();
-		stopBashSpinner();
 		streamingTool = null;
 		thinking = false;
 		lastMessage = null;
@@ -1567,7 +1452,6 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_execution_start", async (event) => {
 		executingTools.set(event.toolCallId, event.toolName);
-		if (event.toolName === "bash") bashRuns.start(event.toolCallId, Date.now());
 		// 参数流式阶段可能没拿到名字（partial 缺块），执行态是权威来源，这里补上。
 		streamingTool = null;
 		refresh();
@@ -1575,7 +1459,6 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_execution_end", async (event, ctx) => {
 		executingTools.delete(event.toolCallId);
-		bashRuns.end(event.toolCallId);
 		// 问卷退出时会把 indicator 恢复成 pi 的默认帧（它不知道本扩展的彩帧），这里补装回去。
 		if (event.toolName === ASK_USER_QUESTION_TOOL) installRainbowSpinner(ctx);
 		refresh();

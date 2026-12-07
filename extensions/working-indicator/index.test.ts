@@ -1019,7 +1019,7 @@ function darkestColumnOf(message: string): number | null {
 	return best?.column ?? null;
 }
 
-test("标签扫光：Thinking 与三个工具态不扫、Reading / Working 照旧扫（用户 2026-10-28 定）", { skip, timeout: 40_000 }, async () => {
+test("标签扫光：Thinking / Editing / Writing 不扫，Tools Calling / Reading / Working 扫（用户 2026-12-05 定）", { skip, timeout: 40_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
 		const extension = await loadExtension(workspace);
@@ -1042,9 +1042,9 @@ test("标签扫光：Thinking 与三个工具态不扫、Reading / Working 照�
 
 		await agentStart({}, ctx);
 
-		// —— 排除：Thinking + 三个工具态 —— 1s 窗口（足够影子穿过任何标签）里一帧都不该有压暗段。
+		// —— 排除：Thinking + 两个编辑态 —— 1s 窗口（足够影子穿过任何标签）里一帧都不该有压暗段。
 		// 这些断言与相位无关：被排除时永远 0 段；没被排除时 1s 内必然出现 >0。
-		for (const toolName of ["bash", "edit", "write"]) {
+		for (const toolName of ["edit", "write"]) {
 			const frames = await push(async () => {
 				await toolStart({ toolCallId: toolName, toolName }, ctx);
 			}, 1_000);
@@ -1067,9 +1067,18 @@ test("标签扫光：Thinking 与三个工具态不扫、Reading / Working 照�
 			assert.equal(shadowedRunCount(message), 0, `Thinking 态不该扫光，实际：${message}`);
 		}
 
-		// —— 保留：Reading 与 Working，必须看得到压暗段 ——
+		// —— 保留：Tools Calling / Reading 与 Working，必须看得到压暗段 ——
 		// 判据是「至少一段压暗」：`plain` 路径产生 0 个真彩段，`shaded` 至少 1 个。
+		// 窗口取 2.4s（> 一个 2s 周期），与相位无关：任何长度的标签在一趟里都会被扫到。
 		await messageUpdate({ assistantMessageEvent: { type: "thinking_end" } }, ctx);
+		await toolStart({ toolCallId: "bash-1", toolName: "bash" }, ctx);
+		const bashFrames = await push(async () => {}, 2_400);
+		assert.ok(
+			bashFrames.some((message) => shadowedRunCount(message) >= 1),
+			`Tools Calling 态应该扫光，实际：${JSON.stringify(bashFrames)}`,
+		);
+		await toolEnd({ toolCallId: "bash-1", toolName: "bash" }, ctx);
+
 		await toolStart({ toolCallId: "read-1", toolName: "read" }, ctx);
 		const readingFrames = await push(async () => {}, 1_200);
 		assert.ok(

@@ -12,7 +12,7 @@
 
 import { buildIndex, truncateDescription, type MemoryEntry } from "./store.ts";
 
-/** 溢出清单最多列几条（每条 ~100 字符 ⇒ 约 2KB，远小于召回注入的 5 条全文）。 */
+/** 溢出清单最多列几条（每条 ~100 字符 ⇒ 约 2KB）。 */
 export const OVERFLOW_LIST_MAX = 20;
 /** 溢出清单里单条描述的字符上限（只需要够判相关性，全文靠 memory_read）。 */
 export const OVERFLOW_DESC_CHARS = 80;

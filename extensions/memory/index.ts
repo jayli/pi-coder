@@ -20,7 +20,6 @@
  */
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -31,10 +30,11 @@ import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 
 import { buildMemoryContext } from "./context.ts";
 import {
-	buildRecallPrompt,
-	parseRecallResponse,
-	renderRecallBlock,
-} from "./recall.ts";
+	lintDescription,
+	lintFile,
+	lintIndex,
+	type MemoryLint,
+} from "./lint.ts";
 import {
 	BODY_INDENT,
 	GUTTER_WIDTH,
@@ -66,70 +66,6 @@ import {
 
 const SECTION_NAME = "memory";
 const SEARCH_SNIPPET_CHARS = 240;
-/** 召回选择器的超时（毫秒）；超时/失败一律当作“不召回”，绝不拖慢回合。 */
-const RECALL_TIMEOUT_MS = 3000;
-/**
- * 同一会话内两次召回的最小间隔（毫秒）。
- *
- * 2026-11-25 把触发条件从「仅 user 回合」放宽后，长会话里可能每轮都命中，
- * 这道节流把成本封在每分钟最多一次（每次 ≤3s）。`session_start` 重置。
- */
-const RECALL_MIN_INTERVAL_MS = 60_000;
-
-/** 召回整体开关（溢出清单不受它影响 —— 那是零成本的机械注入）。 */
-function recallEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-	return (env.PI_MEMORY_RECALL ?? "").trim().toLowerCase() !== "off";
-}
-
-/** 索引指纹（判「自上次召回后变了吗」）。 */
-function hashText(text: string): string {
-	return createHash("sha256").update(text).digest("hex").slice(0, 16);
-}
-
-/**
- * 从投影里倒序找最近一条真实 user 消息的文本。
- *
- * 非 user 回合（后台通知唤醒、边界续跑）没有 `event.prompt`，但召回仍需要一个 request
- * 才能判相关性 —— 用最近那句用户原话（与 voice 扩展取结论同一手法）。
- * `role:"custom"` 的注入消息不算（它们不是用户说的话）。
- */
-function latestUserPrompt(ctx: ExtensionContext): string | undefined {
-	try {
-		const branch = ctx.sessionManager.getBranch() as Array<Record<string, unknown>>;
-		for (let i = branch.length - 1; i >= 0; i -= 1) {
-			const entry = branch[i] as { message?: { role?: unknown; content?: unknown } };
-			const message = entry?.message;
-			if (message?.role !== "user") continue;
-			const content = message.content;
-			if (typeof content === "string") return content.trim() || undefined;
-			if (!Array.isArray(content)) continue;
-			const text = content
-				.map((block) => {
-					const typed = block as { type?: unknown; text?: unknown };
-					return typed?.type === "text" && typeof typed.text === "string" ? typed.text : "";
-				})
-				.join("\n")
-				.trim();
-			if (text !== "") return text;
-		}
-	} catch {
-		// 会话替换后 ctx 可能失效：拿不到就不召回，不影响索引注入。
-	}
-	return undefined;
-}
-
-/** 选择器读回答文本的正则：只取 assistant 的 text 内容。 */
-function assistantText(message: { content?: unknown }): string {
-	const blocks = Array.isArray(message.content) ? message.content : [];
-	return blocks
-		.map((block) => {
-			const typed = block as { type?: unknown; text?: unknown };
-			return typed?.type === "text" && typeof typed.text === "string" ? typed.text : "";
-		})
-		.join("\n")
-		.trim();
-}
-
 function isDisabled(dir: string): boolean {
 	try {
 		fs.statSync(path.join(dir, DISABLED_MARKER));
@@ -167,7 +103,12 @@ function writeFileAtomic(filePath: string, content: string): void {
  * 排序固定为 `modified` 降序（与 CC 同口径）：索引超限时丢的是**最旧**的那条。
  * 写入磁盘的 `MEMORY.md` 与注入用的索引必须同序，否则两边看到的条目集合会不一致。
  */
-function rebuildIndex(dir: string): { droppedCount: number; totalCount: number } {
+function rebuildIndex(dir: string): {
+	droppedCount: number;
+	totalCount: number;
+	sizeBytes: number;
+	lineCount: number;
+} {
 	const entries = loadMemories(dir, "modified");
 	const index = buildIndex(entries);
 	const indexPath = path.join(dir, INDEX_FILENAME);
@@ -181,7 +122,19 @@ function rebuildIndex(dir: string): { droppedCount: number; totalCount: number }
 		fs.mkdirSync(dir, { recursive: true });
 		writeFileAtomic(indexPath, index.content);
 	}
-	return { droppedCount: index.droppedCount, totalCount: index.totalCount };
+	return {
+		droppedCount: index.droppedCount,
+		totalCount: index.totalCount,
+		// 回压必须拿**重建后的真实体积**判闸：旧值/估算值会在超限那一刻漏报。
+		sizeBytes: Buffer.byteLength(index.content, "utf-8"),
+		lineCount: index.content.split("\n").length - 1,
+	};
+}
+
+/** 回压文案拼到工具结果末尾（空行分隔）。无命中时原文不动。 */
+function withLints(text: string, lints: MemoryLint[]): string {
+	if (lints.length === 0) return text;
+	return [text, ...lints.map((lint) => lint.text)].join("\n\n");
 }
 
 /** 读一个记忆正文；不存在返回 undefined。 */
@@ -348,16 +301,6 @@ export default function memory(pi: ExtensionAPI): void {
 
 	const dirFor = (ctx: ExtensionContext): string => resolveMemoryDir(ctx.cwd);
 
-	/** 上次召回时的索引指纹与时刻（节流 + 「索引刚变」判据）。 */
-	let lastRecallHash: string | undefined;
-	let lastRecallAt = 0;
-
-	pi.on("session_start", () => {
-		// 新会话 / resume 重置节流（与 verify-loop 的 goal 轮数计时同口径）。
-		lastRecallHash = undefined;
-		lastRecallAt = 0;
-	});
-
 	// --- 注入：纪律 + 索引（空库 / disabled 时不注入） ---
 	pi.on("before_agent_start", async (event, ctx) => {
 		const dir = dirFor(ctx);
@@ -371,61 +314,6 @@ export default function memory(pi: ExtensionAPI): void {
 		const context = buildMemoryContext(entries);
 		if (context.text === undefined) return;
 		event.systemPromptOptions.sections[SECTION_NAME] = context.text;
-
-		// --- 召回（2026-11-25 放宽触发）---
-		//
-		// 旧口径：`droppedCount > 0` **且** 本回合由 user 消息发起。mc-heavy 阴影会话实测
-		// 整场 **0 次召回**：开局索引刚好装得下（droppedCount=0），而缺口出现在会话中期，
-		// 那时已经没有 user 回合了（全是后台通知唤醒与边界续跑）。
-		//
-		// 新口径：有缺口 +（user 回合 **或** 索引自上次召回后变了），再叠一道 60s 节流。
-		// 非 user 回合拿最近一条真实 user 消息当 request（没有就不召回）。
-		if (!recallEnabled() || context.droppedCount === 0) return;
-		// buildMemoryContext 内部不暴露 keptNames / content，这里重算一次（纯计算，不读盘）。
-		const index = buildIndex(entries);
-		const indexHash = hashText(index.content);
-		const isUserTurn = event.messageType === "user" && typeof event.prompt === "string" && event.prompt !== "";
-		const indexChanged = indexHash !== lastRecallHash;
-		if (!isUserTurn && !indexChanged) return;
-		if (Date.now() - lastRecallAt < RECALL_MIN_INTERVAL_MS) return;
-		const request = isUserTurn ? (event.prompt as string) : latestUserPrompt(ctx);
-		if (request === undefined || request.trim() === "") return;
-		const loaded = index.keptNames;
-		const prompt = buildRecallPrompt(entries, request, loaded);
-		if (prompt === undefined) return;
-		const model = ctx.model;
-		if (!model) return;
-		// 无论成败都记下指纹与时刻：失败也付了超时成本，不该下一轮立即重试。
-		lastRecallHash = indexHash;
-		lastRecallAt = Date.now();
-		// 只能传 options.signal（streamSimple(model, context, options)）；ctx.signal 到 before_agent_start
-		// 时可能还没建好，用自己的超时兜底。
-		const timeout = AbortSignal.timeout(RECALL_TIMEOUT_MS);
-		try {
-			const response = await ctx.modelRegistry
-				.streamSimple(
-					model,
-					{
-						system: prompt.system,
-						messages: [{ role: "user", content: [{ type: "text", text: prompt.user }] }],
-					},
-					{ signal: timeout },
-				)
-				.result();
-			const names = parseRecallResponse(
-				assistantText(response),
-				entries.map((entry) => entry.name),
-			);
-			if (names.length === 0) return;
-			const selected = names
-				.map((name) => entries.find((entry) => entry.name === name))
-				.filter((entry): entry is MemoryEntry => entry !== undefined);
-			const block = renderRecallBlock(selected);
-			if (block === "") return;
-			event.systemPromptOptions.sections[SECTION_NAME] = [context.text, "", block].join("\n");
-		} catch {
-			// 超时 / 鉴权 / 解析任何失败都降级为不召回
-		}
 	});
 
 	// --- memory_write：写正文 + 机械重建索引 ---
@@ -465,21 +353,46 @@ export default function memory(pi: ExtensionAPI): void {
 				return textResult("Both description and content are required.", { action: "rejected", name });
 			}
 			const existing = readMemory(dir, name);
+			const serialized = serializeMemoryFile({
+				name,
+				description,
+				type,
+				modified: new Date().toISOString(),
+				body: content,
+			});
 			const result = await withFileMutationQueue(path.join(dir, INDEX_FILENAME), async () => {
-				const filePath = path.join(dir, `${name}.md`);
-				writeFileAtomic(
-					filePath,
-					serializeMemoryFile({ name, description, type, modified: new Date().toISOString(), body: content }),
-				);
+				writeFileAtomic(path.join(dir, `${name}.md`), serialized);
 				return rebuildIndex(dir);
 			});
 			const verb = existing ? "Updated" : "Saved";
-			return textResult(`${verb} memory "${name}" (${type}). Index: ${result.totalCount} memories.`, {
-				action: existing ? "updated" : "created",
-				name,
-				type,
-				totalCount: result.totalCount,
-			});
+			// CC 的写入侧回压（PostToolUse 钩子在 pi 里的等价位置）。
+			// 优先级：index-size > file-size > continuation > missing-description > long-description。
+			const lints: MemoryLint[] = [];
+			// droppedCount 必须传：buildIndex 先判后加，字节闸先撞时 content 仍 ≤ 上限，
+			// 光看体积会把「已丢弃条目」误报成「接近上限」。
+			const indexLint = lintIndex(result.sizeBytes, result.lineCount, result.droppedCount);
+			if (indexLint) lints.push(indexLint);
+			// 量**整文件**（含 frontmatter），与 CC d4t 同口径；只量正文会让卡边界的文件漏报。
+			lints.push(
+				...lintFile(
+					name,
+					Buffer.byteLength(serialized, "utf-8"),
+					serialized.split("\n").length,
+					fs.readdirSync(dir),
+				),
+			);
+			const descLint = lintDescription(description);
+			if (descLint) lints.push(descLint);
+			return textResult(
+				withLints(`${verb} memory "${name}" (${type}). Index: ${result.totalCount} memories.`, lints),
+				{
+					action: existing ? "updated" : "created",
+					name,
+					type,
+					totalCount: result.totalCount,
+					lints,
+				},
+			);
 		},
 	});
 
@@ -528,11 +441,14 @@ export default function memory(pi: ExtensionAPI): void {
 			const name = String(params?.name ?? "").trim();
 			const entry = readMemory(dir, name);
 			if (!entry) return textResult(`No memory named "${name}" — nothing deleted.`, { action: "not_found", name });
-			await withFileMutationQueue(path.join(dir, INDEX_FILENAME), async () => {
+			const result = await withFileMutationQueue(path.join(dir, INDEX_FILENAME), async () => {
 				fs.unlinkSync(path.join(dir, entry.filename));
-				rebuildIndex(dir);
+				return rebuildIndex(dir);
 			});
-			return textResult(`Deleted memory "${name}".`, { action: "deleted", name });
+			// 删完索引变小，通常不再命中；不跑 lintFile / lintDescription（文件已删）。
+			const indexLint = lintIndex(result.sizeBytes, result.lineCount, result.droppedCount);
+			const lints: MemoryLint[] = indexLint ? [indexLint] : [];
+			return textResult(withLints(`Deleted memory "${name}".`, lints), { action: "deleted", name, lints });
 		},
 	});
 

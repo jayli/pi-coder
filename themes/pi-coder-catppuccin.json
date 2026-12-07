@@ -50,7 +50,7 @@
     "toolPendingBg": "crust",
     "toolSuccessBg": "crust",
     "toolErrorBg": "errorPanel",
-    "toolTitle": "mauve",
+    "toolTitle": "fg",
     "toolOutput": "overlay2",
     "mdHeading": "mauve",
     "mdLink": "blue",

@@ -31,7 +31,7 @@ test("注入块 = 纪律 + 索引 + 工具指引", () => {
 	const result = buildMemoryContext([entry()]);
 	assert.ok(result.text !== undefined);
 	assert.ok(result.text!.includes(MEMORY_DISCIPLINE));
-	assert.ok(result.text!.includes("- [sample](sample.md) — project — a sample memory"));
+	assert.ok(result.text!.includes("- [sample](sample.md) — a sample memory"));
 	assert.ok(result.text!.includes("memory_read <name>"));
 });
 

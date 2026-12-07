@@ -94,8 +94,10 @@ export const MARK_ANIM_TICK_MS = 50;
  *
  * 只收「有色相、够亮、是前景」的槽。刻意不收的三类，都是实测挑出来过或一眼会翻车的：
  *   - **背景槽**（`selectedBg` / `*Bg`）：暗到读不出颜色，波形会像「没亮」；
- *   - **灰 / 注释槽**（`muted` / `dim` / `syntaxComment` / `thinking*` / `thinkingXhigh`）：
- *     近中性色的色相角是任意的，拿它当起点等于随机挑色相；
+ *   - **灰 / 注释槽**（`muted` / `dim` / `syntaxComment` / `thinking*` / `thinkingXhigh` /
+ *     **`toolTitle`**）：近中性色的色相角是任意的，拿它当起点等于随机挑色相。`toolTitle` 自
+ *     2026-12-05 四套皮肤全部改成前景色后也落进这一类（`#f8f8f2` 的 OKLab 色度 0.008，解出的
+ *     106.5° 是「偏绿的灰」那种数值噪声，不是真色相）；
  *   - **状态灯 / diff 底色**（`success` 之外的那些 `*Bg`）：它们是给行底色用的，不是给人看的字。
  *
  * `success` 留在名单里（绿色，很多皮肤离 accent 很远），`error` 也留（红，同样常被选中）——
@@ -116,7 +118,6 @@ export const MARK_ANIM_START_TOKENS: readonly string[] = [
 	"error",
 	"bashMode",
 	"syntaxVariable",
-	"toolTitle",
 ];
 
 /** 起点色相与 accent 至少要差这么多度才值得借（差太少等于「亮度渐变」，不如不借）。 */

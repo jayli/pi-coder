@@ -19,11 +19,26 @@ export interface StatuslineTheme {
 	fg(color: string, text: string): string;
 }
 
+/**
+ * `Ctx` 段的读数：`null` = 真的不知道（没有模型 / 没有 contextWindow），渲染成 `?`；
+ * `estimated` = 压缩后本地估出来的（渲染成 `~42.0%`，见 context-estimate.ts 的文件头）。
+ */
+export interface ContextReading {
+	percent: number | null;
+	contextWindow?: number;
+	estimated: boolean;
+}
+
 /** ctx 里渲染主行需要的部分（`thinkingLevel` 在 pi 的 ctx 上是 live getter，可选且可能抛）。 */
 export interface StatuslineSource {
 	model: { id?: string } | undefined;
 	thinkingLevel?: string;
 	getContextUsage(): { percent: number | null | undefined; contextWindow?: number } | undefined;
+	/**
+	 * 压缩后、下一条响应到达前的本地估算兜底（可选）。缺省时退回旧的 `?` 行为 ——
+	 * 这个模块不认识 pi 的会话结构，投影与估算都在接线层做（见 `index.ts`）。
+	 */
+	getEstimatedContextUsage?(): { tokens: number; contextWindow: number } | undefined;
 }
 
 /** footerData 里需要的部分。 */
@@ -293,12 +308,9 @@ function formatModelSegment(
 	return `${dim(theme, MODEL_ICON)} ${theme.fg("accent", id)}${suffix}`;
 }
 
-function formatContextSegment(
-	theme: StatuslineTheme,
-	usage: { percent: number | null | undefined } | undefined,
-): string {
+function formatContextSegment(theme: StatuslineTheme, usage: ContextReading | undefined): string {
 	const percent = usage?.percent ?? null;
-	const percentText = percent === null ? "?" : `${percent.toFixed(1)}%`;
+	const percentText = percent === null ? "?" : `${usage?.estimated ? "~" : ""}${percent.toFixed(1)}%`;
 	return `${dim(theme, "Ctx")} ${theme.fg(contextColor(percent), percentText)}`;
 }
 
@@ -370,12 +382,37 @@ function contextColor(percent: number | null): string {
 	return "success";
 }
 
-/** ctx 的 getter 在会话被换掉后可能抛（stale ctx），状态栏不值得为此挂掉渲染。 */
-function readContextUsage(
-	source: StatuslineSource,
-): { percent: number | null | undefined; contextWindow?: number } | undefined {
+/**
+ * 读 `Ctx` 段的数值，三级：pi 的实测/推算值 → 压缩后的本地估算 → `?`。
+ *
+ * pi 在「最近一次压缩之后、还没有任何响应」时返回 `percent: null`（源码注释明说是压缩前的
+ * usage 不可信），那就是 `?` 的来源；此时用投影估算值顶上，渲染成 `~x%` 以示区别。
+ * 只有估算接口也拿不到东西（老 pi / 拿不到 contextWindow）时才退回 `?`。
+ */
+function readContextUsage(source: StatuslineSource): ContextReading | undefined {
+	let usage: { percent: number | null | undefined; contextWindow?: number } | undefined;
 	try {
-		return source.getContextUsage();
+		usage = source.getContextUsage();
+	} catch {
+		return undefined;
+	}
+	if (!usage) return undefined;
+	const percent = usage.percent ?? null;
+	if (percent !== null) return { percent, contextWindow: usage.contextWindow, estimated: false };
+	const estimate = readEstimatedContextUsage(source);
+	const contextWindow = usage.contextWindow ?? estimate?.contextWindow;
+	if (!estimate || !contextWindow || contextWindow <= 0) {
+		return { percent: null, contextWindow, estimated: false };
+	}
+	return { percent: (estimate.tokens / contextWindow) * 100, contextWindow, estimated: true };
+}
+
+/** 本地估算接口在拿不到投影 / 估算失败时一律当「没有」，不影响主行渲染。 */
+function readEstimatedContextUsage(
+	source: StatuslineSource,
+): { tokens: number; contextWindow: number } | undefined {
+	try {
+		return source.getEstimatedContextUsage?.();
 	} catch {
 		return undefined;
 	}
