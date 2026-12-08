@@ -22,10 +22,6 @@ The startup list is pruned **entirely** — `[Context]`, `[Skills]`, `[Prompts]`
 
 Colors come from the active theme rather than from hardcoded values, so `/theme` repaints everything on the next frame.
 
-### The `pi-coder-ayu` theme
-
-<img src="https://cdn.jsdelivr.net/gh/jayli/pi-coder@main/assets/ayu1.png" alt="pi-coder-ayu theme" width="700">
-
 ## Install
 
 ```bash
