@@ -1,5 +1,5 @@
 /**
- * thought.ts — thinking 收尾摘要（`Thought for 23s (234 tokens)`）的纯逻辑 + `/think-tail` 的配置 IO。
+ * thought.ts — thinking 收尾摘要（`Thought for 23s (234 tokens)`）的纯逻辑。
  *
  * 与 `window.ts` 同一套约定：本模块**不 import pi / pi-tui**（可见宽度函数
  * `widthOf` 由调用方注入），所以 `node --test` 能直接跑它：
@@ -11,15 +11,15 @@
  *
  * ## 它解决的形态
  *
- * thinking 滚动的最后会留下一条「残影」：`Think: …最后那截推理`。用户可以 `/think-tail off`
- * 让滚动结束后**不留残影**，只显示一行摘要 —— **这也是出厂默认**（用户 2026-10-26 定）：
+ * thinking 一结束（`thinking_end`，不等整条消息），滚动行 / 切行行就换成一条摘要：
  *
  *     Thought for 23s (234 tokens)
  *
- * 想恢复残影形态就 `/think-tail on`（落盘后长期生效）。
- *
+ * 这是**唯一**的收尾形态（用户 2026-12-08 定：删掉 `/think-tail`，残影形态不再存在）。
  * 这一行仍然是**斜体**（pi 给 thinking 块的默认样式本来就带 italic，纯文本返回即可），
  * 也仍然**恰好一行**（超窄终端从尾部截断补 `…`，口径同 `window.ts`）。
+ *
+ * 查不到秒数时**不显示摘要**（宁可保持原样，也不自造一个数字）。
  *
  * ## 两个数字各自的口径
  *
@@ -49,10 +49,6 @@
  *     窗口**而不是它的摘要（查表命中的秒数一样能取到，但正在流式的那一段与第一段争同一个
  *     markdown 字符串；要精确到块得拿 contentIndex 对，那一层信息在这条渲染路径上不存在）。
  */
-
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
 
 import { ELLIPSIS, truncateTail, type WidthFn } from "./window.ts";
 
@@ -173,72 +169,4 @@ export function buildThoughtSummary(
 	const line = formatThoughtSummary(durationMs, estimateThoughtTokens(markdown));
 	const width = Math.max(1, Math.floor(availableWidth) || DEFAULT_WIDTH);
 	return truncateTail(line, width, widthOf, ELLIPSIS);
-}
-
-// =============================================================================
-// `/think-tail` 的配置 IO（`~/.pi/agent/think-tail.json`）
-// =============================================================================
-
-export const THINK_TAIL_CONFIG_FILENAME = "think-tail.json";
-
-export interface ThinkTailConfig {
-	/**
-	 * 滚动结束后是否留残影（`Think: …最后那截`）。
-	 *
-	 * `false`（默认）= 不留残影，只显示一行 `Thought for 23s (234 tokens)`；
-	 * `true` = 残留影形态，滚动完把最后那截留在行尾（`/think-tail on` 写盘后才这样）。
-	 */
-	readonly enabled: boolean;
-}
-
-export const DEFAULT_THINK_TAIL_CONFIG: ThinkTailConfig = { enabled: false };
-
-/** pi 的 agent 目录（`PI_CODING_AGENT_DIR` 可覆盖，与 window.ts 同款）。 */
-export function agentDir(env: NodeJS.ProcessEnv = process.env): string {
-	const envDir = env.PI_CODING_AGENT_DIR;
-	if (envDir && envDir.length > 0) {
-		return envDir.startsWith("~") ? join(homedir(), envDir.slice(1)) : envDir;
-	}
-	return join(homedir(), ".pi", "agent");
-}
-
-/** 配置文件路径（`PI_THINK_TAIL_CONFIG` 优先，其次 `PI_CODING_AGENT_DIR`）。 */
-export function thinkTailConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-	const override = env.PI_THINK_TAIL_CONFIG;
-	if (override && override.length > 0) {
-		return override.startsWith("~") ? join(homedir(), override.slice(1)) : override;
-	}
-	return join(agentDir(env), THINK_TAIL_CONFIG_FILENAME);
-}
-
-/** 读配置。文件不存在 / JSON 坏了 / 字段类型不对 → 一律退回默认值（不抛）。 */
-export function loadThinkTailConfig(configFile: string): ThinkTailConfig {
-	let raw: unknown;
-	try {
-		raw = JSON.parse(readFileSync(configFile, "utf8"));
-	} catch {
-		return { ...DEFAULT_THINK_TAIL_CONFIG };
-	}
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_THINK_TAIL_CONFIG };
-	const enabled = (raw as Record<string, unknown>).enabled;
-	return { enabled: typeof enabled === "boolean" ? enabled : DEFAULT_THINK_TAIL_CONFIG.enabled };
-}
-
-/** 写配置（`/think-tail on|off` 用）。原子写：先写同目录临时文件再 rename 覆盖。 */
-export function saveThinkTailConfig(configFile: string, patch: Partial<ThinkTailConfig>): ThinkTailConfig {
-	const next = { ...loadThinkTailConfig(configFile), ...patch };
-	mkdirSync(dirname(configFile), { recursive: true });
-	const tmp = `${configFile}.tmp-${process.pid}-${Date.now()}`;
-	writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-	try {
-		renameSync(tmp, configFile);
-	} catch (err) {
-		try {
-			unlinkSync(tmp);
-		} catch {
-			// 收不掉就算了：一个 .tmp 不值得再抛一次盖住真正的错误
-		}
-		throw err;
-	}
-	return next;
 }

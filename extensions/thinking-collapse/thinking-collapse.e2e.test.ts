@@ -1,5 +1,5 @@
 /**
- * thinking 滚动窗口 + `/think-tail` 残影开关的**端到端**验证：用 pi 自己的扩展加载器真加载
+ * thinking 两种加载动效（`/thinkflow on` 水流滚动 / `off` 行行切换）+ 收尾摘要的**端到端**验证：用 pi 自己的扩展加载器真加载
  * `thinking-collapse.ts`，拿到它注册的 markdown transformer，再拿**真的 pi-tui `Markdown`
  * 组件**渲染出口文本。
  *
@@ -75,31 +75,34 @@ interface TransformerLike {
 }
 
 interface LoadedExtension {
-	markdownTransformer?: TransformerLike;
+	/** pi 存的是 `{ transformer, messageTypes }`，不是裸函数。 */
+	markdownTransformer?: { transformer: TransformerLike; messageTypes: Set<string> };
 	commands: Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>;
 	handlers: Map<string, Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>>;
 }
 
 interface Harness {
 	transform: TransformerLike;
-	/** 跑一个命令（`/think-tail`）。 */
+	/** 跑一个命令（`/thinkflow`）。 */
 	command(args: string, name?: string): Promise<void>;
 	startSession(): Promise<void>;
 	/** 派发一个扩展事件（流式事件用这个驱动 `thinkingStreaming` 状态机）。 */
 	emit(event: string, payload?: Record<string, unknown>): Promise<void>;
 	notifies: Array<{ text: string; level?: string }>;
-	/** `/think-tail` 的配置文件。 */
-	thinkTailFile: string;
+	/** `/thinkflow` 的配置文件。 */
+	thinkflowFile: string;
+	/** 扩展注册了哪些命令（用来断言 `/think-tail` 已注销）。 */
+	commands: string[];
 }
 
 async function loadHarness(
 	options: {
-		/** `/think-tail` 的初始状态（不传 = 不写配置文件 ⇒ 走默认 off）。 */
-		thinkTail?: boolean;
+		/** `/thinkflow` 的初始状态（不传 = 不写配置文件 ⇒ 走出厂默认，即行行切换）。 */
+		thinkflow?: boolean;
 		/** 预置的历史会话条目（恢复会话场景用）。 */
 		history?: Array<Record<string, unknown>>;
-		/** 覆盖 `PI_THINK_TAIL` 总闸（默认清掉）。 */
-		thinkTailEnv?: string;
+		/** 覆盖 `PI_THINKFLOW` 总闸（默认清掉）。 */
+		thinkflowEnv?: string;
 	} = {},
 ): Promise<Harness> {
 	const pi = (await import(pathToFileURL(piEntry as string).href)) as {
@@ -126,18 +129,19 @@ async function loadHarness(
 	});
 
 	// 配置隔离：扩展在 session_start 时按 env 解析路径，所以 env 必须在加载前设好。
-	const thinkTailFile = path.join(root, "think-tail.json");
-	if (options.thinkTail !== undefined) fs.writeFileSync(thinkTailFile, JSON.stringify({ enabled: options.thinkTail }));
-	const savedThinkTailConfig = process.env.PI_THINK_TAIL_CONFIG;
-	const savedThinkTailState = process.env.PI_THINK_TAIL;
-	process.env.PI_THINK_TAIL_CONFIG = thinkTailFile;
-	if (options.thinkTailEnv === undefined) delete process.env.PI_THINK_TAIL;
-	else process.env.PI_THINK_TAIL = options.thinkTailEnv;
+	const thinkflowFile = path.join(root, "thinkflow.json");
+	if (options.thinkflow !== undefined)
+		fs.writeFileSync(thinkflowFile, JSON.stringify({ scroll: options.thinkflow }));
+	const savedThinkflowConfig = process.env.PI_THINKFLOW_CONFIG;
+	const savedThinkflowState = process.env.PI_THINKFLOW;
+	process.env.PI_THINKFLOW_CONFIG = thinkflowFile;
+	if (options.thinkflowEnv === undefined) delete process.env.PI_THINKFLOW;
+	else process.env.PI_THINKFLOW = options.thinkflowEnv;
 	cleanups.push(() => {
-		if (savedThinkTailConfig === undefined) delete process.env.PI_THINK_TAIL_CONFIG;
-		else process.env.PI_THINK_TAIL_CONFIG = savedThinkTailConfig;
-		if (savedThinkTailState === undefined) delete process.env.PI_THINK_TAIL;
-		else process.env.PI_THINK_TAIL = savedThinkTailState;
+		if (savedThinkflowConfig === undefined) delete process.env.PI_THINKFLOW_CONFIG;
+		else process.env.PI_THINKFLOW_CONFIG = savedThinkflowConfig;
+		if (savedThinkflowState === undefined) delete process.env.PI_THINKFLOW;
+		else process.env.PI_THINKFLOW = savedThinkflowState;
 	});
 
 	const loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], projectDir, agentDir, pi.createEventBus());
@@ -158,8 +162,8 @@ async function loadHarness(
 	};
 
 	return {
-		transform: extension.markdownTransformer,
-		command: async (args: string, name = "think-tail") => {
+		transform: extension.markdownTransformer.transformer,
+		command: async (args: string, name = "thinkflow") => {
 			const command = extension.commands.get(name);
 			assert.ok(command, `应该注册 /${name} 命令`);
 			await command.handler(args, ctx);
@@ -171,7 +175,8 @@ async function loadHarness(
 			for (const handler of extension.handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
 		},
 		notifies,
-		thinkTailFile,
+		thinkflowFile,
+		commands: [...extension.commands.keys()],
 	};
 }
 
@@ -183,9 +188,9 @@ async function loadHarness(
  */
 async function loadSession(
 	options: {
-		thinkTail?: boolean;
+		thinkflow?: boolean;
 		history?: Array<Record<string, unknown>>;
-		thinkTailEnv?: string;
+		thinkflowEnv?: string;
 	} = {},
 ): Promise<Harness> {
 	const harness = await loadHarness(options);
@@ -325,7 +330,8 @@ test("renders through pi-tui's real Markdown to exactly one line, and never wide
  * 把行弄宽后又顶回去）—— 而本特性的全部价值就是屏幕上长什么样。
  */
 test("the scrolling line stops three columns short of the right edge on screen", { skip }, async () => {
-	const h = await loadSession({});
+	// 固定成滚动模式（默认已是行行切换）：行行模式铺满整行，这条留白断言只对滚动行成立
+	const h = await loadSession({ thinkflow: true });
 	const tui = await loadTui();
 
 	for (const width of [80, 60, 40]) {
@@ -462,7 +468,7 @@ test("an email-looking token after an ANSI escape does not wrap the line", { ski
 });
 
 // =============================================================================
-// /think-tail：残影开关（thinking 定型后显示滚动残影 / 一行摘要）
+// /thinkflow：两种模式（on = 水流滚动，off = 行行切换）+ 唯一的收尾摘要
 // =============================================================================
 
 /** 一段 thinking 走完的完整事件序列，返回值能控制段的时长。 */
@@ -499,78 +505,73 @@ function splitHalf(text: string): string[] {
 	return [text.slice(0, mid), text.slice(mid)].filter((part) => part !== "");
 }
 
-test("think-tail defaults to off: the settled line becomes a one-line Thought summary", { skip }, async () => {
-	// 不传 thinkTail ⇒ 不写配置文件 ⇒ 走出厂默认
+/** 流式期间逐 delta 推进，收集每一次 transformer 的出口（模拟每帧渲染）。 */
+async function streamChunks(
+	h: Harness,
+	chunks: readonly string[],
+	availableWidth = 60,
+): Promise<string[]> {
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	const frames: string[] = [];
+	let text = "";
+	for (const chunk of chunks) {
+		text += chunk;
+		await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: chunk } });
+		frames.push(h.transform(text, { messageType: "assistant-thinking", isStreaming: true, availableWidth }));
+	}
+	return frames;
+}
+
+test("/think-tail is gone", { skip }, async () => {
+	const h = await loadSession({});
+	assert.equal(h.commands.includes("think-tail"), false, `/think-tail 应已注销：${h.commands.join(", ")}`);
+	assert.equal(h.commands.includes("thinkflow"), true, "应注册 /thinkflow");
+});
+
+test("the settled line is always the Thought summary", { skip }, async () => {
+	// 删掉 /think-tail 之后没有「残影」形态了：定型 + 查得到秒数 ⇒ 只有摘要
 	const h = await loadSession({});
 	await runThinking(h, "alpha beta gamma", { durationMs: 23_000 });
 	const settled = h.transform("alpha beta gamma", SETTLED);
 	const text = plain(settled);
-	assert.match(text, /^Thought for \d+s \(\d+ tokens\)$/, `默认应不留残影：${JSON.stringify(text)}`);
-	assert.equal(settled.includes("\n"), false, "默认形态必须恰好一行");
-});
-
-test("think-tail on keeps the rolling tail once settled", { skip }, async () => {
-	const h = await loadSession({ thinkTail: true });
-	await runThinking(h, "alpha beta gamma", { durationMs: 23_000 });
-	assert.equal(plain(h.transform("alpha beta gamma", SETTLED)), "Think: alpha beta gamma", "on 时应保持残影形态");
-});
-
-test("think-tail off replaces the tail with a one-line Thought summary", { skip }, async () => {
-	const h = await loadSession({ thinkTail: false });
-	await runThinking(h, "alpha beta gamma", { durationMs: 23_000 });
-	const settled = h.transform("alpha beta gamma", SETTLED);
-	const text = plain(settled);
-	assert.match(text, /^Thought for \d+s \(\d+ tokens\)$/, `应是单行摘要：${JSON.stringify(text)}`);
-	assert.ok(!text.startsWith("Think: "), "不该再有 Think: 标签");
+	assert.match(text, /^Thought for \d+s \(\d+ tokens\)$/, `定型后应是单行摘要：${JSON.stringify(text)}`);
 	assert.equal(settled.includes("\n"), false, "摘要必须恰好一行");
 });
 
-test("think-tail off leaves the streaming view untouched (still the rolling line)", { skip }, async () => {
-	// 用户要的是「滚动不变，只是结束后不留残影」
-	const h = await loadSession({ thinkTail: false });
-	await h.emit("message_start", { message: { role: "assistant", content: [] } });
-	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
-	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "滚动中" } });
-	const streaming = h.transform("滚动中", STREAMING);
-	assert.equal(plain(streaming), "Think: 滚动中", "流式期间必须还是滚动行");
-});
-
-test("think-tail off measures only the thinking span, not the whole response", { skip }, async () => {
+test("the summary measures only the thinking span, not the whole response", { skip }, async () => {
 	// 用户选的口径：`Thought for Ns` 只算 Think 段。`durationMs` 是整条响应（这里故意给很大），
 	// live 路径必须用实测的段时长而不是它。
-	const h = await loadSession({ thinkTail: false });
+	const h = await loadSession({});
 	await runThinking(h, "短思考", { durationMs: 600_000 });
 	const text = plain(h.transform("短思考", SETTLED));
 	assert.ok(!/Thought for (\d+)m/.test(text), `不该用整条响应的 10 分钟：${text}`);
 	assert.match(text, /^Thought for \ds \(\d+ tokens\)$/, `应是实测的零秒级时长：${text}`);
 });
 
-test("think-tail off falls back to the rolling tail when the duration is unknown", { skip }, async () => {
-	// 会话恢复前的历史消息 / 时钟异常：宁可保持残影，也不自造一个数字
-	const h = await loadSession({ thinkTail: false });
-	const settled = h.transform("从没见过的思考内容", SETTLED);
-	assert.equal(plain(settled), "Think: 从没见过的思考内容");
+test("the summary falls back to the plain view when the duration is unknown", { skip }, async () => {
+	// 会话恢复前的历史消息 / 时钟异常：宁可保持原样，也不自造一个数字
+	const h = await loadSession({});
+	assert.equal(plain(h.transform("从没见过的思考内容", SETTLED)), "Think: 从没见过的思考内容");
 });
 
-test("think-tail off keeps the summary across the message_end re-render", { skip }, async () => {
-	// pi 在 message_end 之后会再渲染一次（此时 isStreaming 已是 false），摘要必须还在
-	const h = await loadSession({ thinkTail: false });
+test("the summary survives the message_end re-render and a width change", { skip }, async () => {
+	const h = await loadSession({});
 	await runThinking(h, "alpha beta", { durationMs: 9_000 });
 	assert.match(plain(h.transform("alpha beta", SETTLED)), /^Thought for /);
-	// 再渲染第二次（换宽度）也要稳定命中，不是一次性状态
 	assert.match(plain(h.transform("alpha beta", { ...SETTLED, availableWidth: 100 })), /^Thought for /);
 });
 
-test("think-tail off swaps to the summary as soon as thinking ends (answer still streaming)", { skip }, async () => {
+test("the summary swaps in as soon as thinking ends (answer still streaming)", { skip }, async () => {
 	// 用户 2026-10-26 选的口径：thinking 一结束就换，不等整条消息（正文还在流也无所谓）
-	const h = await loadSession({ thinkTail: false });
+	const h = await loadSession({});
 	await runThinking(h, "alpha beta", { settle: false });
 	const midStream = h.transform("alpha beta", STREAMING);
 	assert.match(plain(midStream), /^Thought for \ds \(\d+ tokens\)$/, `thinking 结束就该换摘要：${JSON.stringify(plain(midStream))}`);
 });
 
-test("think-tail off reports the estimated token count of that thinking block", { skip }, async () => {
-	const h = await loadSession({ thinkTail: false });
+test("the summary reports the estimated token count of that thinking block", { skip }, async () => {
+	const h = await loadSession({});
 	// 5 个汉字 = 5 token（宽字符每字 1 token，与 working-indicator 同口径）
 	await runThinking(h, "中文五个字", { durationMs: 3_000 });
 	assert.match(plain(h.transform("中文五个字", SETTLED)), /\(5 tokens\)$/);
@@ -579,9 +580,9 @@ test("think-tail off reports the estimated token count of that thinking block", 
 	assert.match(plain(h.transform("abcdefgh", SETTLED)), /\(2 tokens\)$/);
 });
 
-test("think-tail off honors the whitespace-normalized key (streaming vs rendered text)", { skip }, async () => {
+test("the summary honors the whitespace-normalized key (streaming vs rendered text)", { skip }, async () => {
 	// 流式事件里攒的原文与渲染器拿到的 markdown 空白形态不同，键必须归一到同一口径
-	const h = await loadSession({ thinkTail: false });
+	const h = await loadSession({});
 	await h.emit("message_start", { message: { role: "assistant", content: [] } });
 	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
 	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "第一段\n\n第二段" } });
@@ -593,26 +594,22 @@ test("think-tail off honors the whitespace-normalized key (streaming vs rendered
 	assert.match(plain(h.transform("  第一段\n\n\n第二段  ", SETTLED)), /^Thought for /);
 });
 
-test("think-tail off does not show a summary for a message without thinking", { skip }, async () => {
-	const h = await loadSession({ thinkTail: false });
+test("no summary is shown for a message without thinking", { skip }, async () => {
+	const h = await loadSession({});
 	await h.emit("message_start", { message: { role: "assistant", content: [] } });
 	await h.emit("message_end", { message: { role: "assistant", content: [], durationMs: 4_000 } });
-	// 没有 thinking 段时没有键可命中 ⇒ 退回原来那条滚动行逻辑（这里也没有 thinking 内容，
-	// 所以是一行只有标签的空壳，肯定不是 Thought 摘要）
 	assert.doesNotMatch(plain(h.transform("别的内容", SETTLED)), /^Thought for /);
 });
 
-test("think-tail off produces a line with no ANSI from the window", { skip }, async () => {
-	const h = await loadSession({ thinkTail: false });
+test("the Thought summary carries no ANSI from the extension", { skip }, async () => {
+	const h = await loadSession({});
 	await runThinking(h, "alpha beta gamma", { durationMs: 4_000 });
 	const settled = h.transform("alpha beta gamma", SETTLED);
-	const text = plain(settled);
-	assert.match(text, /^Thought for /);
 	assert.ok(!settled.includes("\u001b[3m") && !settled.includes("\u001b[23m"), "摘要行不夹斜体控制码（pi 自己给）");
 });
 
-test("think-tail off truncates instead of wrapping on a narrow terminal", { skip }, async () => {
-	const h = await loadSession({ thinkTail: false });
+test("the Thought summary truncates instead of wrapping on a narrow terminal", { skip }, async () => {
+	const h = await loadSession({});
 	await runThinking(h, "alpha", { durationMs: 3_600_000 });
 	const out = h.transform("alpha", { ...SETTLED, availableWidth: 18 });
 	assert.equal(out.includes("\n"), false, "仍然恰好一行");
@@ -620,44 +617,128 @@ test("think-tail off truncates instead of wrapping on a narrow terminal", { skip
 	assert.ok(out.startsWith("Thought for"), `头部优先保留：${JSON.stringify(out)}`);
 });
 
-test("/think-tail on|off persists to think-tail.json and takes effect without reload", { skip }, async () => {
-	// 初始态显式给 on（出厂默认已是 off，不写配置就拿不到残影作对照）
-	const h = await loadSession({ thinkTail: true });
-	await runThinking(h, "alpha beta", { durationMs: 7_000 });
-	assert.equal(plain(h.transform("alpha beta", SETTLED)), "Think: alpha beta", "初始是残影");
+// -----------------------------------------------------------------------------
+// /thinkflow：on（默认水流滚动）/ off（行行切换）
+// -----------------------------------------------------------------------------
 
-	await h.command("off", "think-tail");
-	assert.match(plain(h.transform("alpha beta", SETTLED)), /^Thought for /, "关掉后立刻变摘要");
-	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkTailFile, "utf8")), { enabled: false }, "关要落盘");
-
-	await h.command("on", "think-tail");
-	assert.equal(plain(h.transform("alpha beta", SETTLED)), "Think: alpha beta", "开回来立刻恢复残影");
-	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkTailFile, "utf8")), { enabled: true }, "开也要落盘");
-
-	// 无参数 / status 只报状态，不改状态
-	await h.command("", "think-tail");
-	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkTailFile, "utf8")), { enabled: true });
-	assert.equal(h.notifies.at(-1)?.text?.includes("on"), true, "应提示当前为开");
+test("thinkflow off is the row view (factory default)", { skip }, async () => {
+	// 不传 thinkflow ⇒ 不写配置文件 ⇒ 出厂默认就是行行切换（用户 2026-12-08 定）
+	const h = await loadSession({});
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "行行中" } });
+	const streaming = h.transform("行行中", STREAMING);
+	// 行行模式的单行形态与滚动行在这个长度上同形，用「超宽内容不补 `…`」区分两者
+	const long = h.transform("a".repeat(100), STREAMING);
+	assert.equal(plain(long).includes("\u2026"), false, `默认应是行行模式（不头部截断）：${JSON.stringify(plain(long))}`);
+	assert.equal(plain(streaming), "Think: 行行中", "短内容两种模式同形");
 });
 
-test("/think-tail rejects an unknown argument and keeps the state", { skip }, async () => {
-	const h = await loadSession({ thinkTail: false });
-	await h.command("maybe", "think-tail");
-	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkTailFile, "utf8")), { enabled: false }, "状态不该被改");
+test("thinkflow on is the scrolling line", { skip }, async () => {
+	const h = await loadSession({ thinkflow: true });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "滚动中" } });
+	const streaming = h.transform("滚动中", STREAMING);
+	assert.equal(plain(streaming), "Think: 滚动中", "流式期间必须还是滚动行");
+	assert.equal(streaming.includes("\u001b[2m"), false, "滚动模式不夹 faint");
+});
+
+test("thinkflow off shows only the last filled row and never the one being filled", { skip }, async () => {
+	const h = await loadSession({ thinkflow: false });
+	const tui = await loadTui();
+	// 20 列 ⇒ width 15、首行正文 8、后续每行 15。逐字符推进，采集每一帧的出口。
+	const frames: string[] = [];
+	let text = "";
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	for (let i = 0; i < 60; i++) {
+		text += "a";
+		await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "a" } });
+		frames.push(h.transform(text, { ...STREAMING, availableWidth: 20 }));
+	}
+
+	// 首行（10 列）填满后、第二行填满之前：屏幕上必须是**定型的首行**，一帧都不能变
+	for (let i = 0; i < 15; i++) assert.equal(plain(frames[8 + i]), "Think: " + "a".repeat(8), `第 ${9 + i} 个字符时首行仍在流式变长`);
+	// 第 23 个字符把第二行填满：那一帧是淡出（老行），下一帧是淡入（新行），之后全部定在第二行全文（15 列）
+	for (let i = 0; i < 15; i++) assert.equal(plain(frames[25 + i]), "a".repeat(15), `第 ${26 + i} 个字符时第二行仍在流式变长`);
+
+	// 全程不换行、不超宽（走真 pi-tui 渲染）
+	for (const frame of frames) {
+		const component = new tui.Markdown(frame, 1, 0, MD_THEME, { color: identity, italic: false }, {});
+		const lines = component.render(20).filter((line) => line.trim() !== "");
+		assert.equal(lines.length, 1, `行行模式必须恰好一行：${JSON.stringify(lines.map(plain))}`);
+		assert.ok(tui.visibleWidth(lines[0]) <= 20, `超预算：${tui.visibleWidth(lines[0])}`);
+	}
+});
+
+test("thinkflow off fades the previous row out then the newly filled row in", { skip }, async () => {
+	const h = await loadSession({ thinkflow: false });
+	// 20 列 ⇒ width 15、首行正文 8、后续每行 15：第 23 个字符把第二行填满（即行数 2 → 3）
+	const frames = await streamChunks(h, Array.from({ length: 32 }, () => "a"), 20);
+	const faded = frames.filter((frame) => frame.includes("\u001b[2m"));
+	assert.equal(faded.length, 2, `填满一行应只产生两帧 faint（淡出 + 淡入），实际 ${faded.length}：${JSON.stringify(faded.map(plain))}`);
+	// 淡出那一帧显示的是**换行前屏幕上的那一行**（定型的首行，带标签）
+	assert.equal(plain(faded[0]), "Think: " + "a".repeat(8), `淡出帧应是上一整行：${JSON.stringify(plain(faded[0]))}`);
+	// 淡入帧是刚填满的第二行（不带标签）
+	assert.equal(plain(faded[1]), "a".repeat(15), `淡入帧应是刚填满的整行：${JSON.stringify(plain(faded[1]))}`);
+	// 过后收敛回常态
+	assert.equal((frames.at(-1) ?? "").includes("\u001b[2m"), false, "过渡必须自己收敛回常态");
+});
+
+test("thinkflow off does not flash when the very first row fills up", { skip }, async () => {
+	// 1 → 2 行时屏幕上一直在显示第一行本身，淡出与淡入会是同一行 ⇒ 不该有任何 faint
+	const h = await loadSession({ thinkflow: false });
+	const frames = await streamChunks(h, Array.from({ length: 13 }, () => "a"), 20);
+	assert.equal(
+		frames.some((frame) => frame.includes("\u001b[2m")),
+		false,
+		`首行填满不该重放动画：${JSON.stringify(frames.map(plain))}`,
+	);
+});
+
+test("/thinkflow on persists to thinkflow.json and takes effect without reload", { skip }, async () => {
+	const h = await loadSession({});
+	// 没写过盘就没有配置文件（出厂默认不落盘）
+	assert.equal(fs.existsSync(h.thinkflowFile), false, "默认不写盘");
+
+	await h.command("on");
+	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkflowFile, "utf8")), { scroll: true }, "开要落盘");
+	const on = await streamChunks(h, ["a".repeat(30)], 20);
+	// 滚动模式超宽时从头部截断补 `…`（既有行为）
+	assert.ok(plain(on.at(-1) ?? "").startsWith("Think: …"), `on 后立刻回到滚动行：${JSON.stringify(plain(on.at(-1) ?? ""))}`);
+
+	await h.command("off");
+	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkflowFile, "utf8")), { scroll: false }, "关也要落盘");
+	const off = await streamChunks(h, ["a".repeat(30)], 20);
+	// 20 列 ⇒ width 15、首行正文 8、后续每行 15；30 个字符 ⇒ 行数 3 ⇒ 屏幕上是已填满的第 1 行
+	assert.equal(plain(off.at(-1) ?? ""), "a".repeat(15), `off 后立刻切行：${JSON.stringify(plain(off.at(-1) ?? ""))}`);
+
+	// 无参数 / status 只报状态，不改状态
+	await h.command("");
+	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkflowFile, "utf8")), { scroll: false });
+	assert.equal(h.notifies.at(-1)?.text?.includes("off"), true, "应提示当前为 off");
+});
+
+test("/thinkflow rejects an unknown argument and keeps the state", { skip }, async () => {
+	const h = await loadSession({ thinkflow: false });
+	await h.command("maybe");
+	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkflowFile, "utf8")), { scroll: false }, "状态不该被改");
 	assert.equal(h.notifies.at(-1)?.level, "warning");
 });
 
-test("PI_THINK_TAIL=off matches the factory default and the command still works", { skip }, async () => {
-	// 总闸现在只是把已经是 off 的初始值再钉一遍；命令照旧能开回来
-	const h = await loadSession({ thinkTailEnv: "off" });
-	await runThinking(h, "alpha", { durationMs: 2_000 });
-	assert.match(plain(h.transform("alpha", SETTLED)), /^Thought for /, "总闸应保持关掉残影");
-	await h.command("on", "think-tail");
-	assert.equal(plain(h.transform("alpha", SETTLED)), "Think: alpha", "命令仍能开回来");
+test("PI_THINKFLOW=on only changes the initial value; the command still works", { skip }, async () => {
+	// 总闸只影响初始值，不写盘；命令照旧能改回来
+	const h = await loadSession({ thinkflowEnv: "on" });
+	const on = await streamChunks(h, ["a".repeat(30)], 20);
+	assert.ok(plain(on.at(-1) ?? "").startsWith("Think: …"), `总闸应让初始为滚动：${JSON.stringify(plain(on.at(-1) ?? ""))}`);
+	await h.command("off");
+	const off = await streamChunks(h, ["a".repeat(30)], 20);
+	assert.equal(plain(off.at(-1) ?? ""), "a".repeat(15), `命令仍能切到行行模式：${JSON.stringify(plain(off.at(-1) ?? ""))}`);
 });
 
-test("restored sessions hydrate durations from session history", { skip }, async () => {
-	// 恢复会话：没有流式事件，只能靠 sessionManager 里的历史条目预填
+test("restored sessions render the last row and the summary, without animation", { skip }, async () => {
+	// 历史消息没有流式事件：必须直接落在最后一行，绝不重放淡入淡出
 	const history = [
 		{
 			type: "message",
@@ -668,35 +749,46 @@ test("restored sessions hydrate durations from session history", { skip }, async
 			},
 		},
 	];
-	const h = await loadSession({ thinkTail: false, history });
-	const text = plain(h.transform("历史里的思考", SETTLED));
-	assert.equal(text, "Thought for 42s (6 tokens)", `应从历史预填秒数：${JSON.stringify(text)}`);
+	const h = await loadSession({ thinkflow: false, history });
+	const settled = h.transform("历史里的思考", SETTLED);
+	assert.equal(plain(settled), "Thought for 42s (6 tokens)", `应从历史预填秒数：${JSON.stringify(plain(settled))}`);
 });
 
-test("restored sessions without durationMs keep the rolling tail", { skip }, async () => {
+test("restored sessions without durationMs render the last row, not the rolling line", { skip }, async () => {
+	// spec §边界情形 5：历史消息也走切行模式（没有动画，直接落最后一行）。
+	// 用一段**会跨行**的文本才看得出区别：滚动行会从头部截断补 \u2026，切行行不会。
+	const long = "a".repeat(40);
 	const history = [
-		{ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "没有时长" }] } },
+		{ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: long }] } },
 	];
-	const h = await loadSession({ thinkTail: false, history });
-	assert.equal(plain(h.transform("没有时长", SETTLED)), "Think: 没有时长");
+	const h = await loadSession({ thinkflow: false, history });
+	const settled = h.transform(long, { ...SETTLED, availableWidth: 20 });
+	const text = plain(settled);
+	assert.equal(text.includes("\u2026"), false, `历史消息应是切行的最后一行、不是滚动行：${JSON.stringify(text)}`);
+	assert.equal(text.startsWith("Think:"), false, `最后一行不带标签：${JSON.stringify(text)}`);
+	assert.equal(settled.includes("\u001b[2m"), false, "历史消息不该有动画");
+	// 40 个字符 ⇒ 行数 4（首行 8 + 15 + 15 + 2），最后一行只有 2 个字符
+	assert.equal(text, "aa", `应是首行 8 + 两行 15 之后剩下的那截：${JSON.stringify(text)}`);
 });
 
-test("the Thought summary renders through pi-tui's Markdown as exactly one line", { skip }, async () => {
-	const h = await loadSession({ thinkTail: false });
-	await runThinking(h, "alpha beta gamma", { durationMs: 23_000 });
+test("thinkflow off never wraps through pi-tui's Markdown at narrow widths", { skip }, async () => {
+	const h = await loadSession({ thinkflow: false });
 	const tui = await loadTui();
-	for (const width of [40, 24, 18]) {
-		const transformed = h.transform("alpha beta gamma", {
-			messageType: "assistant-thinking",
-			isStreaming: false,
-			availableWidth: width - 2,
-		});
-		const component = new tui.Markdown(transformed, 1, 0, MD_THEME, { color: identity, italic: true }, {});
-		const lines = component.render(width);
-		const nonEmpty = lines.filter((line) => line.trim() !== "");
-		assert.equal(nonEmpty.length, 1, `宽度 ${width} 下必须恰好一行：${JSON.stringify(nonEmpty.map(plain))}`);
-		for (const line of lines) {
-			assert.ok(tui.visibleWidth(line) <= width, `宽度 ${width} 下超宽：${JSON.stringify(plain(line))}`);
+	const text = "a".repeat(9) + " foo@bar.com ](x) `tick 中文思考内容";
+	for (const width of [40, 24, 12]) {
+		// 逐字符推进到文本结束，每一帧都要恰好一行、不超宽
+		for (let end = 1; end <= text.length; end++) {
+			const transformed = h.transform(text.slice(0, end), {
+				messageType: "assistant-thinking",
+				isStreaming: true,
+				availableWidth: width - 2,
+			});
+			const component = new tui.Markdown(transformed, 1, 0, MD_THEME, { color: identity, italic: false }, {});
+			const lines = component.render(width).filter((line) => line.trim() !== "");
+			assert.equal(lines.length, 1, `宽度 ${width} / 前 ${end} 字：出口必须恰好一行：${JSON.stringify(lines.map(plain))}`);
+			for (const line of lines) {
+				assert.ok(tui.visibleWidth(line) <= width, `宽度 ${width} / 前 ${end} 字：超宽 ${tui.visibleWidth(line)}`);
+			}
 		}
 	}
 });

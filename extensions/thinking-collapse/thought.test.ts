@@ -1,5 +1,5 @@
 /**
- * thought.ts 的单测：时长三档、token 估算、段键归一、摘要行 + 窄宽兜底、`/think-tail` 配置 IO。
+ * thought.ts 的单测：时长三档、token 估算、段键归一、摘要行 + 窄宽兜底。
  *
  *   node --test clients/pi/extensions/thinking-collapse/thought.test.ts
  *
@@ -9,22 +9,15 @@
  */
 
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { describe, it } from "node:test";
 
 import {
-	DEFAULT_THINK_TAIL_CONFIG,
 	THOUGHT_LABEL,
 	buildThoughtSummary,
 	estimateThoughtTokens,
 	formatThoughtDuration,
 	formatThoughtSummary,
-	loadThinkTailConfig,
 	normalizeThoughtText,
-	saveThinkTailConfig,
-	thinkTailConfigPath,
 	thoughtRunKey,
 } from "./thought.ts";
 
@@ -44,23 +37,6 @@ function widthOf(text: string): number {
 		width += wide ? 2 : 1;
 	}
 	return width;
-}
-
-const cleanups: Array<() => void> = [];
-process.on("exit", () => {
-	for (const fn of cleanups) fn();
-});
-
-function tempDir(prefix: string): string {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-	cleanups.push(() => {
-		try {
-			fs.rmSync(dir, { recursive: true, force: true });
-		} catch {
-			// 清理失败不影响测试结论
-		}
-	});
-	return dir;
 }
 
 describe("formatThoughtDuration", () => {
@@ -194,48 +170,5 @@ describe("buildThoughtSummary", () => {
 
 	it("carries no ANSI escapes (pi's thinking style supplies the italics)", () => {
 		assert.equal(buildThoughtSummary("中文", 1_000, 80, widthOf).includes("\u001b"), false);
-	});
-});
-
-describe("think-tail config", () => {
-	it("defaults to hiding the tail", () => {
-		// 默认 off（用户 2026-10-26 定）= 不留残影，定型后只显示一行摘要
-		assert.equal(DEFAULT_THINK_TAIL_CONFIG.enabled, false);
-	});
-
-	it("falls back to the default for missing / broken / wrong-shaped files", () => {
-		const dir = tempDir("pi-think-tail-");
-		assert.deepEqual(loadThinkTailConfig(path.join(dir, "nope.json")), DEFAULT_THINK_TAIL_CONFIG);
-		for (const [name, content] of [
-			["bad.json", "{ not json"],
-			["array.json", "[]"],
-			["null.json", "null"],
-			["str.json", '"hello"'],
-			["wrong-type.json", '{"enabled":"yes"}'],
-		] as const) {
-			const file = path.join(dir, name);
-			fs.writeFileSync(file, content);
-			assert.deepEqual(loadThinkTailConfig(file), DEFAULT_THINK_TAIL_CONFIG, `${name} 应退回默认值`);
-		}
-	});
-
-	it("round-trips a saved value and creates missing directories", () => {
-		const file = path.join(tempDir("pi-think-tail-"), "nested", "deeper", "think-tail.json");
-		assert.deepEqual(saveThinkTailConfig(file, { enabled: false }), { enabled: false });
-		assert.deepEqual(loadThinkTailConfig(file), { enabled: false });
-		assert.deepEqual(saveThinkTailConfig(file, { enabled: true }), { enabled: true });
-		assert.deepEqual(loadThinkTailConfig(file), { enabled: true });
-		// 原子写不该留下临时文件
-		assert.deepEqual(fs.readdirSync(path.dirname(file)), ["think-tail.json"]);
-	});
-
-	it("honors PI_THINK_TAIL_CONFIG and PI_CODING_AGENT_DIR", () => {
-		assert.equal(thinkTailConfigPath({ PI_THINK_TAIL_CONFIG: "/tmp/explicit.json" }), "/tmp/explicit.json");
-		assert.equal(thinkTailConfigPath({ PI_CODING_AGENT_DIR: "/tmp/agent" }), "/tmp/agent/think-tail.json");
-		assert.ok(thinkTailConfigPath({}).endsWith(".pi/agent/think-tail.json"));
-	});
-
-	it("expands a leading ~ in the override", () => {
-		assert.equal(thinkTailConfigPath({ PI_THINK_TAIL_CONFIG: "~/x.json" }), path.join(os.homedir(), "x.json"));
 	});
 });

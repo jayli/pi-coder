@@ -20,7 +20,7 @@ Every extension is also documented in its own header comment (Chinese, except `r
 | `/plan` | `plan-mode` | — Toggle `plan` mode; leaving `plan` returns to `bypass` (never to `dangerous`). |
 | `/plan-status` | `plan-mode` | — Print the current permission mode (`dangerous` / `bypass` / `plan`) and any pending plan. |
 | `/recap` | `recap` | — Summarizes the conversation now. |
-| `/think-tail` | `thinking-collapse` | `on` \| `off` \| `status` — Keep the last stretch of reasoning behind `Think: ` after the block settles (default `off`: one summary line). Persisted to `~/.pi/agent/think-tail.json`. |
+| `/thinkflow` | `thinking-collapse` | `on` \| `off` \| `status` — `on` keeps the one rolling stream line, `off` (default) switches the thinking line row by row, showing only the row that is already filled. Persisted to `~/.pi/agent/think-tail.json`. |
 | `/rewind` | `rewind` | — Checkpoint menu; also Esc Esc at an empty prompt. |
 | `/sandbox-boundary` | `sandbox-boundary` | `forget <path>` \| `clear` \| `allow <path>` — Prints the delete boundary and the persistent allowlist; default form lists both. |
 | `/tasks` | `simple-task` | `status` (default) \| `clear` \| `on` \| `off` |
@@ -122,7 +122,8 @@ Think: …latest token keeps appending at the end
 - Nothing is line-wrapped. When the line exceeds the terminal width, characters are dropped **from the front** and a leading `…` is added, so the end of the line is always the newest token.
 - At paragraph seams (blank lines in the original) a Chinese comma is inserted between two Chinese paragraphs; a paragraph that already ends in punctuation is left alone, and Latin text keeps the space rule.
 - There is deliberately no "backfill to fill the row" logic, and no `… (N tokens hidden)` notice — the spinner below already counts tokens.
-- **The settled block becomes one summary line** (2026-10-26): `Thought for 23s (234 tokens)`. The seconds are the measured `thinking_start` → `thinking_end` span, the token count is derived from the original text, and the row stays italic and exactly one line (a narrow terminal truncates the tail behind a `…`). **`/think-tail`** (default `off`) keeps the last stretch of reasoning on screen behind `Think: ` instead; the streaming phase looks the same either way. See [`thinking-collapse/thought.ts`](../extensions/thinking-collapse/thought.ts).
+- **The settled block becomes one summary line** (2026-10-26): `Thought for 23s (234 tokens)`. The seconds are the measured `thinking_start` → `thinking_end` span, the token count is derived from the original text, and the row stays italic and exactly one line (a narrow terminal truncates the tail behind a `…`). It is the **only** settled form; the old `/think-tail` residual line was deleted with its switch on 2026-12-08. See [`thinking-collapse/thought.ts`](../extensions/thinking-collapse/thought.ts).
+- **Two loading animations, `/thinkflow` (2026-12-08)**: `off` — the default — cuts the joined text into full rows at the terminal width and renders **only the row that is already filled**, so between fills the visible row does not change at all; the instant a row fills up there is a two-beat transition, the old row faint-fading out and the new one faint-fading in (faint is `2m` / `22m`, never a foreground colour, because pi colours the thinking body itself). The first row is the exception: with nothing complete to switch to it grows character by character. `on` renders the single scrolling stream above. Both modes share the same width budget (a 5-column right inset) and the same exit chain (unpaired backticks, markdown-hook escaping, tail truncation), so switching modes cannot make the line jump. State lives in `~/.pi/agent/thinkflow.json` (`{ "scroll": bool }`); `PI_THINKFLOW=on\|off` only sets the initial value and `PI_THINKFLOW_CONFIG` moves the file.
 
 ### `glob-tool/` — the `glob` tool
 
@@ -820,8 +821,8 @@ Every switch is an environment variable read at use time, not cached at load, so
 | `PI_PLAN_MODE_AUTO=off` | on | `plan-mode` | Do not register the model's `enter_plan_mode` tool; `shift+tab` and `/plan` still work. |
 | `PI_PLAN_MODE_CONSENT=off` | on | `plan-mode` | Do not ask for consent before the model's `enter_plan_mode` enters plan mode. |
 | `PI_READ_COLLAPSE=off` | on | `read-path-collapse` | Keep pi's built-in `read` title row. |
-| `PI_THINK_TAIL=off` | off | `thinking-collapse` | Leave a settled thinking block as `Thought for Ns (N tokens)` instead of keeping the last stretch of reasoning on screen. |
-| `PI_THINK_TAIL_CONFIG` | `~/.pi/agent/think-tail.json` | `thinking-collapse` | Path of the `/think-tail` state file. |
+| `PI_THINKFLOW=on` | off | `thinking-collapse` | Switch the thinking line to the horizontally scrolling stream; the default `off` shows one filled row at a time. |
+| `PI_THINKFLOW_CONFIG` | `~/.pi/agent/thinkflow.json` | `thinking-collapse` | Path of the `/thinkflow` state file. |
 | `PI_SESSION_LIST_BG=off` | on | `session-list-bg` | Disable the `/resume` row restyle; any other non-empty value is a slot name to take the selected row's background from. |
 | `PI_SESSION_LIST_TITLE` | `accent` | `session-list-bg` | Slot for the selected row's body color; `off` / `none` / `-` keeps it uncolored. |
 | `PI_SESSION_LIST_PROMPT` | `Search: ` | `session-list-bg` | `/resume` search prompt; `off` / `none` / `-` keeps pi's `> `. |
@@ -892,7 +893,7 @@ Every switch is an environment variable read at use time, not cached at load, so
 | Location | Written by | Contents |
 | --- | --- | --- |
 | `~/.pi/agent/settings.json` | `auto-default-model` | `defaultProvider` / `defaultModel` on every model switch. |
-| `~/.pi/agent/think-tail.json` | `thinking-collapse` | The `/think-tail` switch (`{ "enabled": true }`); written only once you turn it on, and `PI_THINK_TAIL_CONFIG` moves it. |
+| `~/.pi/agent/thinkflow.json` | `thinking-collapse` | The `/thinkflow` switch (`{ "scroll": true }`); written only once you run the command, and `PI_THINKFLOW_CONFIG` moves it. |
 | `~/.pi/agent/rewind/<project-hash>/git` | `rewind` | Shadow git repository with pre-turn snapshots. Never touched by your repository. |
 | `~/.pi/folder-history/<path-with-dashes>.jsonl` | `folder-history` | Command history per working directory. |
 | Session log (via `appendEntry`) | `simple-task` | Task list state; discarded with the session, never written to the repo. |

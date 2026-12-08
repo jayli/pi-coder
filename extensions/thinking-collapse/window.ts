@@ -30,8 +30,8 @@
  *       不重复补；英文 / 中英混排仍按空格规则。
  *   - 整行超过预算时**从头部**丢掉溢出字符并在行首补一个 `…`：内容越写越长，前面的字符一路
  *     向前挤出视口，行尾永远是最新写下的 token。放得下就全量显示，不补 `…`。
- *   - 预算比终端宽度**少 3 列**（`RIGHT_INSET`）：滚动行不顶格到右边界，行尾与右边框之间
- *     始终留着约 3 个英文字符的距离（用户 2026-10-27 定：顶格不好看）。窄到扣完这 3 列就装不下
+ *   - 预算比终端宽度**少 5 列**（`RIGHT_INSET`）：滚动行不顶格到右边界，行尾与右边框之间
+ *     始终留着约 5 个英文字符的距离（用户 2026-10-27 定为 3 列，2026-12-08 改为 5 列：顶格不好看）。窄到扣完这几列就装不下
  *     「标签 + `…` + 1 列正文」时不扣，宁可顶格也要保住标签。
  *
  * 这里**没有**「短段回填补满整行」的逻辑：曾经有过（最后一段太短时把被顶出去的开头拉回来
@@ -76,17 +76,28 @@ export const ELLIPSIS = "…";
 export const ITALIC_OFF = "\u001b[23m";
 export const ITALIC_ON = "\u001b[3m";
 
+/**
+ * 淡出 / 淡入用的字重转义：SGR 2（faint）/ SGR 22（normal intensity）。
+ *
+ * 为什么用字重而不是颜色：pi 会给 thinking 正文套一层 `thinkingText` 色（`Markdown` 的
+ * `defaultTextStyle.color`），本扩展再往里插 `\x1b[39m` 恢复的就是**终端默认前景**（多半是白），
+ * 比正文还亮；而 faint 与字色的 reset 规范不同（22 vs 39），两者不能叠加。字重是唯一既
+ * 干净又任何肤色都成立的表达方式。终端不认 faint 时最多退化成硬切换，不会出错。
+ */
+export const FAINT_ON = "\u001b[2m";
+export const FAINT_OFF = "\u001b[22m";
+
 /** 内容预算的下限（列）。终端窄到装不下标签时至少还能放一个 `…`。 */
 const MIN_CONTENT_WIDTH = 1;
 
 /**
- * 右侧留白（列）：滚动行**不顶格**到右边界，可见长度收窄到「顶格 − 3 列」
- * （用户 2026-10-27 定：顶格不好看，要留出约 3 个英文字符的距离；此前是 5 列）。
+ * 右侧留白（列）：滚动行**不顶格**到右边界，可见长度收窄到「顶格 − 5 列」
+ * （用户 2026-10-27 定为 3 列，2026-12-08 改为 5 列）。
  *
  * 只在放得下的时候扣：扣完还得留得下「`Think: ` 标签 + `…` + 至少 1 列正文」，否则宁可顶格 ——
- * 窄终端上为了 3 列留白把标签挤掉是本末倒置（见 `buildThinkingWindow` 里算 `width` 那两行）。
+ * 窄终端上为了 5 列留白把标签挤掉是本末倒置（见 `buildThinkingWindow` 里算 `width` 那两行）。
  */
-export const RIGHT_INSET = 3;
+export const RIGHT_INSET = 5;
 
 /**
  * 段落接缝（原文空行处）中文 ↔ 中文补的标点：逗号。
@@ -545,11 +556,146 @@ export function truncateTailIndex(text: string, maxWidth: number, widthOf: Width
 }
 
 /**
- * 把 thinking 正文压成**一条连续滚动的行**。导出供测试直接调用。
+ * 一条出口行可用的宽度预算。两种模式（滚动 / 行行）共用，所以数字严格一致。
+ *
+ * `width` 是整行预算（已扣 `RIGHT_INSET`），`contentWidth` 是第一行正文的预算（再扣掉标签）。
+ * 标签只在第一行出现，所以第二行起能用到完整的 `width`。
+ */
+export interface RowBudget {
+	/** 整行可见宽度上限（列）。 */
+	width: number;
+	/** 首行标签（`Think: `）；窄到放不下时为空串。 */
+	label: string;
+	/** 标签的可见宽度；`label` 为空时是 0。 */
+	labelWidth: number;
+	/** 首行正文预算 = `width - labelWidth`。 */
+	contentWidth: number;
+}
+
+/**
+ * 算出一条出口行的宽度预算。**这是 `buildThinkingWindow` 与 `buildThinkingRowView` 共用的唯一
+ * 口径** —— 两种模式右边不对称就等于两套规则，用户一换模式就会看到行尾左右横跳。
+ *
+ * 三个退让按顺序（都能在 `window.test.ts` 的 `rowBudget` 用例里看到）：
+ *   1. 宽终端扣 `RIGHT_INSET` 列留白；
+ *   2. 扣完装不下「标签 + `…` + 1 列正文」就不扣，宁可顶格也要保住标签；
+ *   3. 连标签本身都放不下时丢掉标签，正文独占整行（正文比标记重要）。
+ */
+export function rowBudget(availableWidth: number, widthOf: WidthFn): RowBudget {
+	const fullWidth = Math.max(8, Math.floor(availableWidth) || DEFAULT_WIDTH);
+	const minLabeledWidth = widthOf(HEADER_LABEL) + widthOf(ELLIPSIS) + MIN_CONTENT_WIDTH;
+	const width = fullWidth - RIGHT_INSET >= minLabeledWidth ? fullWidth - RIGHT_INSET : fullWidth;
+	const useLabel = width >= minLabeledWidth;
+	const label = useLabel ? HEADER_LABEL : "";
+	const labelWidth = label === "" ? 0 : widthOf(label);
+	return {
+		width,
+		label,
+		labelWidth,
+		contentWidth: Math.max(MIN_CONTENT_WIDTH, width - labelWidth),
+	};
+}
+
+/**
+ * 把一条连续的行文本按终端宽度切成整行（`/thinkflow off` 的切行层）。
+ *
+ * 首行按 `budget.contentWidth`（已扣标签）切，第二行起按 `budget.width` 切 —— 标签只占第一行，
+ * 后续行整行都是正文，这就是「一整行终端宽度」的读法。
+ *
+ * 两个不变量（各自有用例）：
+ *   - **不切半个字符**：宽字符（CJK / 全角）跨在边界上时整字进下一行，代理对也不许拆；
+ *   - **不漏字符、不死循环**：行预算小到一个宽字符都放不下时，仍然每行至少前进一步。
+ *
+ * 不做任何截断 / 转义：那是出口（`buildThinkingRowView`）的事 —— 它要按整个窗口判 `]` 的配对。
+ */
+export function splitThinkingRows(text: string, budget: RowBudget, widthOf: WidthFn): string[] {
+	const rows: string[] = [];
+	let row = "";
+	let rowWidth = 0;
+	let limit = budget.contentWidth;
+	for (const ch of text) {
+		const width = widthOf(ch);
+		// 行里已经装了东西、加上这个字符就超预算 ⇒ 换行（零宽字符总是跟上）
+		if (row !== "" && rowWidth + width > limit) {
+			rows.push(row);
+			row = "";
+			rowWidth = 0;
+			limit = budget.width;
+		}
+		row += ch;
+		rowWidth += width;
+	}
+	if (row !== "") rows.push(row);
+	return rows;
+}
+
+/**
+ * `/thinkflow off`（行行模式）的出口：**恰好一行**，默认是最后一行。
+ *
+ * `index` 用来取行：流式期间调用方传 `flowRowIndex(rows)`（已经填满的上一行，见那个函数的注释），
+ * 过渡要淡出的那一行也走同一个参数；不传 = 最后一行，这是非流式（历史消息 / 恢复会话）的形态。
+ * `faint` 给整行包上 faint（淡出 / 淡入各用一次）。
+ *
+ * 出口链与滚动模式完全一致：删落单反引号 → 转义 markdown 钩子 → 尾部兜底截断，宽度口径用
+ * `hookAwareWidth`。标签只在第一行出现并夹斜体开关；`ansi === false` 时一个控制码都不夹。
+ */
+export function buildThinkingRowView(
+	markdown: string,
+	availableWidth: number,
+	widthOf: WidthFn,
+	ansi = true,
+	options: { index?: number; faint?: boolean } = {},
+): { line: string; rows: number } {
+	const body = normalizeTabs(markdown).trim();
+	if (body === "") return { line: markdown, rows: 0 };
+
+	const budget = rowBudget(availableWidth, widthOf);
+	const joined = joinAllLines(body.split(LINE_BREAK_RE));
+	if (joined === "") return { line: markdown, rows: 0 };
+
+	const rows = splitThinkingRows(joined, budget, widthOf);
+	if (rows.length === 0) return { line: markdown, rows: 0 };
+
+	const wanted = options.index ?? rows.length - 1;
+	const at = Math.min(rows.length - 1, Math.max(0, Math.floor(wanted)));
+	const isFirst = at === 0;
+
+	// 落单反引号：切行会切在 code span 中间，删掉免得 marked 跨行配对（同滚动模式）
+	let content = stripUnpairedBackticks(rows[at] ?? "");
+	// 兜底：单行本身仍可能超宽（一个 200 列的裸 token），宁可截也不是交给 pi 折行。
+	//
+	// 预算**必须先扣掉标签**：标签是随后才拼上去的。用整行宽度去裁首行，出口的原文宽度会变成
+	// `labelWidth + width`，破了「原文宽度 ≤ 预算」这条不变量。
+	//
+	// 而且截断必须在**转义之前**做：转义会在 `@` / `]` 前插一个反斜杠，截在 `\` 与它修饰的
+	// 字符之间就会在屏幕上留一个裸反斜杠（行行模式里这条路径很容易走到 —— 每个非首行都是
+	// 整行宽度重新截一次）。所以先按 `widthOf` 裁、再转义，最后用带转义开销的宽度核一遍。
+	const hookWidth = (text: string): number => hookAwareWidth(text, widthOf);
+	const limit = isFirst ? budget.contentWidth : budget.width;
+	content = truncateTail(content, limit - countMarkdownHooks(content), widthOf);
+	content = escapeMarkdownHooks(content);
+	// 转义可能让原文宽度重新超预算（`@` 密集时每个多 1 列）：用带转义开销的口径再收一次。
+	// 这次只可能切在已插入的反斜杠之后 —— 仍然守「无裸反斜杠」这条不变量。
+	if (hookWidth(content) > limit) {
+		content = truncateTail(content, limit - countMarkdownHooks(content), widthOf);
+		content = escapeMarkdownHooks(stripUnpairedBackticks(content));
+	}
+
+	// 标签属于首行，与 ANSI 无关（只是 `ansi === false` 时不夹斜体开关）
+	const label = isFirst && budget.label !== "" ? budget.label : "";
+	const styledLabel = label === "" ? "" : ansi ? ITALIC_OFF + label + ITALIC_ON : label;
+	if (!ansi) return { line: styledLabel + content, rows: rows.length };
+
+	const line = styledLabel + content;
+	return { line: options.faint ? FAINT_ON + line + FAINT_OFF : line, rows: rows.length };
+}
+
+/**
+ * 把 thinking 正文压成**一条连续滚动的行**（`/thinkflow on` 的形态）。导出供测试直接调用。
  *
  * @param markdown        thinking 块原文（pi 会把多个 thinking 块用 `\n\n` 拼起来）
  * @param availableWidth  pi 给 transform 的内容宽度（已扣掉 Markdown 组件左右各 1 列 padding）。
- *                        本函数还会再扣掉 `RIGHT_INSET`（3 列）作为右侧留白，所以出口行不会顶格。
+ *                        本函数还会再扣掉 `RIGHT_INSET`（5 列）作为右侧留白，所以出口行不会顶格。
  * @param widthOf         可见宽度函数（运行时传 pi-tui 的 `visibleWidth`）
  * @param ansi            是否夹斜体开关控制码
  */
@@ -566,19 +712,13 @@ export function buildThinkingWindow(
 	const line = joinAllLines(body.split(LINE_BREAK_RE));
 	if (line === "") return markdown;
 
-	const fullWidth = Math.max(8, Math.floor(availableWidth) || DEFAULT_WIDTH);
-
 	const italicOff = ansi ? ITALIC_OFF : "";
 	const italicOn = ansi ? ITALIC_ON : "";
-	// 窄到连「标签 + `…` + 至少 1 列正文」都放不下时丢掉标签：正文比标记重要，
-	// 否则标签 (7 列) 会把整行吃光、一个字都剩不下。
-	const minLabeledWidth = widthOf(HEADER_LABEL) + widthOf(ELLIPSIS) + MIN_CONTENT_WIDTH;
-	// 右侧留白（`RIGHT_INSET`）：滚动行不顶格到右边界，可见长度收窄到「顶格 − 3 列」。
-	// 只在扣完仍放得下标签时扣 —— 否则宁可顶格，窄终端上为 3 列留白把标签挤掉是本末倒置。
-	const width = fullWidth - RIGHT_INSET >= minLabeledWidth ? fullWidth - RIGHT_INSET : fullWidth;
-	const useLabel = width >= minLabeledWidth;
-	const label = useLabel ? HEADER_LABEL : "";
-	const budget = Math.max(MIN_CONTENT_WIDTH, width - widthOf(label));
+	// 共享的预算口径（见 `rowBudget`）：三种退让全在那里判，这里只拿结果。
+	const shared = rowBudget(availableWidth, widthOf);
+	const width = shared.width;
+	const label = shared.label;
+	const budget = shared.contentWidth;
 	/** 计入出口转义开销的宽度口径（见 `hookAwareWidth`）。 */
 	const hookWidth = (text: string): number => hookAwareWidth(text, widthOf);
 
@@ -618,4 +758,86 @@ export function buildThinkingWindow(
 
 	// 标签要正常字形（关掉 pi 给的斜体再开回来）；没有标签时正文沿用斜体。
 	return label === "" ? prefix + content : italicOff + label + italicOn + prefix + content;
+}
+
+// =============================================================================
+// 换行的两拍过渡（`/thinkflow off`）
+// =============================================================================
+
+/**
+ * 过渡的三拍相位：
+ *   - `settle` —— 常态，`flowRowIndex` 指的那一行原样显示；
+ *   - `out` —— 老行淡出（渲染换行**前**显示的那一行并 faint）；
+ *   - `in` —— 新行淡入（渲染换行后那一行并 faint）。
+ *
+ * 终端一格只能放一个字符，做不了真的叠加，所以「老行渐隐 + 新行渐显」只能在时间上错开成
+ * 两拍。每拍只活一个渲染帧（一个流式 delta），实测 delta 间隔 20–80ms ⇒ 过渡约 60–100ms，
+ * 正是用户要的「时间很短、不硬切」。
+ */
+export type FlowPhase = "settle" | "out" | "in";
+
+/**
+ * 流式期间屏幕上显示哪一行：**已经填满的那一行** = `rows - 2`。
+ *
+ * 最后一行（`rows - 1`）是正在被 token 填的那一行，**不显示** —— 用户 2026-12-08 定：行行模式
+ * 要的是「填满一行就切换一次」，不是「新行从左到右流式长出来」。所以内容在屏幕上看不见地攒，
+ * 整行填满的那一刻才做一次淡出 / 淡入。`settle` 态显示的行因此是**定型的**，不会逐帧变长。
+ *
+ * 唯一的例外是还没有完整行的时候（`rows <= 1`）：此时没有任何已填满的行可显示，就显示正在长的
+ * 那一行 —— 否则每个 thinking 块开头都得空屏几秒（用户同一天选的口径）。
+ */
+export function flowRowIndex(rows: number): number {
+	return rows <= 1 ? 0 : rows - 2;
+}
+
+/** 一条 thinking 流当前的切行相位。`width` 只用来识别 resize（宽度一变就重来）。 */
+export interface FlowState {
+	/** 上一帧切出来的总行数。 */
+	rows: number;
+	/** 上一帧的行预算（`RowBudget.width`）。 */
+	width: number;
+	phase: FlowPhase;
+}
+
+/** `advanceFlow` 的裁决：新状态 + 这一帧该渲染哪一行、要不要 faint。 */
+export interface FlowFrame {
+	state: FlowState;
+	/** 要渲染的行下标（`buildThinkingRowView` 的 `options.index`）。 */
+	index: number;
+	/** 这一帧要不要整行包 faint。 */
+	faint: boolean;
+}
+
+/**
+ * 推进一帧过渡。纯函数 —— 调用方存 `FlowState`（扩展里每条 live 消息一个）。
+ *
+ * 关键约束：**正在填的那一行不显示**（`flowRowIndex`）。于是屏幕上那一行的内容只在换行的那一刻
+ * 变一次，填入过程完全不可见 —— 不是「新行从左到右流式长出来」。
+ *
+ * 六条规则按顺序判，第一条命中即返回：
+ *   1. 首帧或**宽度变了** → `settle`（resize 不重放动画）。
+ *   2. 行数增加、且**可见行真的换了**（`flowRowIndex` 变了）→ `out`：淡出换行前屏幕上的那一行。
+ *   3. 行数不变且正在 `out` → `in`：淡入刚填满的那一行。
+ *   4. 其余（行数不变、回退、或本来就 `settle`）→ `settle`。
+ *
+ * 第 2 条里的「可见行真的换了」是 1 → 2 行那一格：第一行填满时屏幕上本来就在显示它（第一行的
+ * 逐字长出是刻意的例外），可见行没变，淡出与淡入的会是同一行 —— 那只会闪一下，所以直接落到
+ * `settle`。
+ *
+ * 刻意不处理「delta 断流」：断流时没有帧可渲染，相位就停在那里（最多是一行略暗），下一个
+ * delta 到来时自然往下走 —— 比自己排定时器去借宿主 API 重绘便宜得多，也不会卡在中间态。
+ */
+export function advanceFlow(prev: FlowState | undefined, rows: number, width: number): FlowFrame {
+	const shown = flowRowIndex(rows);
+	if (prev === undefined || prev.width !== width) {
+		return { state: { rows, width, phase: "settle" }, index: shown, faint: false };
+	}
+	const shownBefore = flowRowIndex(prev.rows);
+	if (rows > prev.rows && shown !== shownBefore) {
+		return { state: { rows, width, phase: "out" }, index: shownBefore, faint: true };
+	}
+	if (rows === prev.rows && prev.phase === "out") {
+		return { state: { rows, width, phase: "in" }, index: shown, faint: true };
+	}
+	return { state: { rows, width, phase: "settle" }, index: shown, faint: false };
 }

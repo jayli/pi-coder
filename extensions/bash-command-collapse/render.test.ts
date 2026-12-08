@@ -1248,18 +1248,18 @@ test("沙箱：dangerous 模式（plan-mode 三态）运行时关掉包裹，越
 	// 而在 pi 会话里跑测试时，外层沙箱恰好只放行仓库目录与 temp 根 —— temp 根两边都在
 	// 边界内，区分不出东西。只有仓库目录能同时满足「扩展看来越界」+「外层沙箱可删」，
 	// 于是本用例在普通终端与 pi 沙箱里跑出的结果一致。
-	// 仓库根不能写死层数：上游快照里本文件在 `clients/pi/extensions/bash-command-collapse/`,
+	const repoRoot = (() => {
+	// 仓库根不能写死层数：上游快照里本文件在 `clients/pi/extensions/bash-command-collapse/`，
 	// 独立仓库里只有 `extensions/bash-command-collapse/` —— 差两级，写死 `..` 会让探针落到 $HOME。
 	// 改成往上找第一个含 `.git` 的目录，找不到就退回 process.cwd()（`npm test` 时即仓库根）。
-	let repoRoot = path.dirname(fileURLToPath(import.meta.url));
-	while (!fs.existsSync(path.join(repoRoot, ".git"))) {
-		const parent = path.dirname(repoRoot);
-		if (parent === repoRoot) {
-			repoRoot = process.cwd();
-			break;
-		}
-		repoRoot = parent;
+	let root = path.dirname(fileURLToPath(import.meta.url));
+	while (!fs.existsSync(path.join(root, ".git"))) {
+		const parent = path.dirname(root);
+		if (parent === root) return process.cwd();
+		root = parent;
 	}
+	return root;
+})();
 	const probe = path.join(repoRoot, `.sbx-dangerous-probe-${process.pid}-${Date.now()}.txt`);
 	fs.writeFileSync(probe, "victim\n");
 	try {

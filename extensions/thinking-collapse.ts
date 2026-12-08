@@ -17,8 +17,8 @@
  *     段内折行（没有空行）不补逗号 —— 否则模型自己折的每一行都会多一个。
  *   - 整行超出终端宽度时从**头部**丢掉溢出字符、行首补一个 `…`，行尾永远是最新写下的 token；
  *     放得下就全量显示，不补 `…`。
- *   - 行尾**不顶格**：可见宽度比终端少 3 列（`window.ts` 的 `RIGHT_INSET`，用户 2026-10-27 定：
- *     顶格不好看，要离右边框约 3 个英文字符）。窄到扣完这 3 列就装不下「标签 + `…` + 1 列正文」时不扣。
+ *   - 行尾**不顶格**：可见宽度比终端少 5 列（`window.ts` 的 `RIGHT_INSET`，用户 2026-10-27 定为 3 列、
+ *     2026-12-08 改为 5 列：顶格不好看，要离右边框约 5 个英文字符）。窄到扣完这 5 列就装不下「标签 + `…` + 1 列正文」时不扣。
  *   - 行首带 `Think: ` 标签（顶格，无竖线 gutter），始终钉在这一行最前面。
  *
  * 这里**没有**「短段回填补满整行」的逻辑：曾经有过（最后一段太短时把被顶出去的开头拉回来
@@ -45,45 +45,50 @@
  * 窗口本身没有可调的参数 —— 曾经有过 `/thinking-collapse off | on | <n>` 与给 thinking
  * 上彩虹色的 `/rainbow`，都已移除。
  *
- * ## `/think-tail`：滚动结束后留不留残影
+ * ## `/thinkflow on | off`：两种加载动效
  *
- * 默认（off）**不留残影** —— thinking 块一定型就换成一行摘要：
+ *   - `off`（**出厂默认**）—— 行行切换：按终端宽度切行，屏幕只留**已经填满的那一行**；正在被 token 填的那一行
+ *     不显示，填满的瞬间才做一次老行淡出（faint）→ 新行淡入（faint）→ 常态
+ *     （`buildThinkingRowView` + `advanceFlow`）。开头第一行例外：还没有完整行时它逐字长出。
+ *   - `on` —— 一条连续横向滚动的行：文字像水流一样从右往左涌进来，行尾永远
+ *     是最新 token（`window.ts` 的 `buildThinkingWindow`）。
  *
- *     Thought for 23s (234 tokens)
+ * 两种模式都**恰好一行**，都扣同样的右侧留白（`RIGHT_INSET` = 5 列）。
  *
- * `/think-tail on` 之后才把最后那截推理**留在** `Think: ` 后面当残影（滚动过程两边一样）。
+ * 状态落盘在 `~/.pi/agent/thinkflow.json`（`{"scroll": true|false}`，见
+ * `./thinking-collapse/thinkflow.ts`）；`PI_THINKFLOW=on|off` 只改**初始值**（写盘值优先，
+ * 命令永远能自己改回来）。
  *
- * 仍然是斜体（pi 给 thinking 块的默认样式本来就带 italic）、仍然恰好一行（超窄终端从尾部截断补
- * `…`）。秒数**只算 Think 段**（`thinking_start` → `thinking_end` 的实测值，用户 2026-10-26 选的
- * 口径），token 由 thinking 原文现算；细节、段键与已接受的边缘情形都在 `./thinking-collapse/thought.ts`
- * 头部。这里只负责三件接线的事：
+ * ## 收尾：`Thought for 23s (234 tokens)`
  *
- *   1. **段计时**：`thinking_start` / 首个 `thinking_delta` 起表，`thinking_end` 收表（不发
- *      `thinking_end` 的后端用正文 / 工具增量为界，与摘要切换的分界线同一套判断）。
- *   2. **段键 → 秒数**表：live 收表时写入实测值；`message_end` 给同一条消息里没测到的段补
- *      `durationMs`；（同一消息里连续的 thinking 块会被渲染器拼成一个 markdown，所以还要按组
- *      登记一条求和键）。
- *   3. **恢复会话**：`session_start` 扫一遍 `ctx.sessionManager.getEntries()`，用每条 assistant
- *      消息的 `durationMs` 预填 —— 会话文件里没有更细的时间戳，历史 thinking 只能拿到整条响应的
- *      时长（比 Think 段略长），这是恢复路径唯一能拿到的数。
+ * thinking 一结束（`thinking_end`，不等整条消息）就换成一行摘要。这是**唯一**的收尾形态 ——
+ * 曾经有过 `/think-tail on` 把最后那截推理留在 `Think: ` 后面当残影，用户 2026-12-08 要求
+ * 把这个开关与 on 的逻辑整个删掉。秒数只算 Think 段（实测），token 由 thinking 原文现算；
+ * 细节、段键与已接受的边缘情形都在 `./thinking-collapse/thought.ts` 头部。
  *
- * 查不到秒数时**绝不显示摘要**（宁可保持残影形态，也不自造一个数字）。
- *
- * `PI_THINK_TAIL=off` 只改初始值（与出厂默认一致；`/think-tail` 仍注册，用户可以自己开回来）。
+ * 查不到秒数时**绝不显示摘要**（宁可保持原形态，也不自造一个数字）。
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 import {
-	THINK_TAIL_CONFIG_FILENAME,
 	buildThoughtSummary,
-	loadThinkTailConfig,
-	saveThinkTailConfig,
-	thinkTailConfigPath,
 	thoughtRunKey,
 } from "./thinking-collapse/thought.ts";
-import { buildThinkingWindow } from "./thinking-collapse/window.ts";
+import {
+	THINKFLOW_CONFIG_FILENAME,
+	loadThinkflowConfig,
+	saveThinkflowConfig,
+	thinkflowConfigPath,
+} from "./thinking-collapse/thinkflow.ts";
+import {
+	advanceFlow,
+	buildThinkingRowView,
+	buildThinkingWindow,
+	rowBudget,
+	type FlowState,
+} from "./thinking-collapse/window.ts";
 
 /** 终端明显不支持 ANSI 时不要夹控制码，否则会把 `\x1b[23m` 当字面字符画出来。 */
 function ansiCapable(): boolean {
@@ -92,20 +97,25 @@ function ansiCapable(): boolean {
 
 /**
  * 「段键 → 实测毫秒」表的上限。一个会话可以跑几百条消息，每条消息一两段 thinking —— 不封顶
- * 就是一条永远不会收缩的内存。超了丢最老的（Map 保持插入顺序），丢掉的段下一次渲染退回残影形态，
+ * 就是一条永远不会收缩的内存。超了丢最老的（Map 保持插入顺序），丢掉的段下一次渲染退回当前模式的原形态（滚动行 / 切行的当前行），
  * 代价只是「很久以前那一段不再显示摘要」。
  */
 const RUN_DURATION_LIMIT = 400;
 
 export default function (pi: ExtensionAPI) {
 	/**
-	 * `/think-tail` 的状态：`false`（默认）= 不留残影，只显示一行 `Thought for 23s (234 tokens)`；
-	 * `true` = 滚动结束后把最后那截留在 `Think: ` 后面当残影（`/think-tail on` 写盘后才是这样）。
+	 * `/thinkflow` 的状态：`false`（默认）= 行行切换；`true` = 水流滚动。
 	 *
-	 * `PI_THINK_TAIL=off` 只改初始值（命令仍注册，用户可以自己开回来）。
+	 * `PI_THINKFLOW=on|off` 只改**初始值**（写盘值优先，命令永远能自己改回来）。
 	 */
-	let thinkTailFile = thinkTailConfigPath();
-	let thinkTail = process.env.PI_THINK_TAIL === "off" ? false : loadThinkTailConfig(thinkTailFile).enabled;
+	let thinkflowFile = thinkflowConfigPath();
+	let thinkflowScroll = initialThinkflowScroll(thinkflowFile);
+
+	/**
+	 * 行行模式的过渡相位。live 消息同一时刻只有一条，所以一个槽就够；
+	 * `message_start` / `message_end` 都清掉，避免跨消息重放动画。
+	 */
+	let flowState: FlowState | undefined;
 
 	/**
 	 * 当前这一轮 thinking 是否**仍在流式输出**。
@@ -164,12 +174,26 @@ export default function (pi: ExtensionAPI) {
 		runTexts.clear();
 		runStartedAt.clear();
 		runDurations.clear();
+		flowState = undefined;
+	}
+
+	/**
+	 * 启动时的初始模式：`PI_THINKFLOW=on|off` 优先（只改初始值、不写盘），否则读配置文件。
+	 *
+	 * 环境变量只认 `on` / `off` 两个词：拼错 / 空值一律当作「没说」而落到写盘值，
+	 * 因此「设错一个环境变量」不会把用户已经存好的选择静默抹掉。
+	 */
+	function initialThinkflowScroll(configFile: string): boolean {
+		const env = (process.env.PI_THINKFLOW ?? "").trim().toLowerCase();
+		if (env === "on") return true;
+		if (env === "off") return false;
+		return loadThinkflowConfig(configFile).scroll;
 	}
 
 	/**
 	 * 收一段的表：把实测毫秒记进全局表。
 	 *
-	 * 时钟异常（起点丢了 / 倒挂）时不记：宁可这一段保持残影形态，也不要写一个 0s 进去 ——
+	 * 时钟异常（起点丢了 / 倒挂）时不记：宁可这一段保持原形态，也不要写一个 0s 进去 ——
 	 * 0s 会在屏幕上与真实秒数一样可信。
 	 */
 	function finishRun(contentIndex: number, now: number): void {
@@ -242,9 +266,9 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
-		// `PI_THINK_TAIL=off` 是初始值（与出厂默认一致，写盘值优先 —— 命令永远能自己开回来）。
-		thinkTailFile = thinkTailConfigPath();
-		thinkTail = process.env.PI_THINK_TAIL === "off" ? false : loadThinkTailConfig(thinkTailFile).enabled;
+		// `PI_THINKFLOW` 是初始值（写盘值优先 —— 命令永远能自己改回来）。
+		thinkflowFile = thinkflowConfigPath();
+		thinkflowScroll = initialThinkflowScroll(thinkflowFile);
 		resetMessageRuns();
 		hydrateRunDurations(ctx);
 	});
@@ -276,7 +300,7 @@ export default function (pi: ExtensionAPI) {
 
 		// 连续 thinking 块：渲染器把它们按 `trim()` + '\n\n' 拼成一条 markdown，原样重放一遍求键。
 		// 组的**段时长之和**才是这一条 markdown 对应的思考耗时；缺任何一段就整组不登记
-		// （宁可将这一组退回残影形态，也不拿残缺的和去冒充）。
+		// （宁可将这一组退回原形态，也不拿残缺的和去冒充）。
 		for (const group of thinkingGroups(message?.content ?? [])) {
 			const timed = group.filter((item) => item.text !== "");
 			if (timed.length === 0) continue;
@@ -328,34 +352,38 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// `/think-tail on|off`：用户自己的显示开关。
-	pi.registerCommand("think-tail", {
-		description: "Keep the tail of the rolling thinking line after it settles (on | off)",
+	// `/thinkflow on|off`：水流滚动 / 行行切换。
+	pi.registerCommand("thinkflow", {
+		description: "Thinking line animation: on = scrolling stream, off = row-by-row (on | off)",
 		handler: async (args, ctx) => {
 			const arg = args.trim().toLowerCase();
 			if (arg === "on" || arg === "off") {
 				const next = arg === "on";
 				try {
-					saveThinkTailConfig(thinkTailFile, { enabled: next });
+					saveThinkflowConfig(thinkflowFile, { scroll: next });
 				} catch (err) {
 					ctx.ui.notify(
-						`Could not persist the think-tail toggle (${err instanceof Error ? err.message : String(err)}); it still applies for this session`,
+						`Could not persist the thinkflow toggle (${err instanceof Error ? err.message : String(err)}); it still applies for this session`,
 						"warning",
 					);
 				}
-				thinkTail = next;
+				thinkflowScroll = next;
+				// 换模式时丢掉相位：否则切到行行模式的第一帧会拿着上一个模式的行数去比对
+				flowState = undefined;
 				ctx.ui.notify(
-					next ? "Think tail: on (keeps the last stretch after scrolling settles)" : "Think tail: off (only shows Thought for Ns (N tokens))",
+					next
+						? "Thinkflow: on (one rolling line, newest token at the tail)"
+						: "Thinkflow: off (row by row, only the current line is shown)",
 					"info",
 				);
 				return;
 			}
 			if (arg !== "" && arg !== "status") {
-				ctx.ui.notify(`Usage: /think-tail on | off (currently: ${thinkTail ? "on" : "off"})`, "warning");
+				ctx.ui.notify(`Usage: /thinkflow on | off (currently: ${thinkflowScroll ? "on" : "off"})`, "warning");
 				return;
 			}
 			ctx.ui.notify(
-				`Think tail: ${thinkTail ? "on" : "off"} (${THINK_TAIL_CONFIG_FILENAME}: ${thinkTailFile})`,
+				`Thinkflow: ${thinkflowScroll ? "on" : "off"} (${THINKFLOW_CONFIG_FILENAME}: ${thinkflowFile})`,
 				"info",
 			);
 		},
@@ -364,19 +392,40 @@ export default function (pi: ExtensionAPI) {
 	pi.registerMarkdownTransformer((markdown, context) => {
 		if (context.messageType !== "assistant-thinking") return markdown;
 
-		// 残影关 + thinking 已定型 + 查得到实测秒数 ⇒ 只留一行摘要。
-		//
-		// 两个条件缺一不可：
-		//   - `!thinkingStreaming`：滚动期间仍然是那条滚动行（用户要的就是「滚动不变」）；
-		//     这个标志在 `thinking_end` 就翻假，所以摘要**在 thinking 一结束就换上来**，不必等
-		//     整条消息（正文还在流的时候就已经是摘要了 —— 用户 2026-10-26 选的口径）；
-		//   - `runDurationsByKey` 命中：查不到秒数就**不自造数字**，退回残影形态。
-		if (!thinkTail && !thinkingStreaming) {
+		// 收尾：thinking 已定型 + 查得到实测秒数 ⇒ 只留一行摘要。这是**唯一**的收尾形态
+		// （`/think-tail` 已删）。`!thinkingStreaming` 让摘要在 `thinking_end` 就换上来，
+		// 不必等整条消息；查不到秒数就不自造数字，退回当前模式的原形态。
+		if (!thinkingStreaming) {
 			const elapsed = runDurationsByKey.get(thoughtRunKey(markdown));
 			if (elapsed !== undefined) return buildThoughtSummary(markdown, elapsed, context.availableWidth, visibleWidth);
 		}
 
 		const useAnsi = ansiCapable();
-		return buildThinkingWindow(markdown, context.availableWidth, visibleWidth, useAnsi);
+		// 滚动模式（默认）：与改造前逐字节相同。
+		if (thinkflowScroll) {
+			return buildThinkingWindow(markdown, context.availableWidth, visibleWidth, useAnsi);
+		}
+
+		// 行行模式：一次算行数、一次按相位取行。两次调用必须用同一个 `markdown`，
+		// 否则 `rows` 与 `line` 会出自不同文本。
+		//
+		// 非流式（历史消息 / 恢复会话）也走这里，与 spec §边界情形 5 一致：直接渲染最后一行，
+		// 不带动画。`advanceFlow` 给首帧就是 `settle + flowRowIndex`，所以无需单独分支 ——
+		// 但**不能**把 `flowState` 带到下一帧历史重渲染上去（宽度不变时它会推进相位）。
+		//
+		// 注意**不能**用「要渲染的就是当前行 ⇒ 直接返回 `current.line`」那个早退：`current.line`
+		// 是**最后一行**，而流式期间显示的是**已经填满的上一行**（`flowRowIndex`）—— 两者只在
+		// 首行还没填满（`rows - 1 === flowRowIndex(rows)`）时重合。淡入那一帧恰好是「刚填满的整行」，
+		// 它必须带 faint（否则「两拍」退化成「老行暗一下 → 新行硬切」），所以早退必须把 faint 排除在外。
+		const budget = rowBudget(context.availableWidth, visibleWidth);
+		const current = buildThinkingRowView(markdown, context.availableWidth, visibleWidth, useAnsi);
+		if (!context.isStreaming) return current.line;
+		const frame = advanceFlow(flowState, current.rows, budget.width);
+		flowState = frame.state;
+		if (!frame.faint && frame.index === current.rows - 1) return current.line;
+		return buildThinkingRowView(markdown, context.availableWidth, visibleWidth, useAnsi, {
+			index: frame.index,
+			faint: frame.faint,
+		}).line;
 	});
 }
