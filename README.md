@@ -10,7 +10,7 @@ This is a working setup, not a collection of demos. Every extension is used dail
 - Repository: <https://github.com/jayli/pi-coder>
 - Issues: <https://github.com/jayli/pi-coder/issues>
 
-**Watch it work** — [demo-server-https.gif](https://cdn.jsdelivr.net/gh/jayli/pi-coder@main/assets/demo-server-https.gif): a full session at **2× speed** — an HTTP→HTTPS server migration from the `brainstorming` skill's plan gate, through the `Explored` grouping that folds read-only exploration into one block, a three-item task list, inline diffs and bash verification (including a failing run), with the thinking line and statusline progress. GitHub will not embed it (13.3 MB, over the 5 MiB limit of the image proxy it routes every off-domain image through), so the link opens it in the browser.
+**Watch it work** — [demo-server-https.gif](https://cdn.jsdelivr.net/gh/jayli/pi-coder@main/assets/demo-server-https.gif): a full session at **2× speed** — a bare "写一个 http js server" prompt enters the `brainstorming` skill's one-question gate, the answer settles on zero dependencies and Node's built-in `node:http`, a 234-line `server.js` plus a `public/` page lands as an inline diff, and the tail is bash verification: a 404 / 405 / 415 / 400 / 413 / 5xx matrix, two blocked directory traversals, an ETag `304` and a graceful SIGINT shutdown. Along the way the `Explored` grouping folds read-only exploration into one block, the thinking line narrates each step, and the statusline tracks `Ctx` and checkpoints. GitHub will not embed it (7.0 MB, over the 5 MiB limit of the image proxy it routes every off-domain image through), so the link opens it in the browser.
 
 ## What it looks like
 
