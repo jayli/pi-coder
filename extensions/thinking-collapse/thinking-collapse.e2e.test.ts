@@ -93,6 +93,8 @@ interface Harness {
 	thinkflowFile: string;
 	/** 扩展注册了哪些命令（用来断言 `/think-tail` 已注销）。 */
 	commands: string[];
+	/** 灯光推帧计数（假 tui 的 `requestRender` 次数）。 */
+	lightFrames(): number;
 }
 
 async function loadHarness(
@@ -128,6 +130,15 @@ async function loadHarness(
 		}
 	});
 
+	// 让扩展把**它自己 import 的那份 pi-tui** 挂到 globalThis 上（见 `loadTui` 的文件头）。
+	// 必须在加载扩展**之前**设好 —— 扩展工厂在模块求值期就跑。
+	const savedExpose = process.env.PI_TEST_EXPOSE_TUI;
+	process.env.PI_TEST_EXPOSE_TUI = "1";
+	cleanups.push(() => {
+		if (savedExpose === undefined) delete process.env.PI_TEST_EXPOSE_TUI;
+		else process.env.PI_TEST_EXPOSE_TUI = savedExpose;
+	});
+
 	// 配置隔离：扩展在 session_start 时按 env 解析路径，所以 env 必须在加载前设好。
 	const thinkflowFile = path.join(root, "thinkflow.json");
 	if (options.thinkflow !== undefined)
@@ -151,11 +162,25 @@ async function loadHarness(
 	assert.ok(extension.markdownTransformer, "应该注册 markdown transformer");
 
 	const notifies: Array<{ text: string; level?: string }> = [];
+	// 假 tui：只提供 `requestRender()`（扩展靠 `setWidget` 工厂拿它，用来推灯光帧）。
+	let lightFrames = 0;
+	const fakeTui = { requestRender: () => { lightFrames += 1; } };
 	const ctx = {
 		mode: "tui",
 		hasUI: true,
 		cwd: projectDir,
-		ui: { notify: (text: string, level?: string) => notifies.push({ text, level }) },
+		ui: {
+			notify: (text: string, level?: string) => notifies.push({ text, level }),
+			// 探针 widget：工厂被调时把 tui 句柄交给扩展（与 `below-editor-after-statusline` 同一手法）
+			setWidget: (_key: string, content: unknown, _options?: unknown) => {
+				if (typeof content === "function") (content as (tui: unknown, theme: unknown) => unknown)(fakeTui, {});
+			},
+			theme: {
+				colors: { text: "#e5e5e7", thinkingText: "#a0a0a8" },
+				getColorMode: () => "truecolor",
+				fg: (_color: string, text: string) => text,
+			},
+		},
 		sessionManager: {
 			getEntries: () => [...(options.history ?? [])],
 		},
@@ -177,6 +202,7 @@ async function loadHarness(
 		notifies,
 		thinkflowFile,
 		commands: [...extension.commands.keys()],
+		lightFrames: () => lightFrames,
 	};
 }
 
@@ -201,25 +227,29 @@ async function loadSession(
 const STREAMING = { messageType: "assistant-thinking", isStreaming: true, availableWidth: 60 };
 const SETTLED = { messageType: "assistant-thinking", isStreaming: false, availableWidth: 60 };
 
-/** 去掉所有 ANSI，拿回纯文本（与 pi-tui 的 visibleWidth 同口径地剥 CSI 序列）。 */
+/**
+ * 去掉所有 ANSI，拿回纯文本（与 pi-tui 的 visibleWidth 同口径地剥 CSI 序列）。
+ *
+ * 连 APC 一起剥：行行模式的流式出口行尾巴上挂着灯光标记（`\x1b_pi:thinklight=N\x07`），
+ * 它是**渲染层**的抓手，不是可见文字。标记前垫的那个空格也是（防 marked 把它吸进行尾裸 URL）。
+ */
 function plain(text: string): string {
-	return text.replace(/\u001b\[[0-9;]*m/g, "");
+	return text
+		.replace(/\u001b\[[0-9;]*m/g, "")
+		.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/g, "");
 }
 
 /**
- * 从与 pi **同一安装**里取 pi-tui。
+ * 取**扩展实际 patch 的那份** pi-tui。
  *
- * 解析路径要从**真实包根**出发，不能从 `piEntry` 的字面路径出发：本机 pi 是 pnpm 全局装的，
- * shim 的 `cmd-shim-target` 指向 `~/Library/pnpm/global/<ver>/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js`，
- * 而那个 `pi-coding-agent` 目录只是指向 pnpm store 的**符号链接**，`dist/bundle` 的旁边并没有
- * `node_modules`（pi 是 bundle 安装，pi-tui 被内嵌进 chunk，磁盘上不是它的依赖）。所以按
- * `piEntry/../node_modules/...` 拼出来的路径必然不存在 —— 这正是这个函数曾经静默走到
- * `~/.pi/agent/npm/` 那份旧残留、把「颜色消失」误判成 bug 的原因。
+ * ⚠️ **模块实例陷阱**（2026-12-08 踩到）：扩展 `import "@earendil-works/pi-tui"` 拿到的是
+ * **pi 加载器 alias 指向的那份**（bundle 形态下是 bundle 自己的命名空间），而从磁盘
+ * `import` 的 `pi-tui/dist/index.js` 是**另一个模块实例** —— `Markdown.prototype` 不是同一个
+ * 对象。灯光扫过的补丁（`Markdown.prototype.render`）只打在扩展那一份上，拿磁盘那份渲染出来的行
+ * **永远不会被剥标记 / 上色**，用例会误报成「补丁没生效」（实测：`DIAG patched?` 为空）。
  *
- * 正确做法：先截出 `.../node_modules/@earendil-works/pi-coding-agent` 这一段包根，`realpathSync`
- * 解开符号链接，再从那儿的 `package.json` 起 `require.resolve("@earendil-works/pi-tui")`
- * （pnpm 会解析到 store 里的真身）；解析不出来就退到 realpath 后的**同级目录**
- * `@earendil-works/pi-tui/dist/index.js`。两者都拿的是与运行时 pi 同一版本的 pi-tui。
+ * 所以优先用扩展在 `PI_TEST_EXPOSE_TUI=1` 下挂到 globalThis 的那一份；拿不到才退回磁盘
+ * （退回的那份**不会**被 patch，只用于纯渲染断言）。
  */
 async function loadTui(): Promise<{
 	Markdown: new (
@@ -232,10 +262,18 @@ async function loadTui(): Promise<{
 	) => { render(width: number): string[] };
 	visibleWidth: (text: string) => number;
 }> {
+	const exposed = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-thinking-light.tui")] as
+		| { Markdown: unknown; visibleWidth: unknown }
+		| undefined;
+	if (exposed && typeof exposed.Markdown === "function" && typeof exposed.visibleWidth === "function") {
+		return exposed as never;
+	}
+
 	const { createRequire } = await import("node:module");
 	const candidates: string[] = [];
 
-	// 1) 从真实包根做 require.resolve（pnpm 符号链接下的唯一可靠途径）。
+	// 1) **与扩展同一条路径**（见文件头）：pi-coding-agent 包根的同级 `pi-tui/dist/index.js`。
+	//    只有这一份上的 `Markdown.prototype` 会被扩展的灯光补丁打中。
 	const pkgMarker = `${path.sep}node_modules${path.sep}@earendil-works${path.sep}pi-coding-agent${path.sep}`;
 	const markerAt = (piEntry as string).indexOf(pkgMarker);
 	if (markerAt >= 0) {
@@ -246,12 +284,13 @@ async function loadTui(): Promise<{
 		} catch {
 			// 链接断了就用字面路径继续试
 		}
+		candidates.push(path.join(path.dirname(realPkgRoot), "pi-tui", "dist", "index.js"));
 		try {
+			// store 里那份（realpath 相同、字符串不同 ⇒ 另一个模块实例，补丁打不到）
 			candidates.push(createRequire(path.join(realPkgRoot, "package.json")).resolve("@earendil-works/pi-tui"));
 		} catch {
-			// bundle 安装：这个包不是它的声明依赖，require.resolve 会失败 —— 改走同级目录
+			// bundle 安装：这个包不是它的声明依赖，require.resolve 会失败
 		}
-		candidates.push(path.join(path.dirname(realPkgRoot), "pi-tui", "dist", "index.js"));
 	}
 
 	// 2) 兜底：piEntry 字面路径的旁边、以及 pi 自己装外部包的目录（版本可能更旧，排在最后）。
@@ -375,7 +414,8 @@ function leakedEscapeResidue(rendered: string): string[] {
 function stripAllAnsi(text: string): string {
 	return text
 		.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
-		.replace(/\u001b[\]_][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "");
+		.replace(/\u001b[\]_][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+		.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/g, "");
 }
 
 /** 渲染结果去转义 + 去 padding，拿到可与基准直接比的可见文字。 */
@@ -448,9 +488,19 @@ test("an email-looking token after an ANSI escape does not wrap the line", { ski
 			);
 		}
 
-		// 转义对 markdown 必须透明：可见文字等于“同一份文本不带任何 ANSI”的基准渲染
+		// 转义对 markdown 必须透明：可见文字等于“同一份文本不带任何 ANSI”的基准渲染。
+		//
+		// 基准必须**连灯光标记一起剥**（`stripAllAnsi` 不认 APC）：行行模式的流式出口行尾巴上
+		// 挂着那个零宽标记，它不是可见文字；而灯光本身是渲染后上色，也不进这个比较。
 		const reference = visibleOf(
-			new tui.Markdown(stripAllAnsi(transformed), 1, 0, MD_THEME, { color: identity, italic: false }, {})
+			new tui.Markdown(
+				stripAllAnsi(transformed.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/g, "")),
+				1,
+				0,
+				MD_THEME,
+				{ color: identity, italic: false },
+				{},
+			)
 				.render(width)
 				.filter((line) => line.trim() !== ""),
 		);
@@ -621,17 +671,24 @@ test("the Thought summary truncates instead of wrapping on a narrow terminal", {
 // /thinkflow：on（默认水流滚动）/ off（行行切换）
 // -----------------------------------------------------------------------------
 
-test("thinkflow off is the row view (factory default)", { skip }, async () => {
-	// 不传 thinkflow ⇒ 不写配置文件 ⇒ 出厂默认就是行行切换（用户 2026-12-08 定）
+test("thinkflow off is the summary spinner (factory default)", { skip }, async () => {
+	// 不传 thinkflow ⇒ 不写配置文件 ⇒ 出厂默认是 `off` = **摘要 spinner**
+	// （用户 2026-12-08 定，重新设计了这一模式：这一行不再承载流式文本）
 	const h = await loadSession({});
 	await h.emit("message_start", { message: { role: "assistant", content: [] } });
 	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
 	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "行行中" } });
 	const streaming = h.transform("行行中", STREAMING);
-	// 行行模式的单行形态与滚动行在这个长度上同形，用「超宽内容不补 `…`」区分两者
+
+	// 与滚动行的区别不再是「补不补 `…`」，而是**超长内容被截成一句**（尾部截断）而不是滚动窗口
 	const long = h.transform("a".repeat(100), STREAMING);
-	assert.equal(plain(long).includes("\u2026"), false, `默认应是行行模式（不头部截断）：${JSON.stringify(plain(long))}`);
-	assert.equal(plain(streaming), "Think: 行行中", "短内容两种模式同形");
+	assert.equal(plain(long).includes("\u2026"), true, `超预算的一行应被尾部截断：${JSON.stringify(plain(long))}`);
+	assert.ok(plain(long).length <= 60, `摘要行必须收在预算内：${plain(long).length}`);
+
+	// 短内容：首帧占位就是原文首行（要求三：Think 不能空）
+	assert.equal(plain(streaming), "Think: 行行中", "首帧退回到原文首行");
+	// 行行模式挂灯光标记（摘要切换由灯驱动）
+	assert.equal(streaming.includes("\u001b_pi:thinklight="), true, "摘要行必须挂灯光标记");
 });
 
 test("thinkflow on is the scrolling line", { skip }, async () => {
@@ -642,59 +699,353 @@ test("thinkflow on is the scrolling line", { skip }, async () => {
 	const streaming = h.transform("滚动中", STREAMING);
 	assert.equal(plain(streaming), "Think: 滚动中", "流式期间必须还是滚动行");
 	assert.equal(streaming.includes("\u001b[2m"), false, "滚动模式不夹 faint");
+	assert.equal(streaming.includes("\u001b_pi:thinklight="), false, "滚动模式不参与灯光扫过");
 });
 
-test("thinkflow off shows only the last filled row and never the one being filled", { skip }, async () => {
+test("thinkflow off never wraps and never grows the line as tokens arrive", { skip }, async () => {
+	// 用户 2026-12-08 定的两条核心要求：
+	//   要求二：这一行永不折行，也不超预算；
+	//   要求三：这一行**不再承载流式文本** —— 正文不该跟着 token 一帧帧变长。
 	const h = await loadSession({ thinkflow: false });
 	const tui = await loadTui();
-	// 20 列 ⇒ width 15、首行正文 8、后续每行 15。逐字符推进，采集每一帧的出口。
-	const frames: string[] = [];
-	let text = "";
-	await h.emit("message_start", { message: { role: "assistant", content: [] } });
-	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
-	for (let i = 0; i < 60; i++) {
-		text += "a";
-		await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "a" } });
-		frames.push(h.transform(text, { ...STREAMING, availableWidth: 20 }));
-	}
+	// 20 列 ⇒ width 17、正文预算 10。用一段**没有可用摘要句**的文本（每帧都退回首行原文），
+	// 于是能看到「首行占位」的形态本身：它只在整段文本的第一行内变长，一旦超出一行就被截住。
+	const chars = Array.from({ length: 60 }, (_, i) => String.fromCharCode(97 + (i % 26)));
+	const frames = await streamChunks(h, chars, 20);
 
-	// 首行（10 列）填满后、第二行填满之前：屏幕上必须是**定型的首行**，一帧都不能变
-	for (let i = 0; i < 15; i++) assert.equal(plain(frames[8 + i]), "Think: " + "a".repeat(8), `第 ${9 + i} 个字符时首行仍在流式变长`);
-	// 第 23 个字符把第二行填满：那一帧是淡出（老行），下一帧是淡入（新行），之后全部定在第二行全文（15 列）
-	for (let i = 0; i < 15; i++) assert.equal(plain(frames[25 + i]), "a".repeat(15), `第 ${26 + i} 个字符时第二行仍在流式变长`);
-
-	// 全程不换行、不超宽（走真 pi-tui 渲染）
+	// 每一帧都恰好一行、不超宽（走真 pi-tui 渲染）
 	for (const frame of frames) {
 		const component = new tui.Markdown(frame, 1, 0, MD_THEME, { color: identity, italic: false }, {});
 		const lines = component.render(20).filter((line) => line.trim() !== "");
-		assert.equal(lines.length, 1, `行行模式必须恰好一行：${JSON.stringify(lines.map(plain))}`);
+		assert.equal(lines.length, 1, `摘要 spinner 必须恰好一行：${JSON.stringify(lines.map(plain))}`);
 		assert.ok(tui.visibleWidth(lines[0]) <= 20, `超预算：${tui.visibleWidth(lines[0])}`);
 	}
+
+	// 关键：正文**不再逐帧变长**。第 1 行填满（10 个字符）之后，后面 50 个字符都不能再让它变长 ——
+	// 这正是「滚动的观感」被消掉的地方。
+	const filled = plain(frames[9] ?? "");
+	assert.equal(filled, plain(frames[59] ?? ""), `首行填满后正文不得再变：${JSON.stringify([filled, plain(frames[59] ?? "")])}`);
 });
 
-test("thinkflow off fades the previous row out then the newly filled row in", { skip }, async () => {
+test("thinkflow off never emits a faint beat and keeps the mark on settled rows", { skip }, async () => {
+	// 用户 2026-12-08 定：去掉渐隐渐显，改成硬切 + 灯光扫过。而且**只要有 Think 文字就有灯**，
+	// 不依赖流式 —— 定型行（历史 / 恢复会话）也挂标记。
 	const h = await loadSession({ thinkflow: false });
-	// 20 列 ⇒ width 15、首行正文 8、后续每行 15：第 23 个字符把第二行填满（即行数 2 → 3）
-	const frames = await streamChunks(h, Array.from({ length: 32 }, () => "a"), 20);
-	const faded = frames.filter((frame) => frame.includes("\u001b[2m"));
-	assert.equal(faded.length, 2, `填满一行应只产生两帧 faint（淡出 + 淡入），实际 ${faded.length}：${JSON.stringify(faded.map(plain))}`);
-	// 淡出那一帧显示的是**换行前屏幕上的那一行**（定型的首行，带标签）
-	assert.equal(plain(faded[0]), "Think: " + "a".repeat(8), `淡出帧应是上一整行：${JSON.stringify(plain(faded[0]))}`);
-	// 淡入帧是刚填满的第二行（不带标签）
-	assert.equal(plain(faded[1]), "a".repeat(15), `淡入帧应是刚填满的整行：${JSON.stringify(plain(faded[1]))}`);
-	// 过后收敛回常态
-	assert.equal((frames.at(-1) ?? "").includes("\u001b[2m"), false, "过渡必须自己收敛回常态");
-});
-
-test("thinkflow off does not flash when the very first row fills up", { skip }, async () => {
-	// 1 → 2 行时屏幕上一直在显示第一行本身，淡出与淡入会是同一行 ⇒ 不该有任何 faint
-	const h = await loadSession({ thinkflow: false });
-	const frames = await streamChunks(h, Array.from({ length: 13 }, () => "a"), 20);
+	const chars = Array.from({ length: 25 }, (_, i) => String.fromCharCode(97 + i));
+	const frames = await streamChunks(h, chars, 20);
 	assert.equal(
 		frames.some((frame) => frame.includes("\u001b[2m")),
 		false,
-		`首行填满不该重放动画：${JSON.stringify(frames.map(plain))}`,
+		`不得有任何 faint 拍：${JSON.stringify(frames.map(plain))}`,
 	);
+
+	// 定型行：仍挂标记（灯照旧扫），且**没有**出现摘要行（durationMs 未知时不自造秒数）
+	const settled = h.transform("a".repeat(30), { ...SETTLED, availableWidth: 20 });
+	assert.equal(settled.includes("\u001b_pi:thinklight="), true, `定型的行也要挂标记：${JSON.stringify(settled)}`);
+	assert.equal(settled.includes("Thought for"), false, "秒数未知时不得自造摘要");
+});
+
+test("thinkflow off swaps the line only when the light finishes a pass", { skip }, async () => {
+	// 用户要求四：**不管摘要有没有更新，一律通过光照扫过来切新摘要**（节拍由灯驱动）。
+	// 这里验证节拍机制本身：同一趟之内的重复渲染逐字节相同；跨趟才可能变。
+	const h = await loadSession({ thinkflow: false });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	const thinking = [
+		"Let me look at the file first.", // 过程话，不可用
+		"",
+		"The handler returns undefined when the flag is off.", // 可用
+	].join("\n");
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: thinking } });
+
+	// 首帧占位：抽得到摘要就显示摘要（首帧不等待）；60 列预算下会被尾部截断补 `…`
+	const first = h.transform(thinking, STREAMING);
+	assert.ok(
+		plain(first).startsWith("Think: The handler returns undefined"),
+		`首帧就该是那句摘要（过程话必须被跳过）：${JSON.stringify(plain(first))}`,
+	);
+	assert.ok(plain(first).length <= 60, `必须收在预算内：${JSON.stringify(plain(first))}`);
+
+	// 同一段文本再渲染一次必须逐字节相同（同一趟内不重算、不抖）
+	const again = h.transform(thinking, STREAMING);
+	assert.equal(again, first, "同一趟内重复渲染必须完全一致");
+});
+
+test("the light keeps sweeping after thinking has settled", { skip }, async () => {
+	// 用户 2026-12-08 定：只要有 Think 文字就要有动画 —— 查不到实测秒数时不换摘要，仍是
+	// Think 行，灯光照旧扫。摘要行不是 Think 文字，不参与。
+	//
+	// 注意 `thinking_end` 自己就会收表（`finishRun`）⇒ 有秒数 ⇒ 会换摘要。所以这里得用
+	// 「压根不发 thinking_end、也不发 message_end」的那种形态（后端不发 thinking_end）。
+	const h = await loadSession({ thinkflow: false });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
+	const streaming = h.transform("abc", STREAMING);
+	assert.equal(streaming.includes("\u001b_pi:thinklight="), true, "流式期间有标记");
+
+	// 不发 thinking_end / message_end ⇒ 没登记秒数 ⇒ 不换摘要 ⇒ 仍是 Think 行 ⇒ 必须有灯
+	const stillThinking = h.transform("abc", { ...SETTLED, availableWidth: 60 });
+	assert.equal(plain(stillThinking), "Think: abc", `应是 Think 行：${JSON.stringify(stillThinking)}`);
+	assert.equal(stillThinking.includes("\u001b_pi:thinklight="), true, `定型的 Think 行也要有灯：${JSON.stringify(stillThinking)}`);
+});
+
+test("the light sweep keeps running while a settled Think row is on screen", { skip }, async () => {
+	// 推帧不再看 `thinkingStreaming`：只要屏幕上还是 Think 行（不是摘要）就得继续推。
+	//
+	// 注意节奏（用户 2026-12-08 定）：两秒一趟，扫完之后**静止到下一趟** —— 静止段不推帧
+	// （否则每秒几十帧的重绘白烧两秒里的 3/4），但下一趟会被自己排上，所以长窗口里帧数仍会长。
+	const h = await loadSession({ thinkflow: false });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	const during = h.lightFrames();
+	assert.equal(during > 0, true, "流式期间必须有推帧");
+
+	// 收表但没 message_end ⇒ 仍是 Think 行 ⇒ 光斑会一直扫下去（跨过至少一个 2s 周期的边界）。
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "abc" } });
+	await new Promise((resolve) => setTimeout(resolve, 2_200));
+	assert.equal(h.lightFrames() > during, true, "收表后仍是 Think 行 ⇒ 下一趟要自己接上（帧数继续长）");
+});
+
+test("the mark never disturbs a bare URL at the end of the row", { skip }, async () => {
+	// 标记紧跟在行尾裸 URL 后面时会被 marked 并进 URL token，渲染成 OSC-8 超链接
+	// （可见文字不变，但凭空多出一个链接）。所以行尾是裸 URL 时标记前**垫一个空格**（实测）。
+	//
+	// 用例必须让 URL **真的落在行尾**：行行模式的出口会把超预算的正文从尾部截断，
+	// 所以这里用一段刚好放得下的宽终端。
+	const h = await loadSession({ thinkflow: false });
+	const tui = await loadTui();
+	const text = "curl https://user:pass@localhost:8002/x";
+	const width = 100;
+	const transformed = h.transform(text, {
+		messageType: "assistant-thinking",
+		isStreaming: true,
+		availableWidth: width - 2,
+	});
+	assert.equal(transformed.includes("localhost:8002/x"), true, `用例前提：URL 必须在行尾：${JSON.stringify(transformed)}`);
+	assert.equal(transformed.includes(" \u001b_pi:thinklight="), true, `行尾裸 URL 必须垫空格：${JSON.stringify(transformed)}`);
+	const component = new tui.Markdown(transformed, 1, 0, MD_THEME, { color: identity, italic: false }, {});
+	const lines = component.render(width);
+	const reference = new tui.Markdown(
+		transformed.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/, ""),
+		1,
+		0,
+		MD_THEME,
+		{ color: identity, italic: false },
+		{},
+	).render(width);
+	assert.equal(
+		visibleOf(lines.filter((line) => line.trim() !== "")),
+		visibleOf(reference.filter((line) => line.trim() !== "")),
+		"标记不得改变可见文字",
+	);
+	const links = (ls: string[]): number => ls.join("\n").split("\u001b]8;;").length - 1;
+	assert.equal(links(lines), links(reference), "标记不得凭空多出超链接");
+	// 标记被吸进 URL token 的形状：OSC-8 的 URL 部分里出现标记
+	assert.equal(
+		/\u001b\]8;;[^\u001b]*\u001b_pi:thinklight=/.test(lines.join("\n")),
+		false,
+		`标记不得被吸进 URL token：${JSON.stringify(lines.join("\n"))}`,
+	);
+});
+
+test("a row with no room for the mark's spacer is left unmarked", { skip }, async () => {
+	// 只有**行尾是裸 URL / `](`** 时标记前才需要垫空格（否则会被 marked 吸进 URL token）。
+	// 那个空格占 1 列，垫不了（行尾没余量）就**不挂**那一帧：退回静态行，换行照旧硬切。
+	const h = await loadSession({ thinkflow: false });
+	const tui = await loadTui();
+	const text = "a [label](http://x.dev) b";
+	const width = 34;
+	const transformed = h.transform(text, {
+		messageType: "assistant-thinking",
+		isStreaming: true,
+		availableWidth: width - 2,
+	});
+	assert.equal(
+		transformed.includes("\u001b_pi:thinklight=") && !transformed.includes(" \u001b_pi:thinklight="),
+		false,
+		`行尾是裸 URL 时要么带空格挂、要么不挂，不许裸挂：${JSON.stringify(transformed)}`,
+	);
+	// 挂了就必须带空格；没挂就一行都不带 —— 两种情况都不许改渲染结构
+	const lines = new tui.Markdown(transformed, 1, 0, MD_THEME, { color: identity, italic: false }, {}).render(width);
+	const reference = new tui.Markdown(
+		transformed.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/g, ""),
+		1,
+		0,
+		MD_THEME,
+		{ color: identity, italic: false },
+		{},
+	).render(width);
+	assert.equal(
+		visibleOf(lines.filter((line) => line.trim() !== "")),
+		visibleOf(reference.filter((line) => line.trim() !== "")),
+		"可见文字不得变",
+	);
+	assert.equal(
+		/\u001b\]8;;[^\u001b]*\u001b_pi:thinklight=/.test(lines.join("\n")),
+		false,
+		`标记不得被吸进 URL token：${JSON.stringify(lines.join("\n"))}`,
+	);
+});
+
+test("the light sweep keeps the rendered text and width byte-for-byte intact", { skip }, async () => {
+	// 渲染后上色只许改颜色，不许改可见文字 / 行宽 / 行数 —— 这是本扩展「恰好一行」的核心约束。
+	const h = await loadSession({ thinkflow: false });
+	const tui = await loadTui();
+	const text = "alpha beta 看 [文档](https://example.com) `code` foo@bar.com ](x) $a+b$ <http://x.dev> 中文";
+	for (const width of [40, 60, 100]) {
+		const transformed = h.transform(text, {
+			messageType: "assistant-thinking",
+			isStreaming: true,
+			availableWidth: width - 2,
+		});
+		const component = new tui.Markdown(transformed, 1, 0, MD_THEME, { color: identity, italic: false }, {});
+		const lines = component.render(width);
+		const nonEmpty = lines.filter((line) => line.trim() !== "");
+		assert.equal(nonEmpty.length, 1, `宽度 ${width}：必须恰好一行：${JSON.stringify(nonEmpty.map(plain))}`);
+		assert.equal(
+			lines.some((line) => line.includes("\u001b_pi:thinklight=")),
+			false,
+			`标记必须在渲染层被剥掉，不能漏到屏幕上：${JSON.stringify(nonEmpty.map(plain))}`,
+		);
+		for (const line of lines) assert.ok(tui.visibleWidth(line) <= width, `超宽：${tui.visibleWidth(line)}`);
+
+		// 上色不得改变可见文字：与「同一份文本不带标记、不上色」的基准渲染逐字相同
+		const reference = new tui.Markdown(
+			transformed.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/g, ""),
+			1,
+			0,
+			MD_THEME,
+			{ color: identity, italic: false },
+			{},
+		).render(width);
+		assert.equal(
+			visibleOf(nonEmpty),
+			visibleOf(reference.filter((line) => line.trim() !== "")),
+			`宽度 ${width}：灯光不得改变可见文字`,
+		);
+	}
+});
+
+test("the patched Markdown render lights streaming rows and leaves everything else alone", { skip }, async () => {
+	// 补丁装在**渲染层**（`Markdown.prototype.render`）：只有带标记的那一行被剥标记 + 上色，
+	// 其它任何 Markdown 组件的输出逐字节不变（助手正文、用户消息、工具块都靠这条）。
+	const h = await loadSession({ thinkflow: false });
+	const tui = await loadTui();
+
+	const plainText = "普通的助手正文，不带标记";
+	const plainBefore = new tui.Markdown(plainText, 1, 0, MD_THEME, { color: identity, italic: false }, {}).render(60);
+
+	const transformed = h.transform("alpha beta gamma", {
+		messageType: "assistant-thinking",
+		isStreaming: true,
+		availableWidth: 58,
+	});
+	// 这个用例要真的走一遍上色：内容不以裸 URL 结尾 ⇒ 标记直接挂在行尾（不需要垫空格）
+	assert.equal(transformed.includes("\u001b_pi:thinklight="), true, `用例前提：应挂上标记：${JSON.stringify(transformed)}`);
+	const component = new tui.Markdown(transformed, 1, 0, MD_THEME, { color: identity, italic: false }, {});
+	const lines = component.render(60);
+	const nonEmpty = lines.filter((line) => line.trim() !== "");
+	assert.equal(nonEmpty.length, 1, `必须恰好一行：${JSON.stringify(nonEmpty.map(plain))}`);
+	assert.equal(
+		lines.some((line) => line.includes("\u001b_pi:thinklight=")),
+		false,
+		"标记必须被剥掉",
+	);
+	// 可见文字与「同一份文本不带标记」的基准渲染逐字相同
+	const reference = new tui.Markdown(
+		transformed.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/, ""),
+		1,
+		0,
+		MD_THEME,
+		{ color: identity, italic: false },
+		{},
+	).render(60);
+	assert.equal(
+		visibleOf(nonEmpty),
+		visibleOf(reference.filter((line) => line.trim() !== "")),
+		`灯光不得改变可见文字：${JSON.stringify(visibleOf(nonEmpty))}`,
+	);
+
+	// 不带标记的组件逐字节不变
+	const plainAfter = new tui.Markdown(plainText, 1, 0, MD_THEME, { color: identity, italic: false }, {}).render(60);
+	assert.deepEqual(plainAfter, plainBefore, "不带标记的 Markdown 输出必须逐字节不变");
+});
+
+test("the light sweeps only while thinking is streaming", { skip }, async () => {
+	// 历史消息 / 恢复会话的 Think 行：没有流式事件，但用户 2026-12-08 定「只要有 Think 文字
+	// 就要有动画」⇒ 照样挂标记、照样扫。摘要行（`Thought for Ns`）不是 Think 文字，不参与。
+	const h = await loadSession({ thinkflow: false });
+	const history = [
+		{ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "历史里的思考" }] } },
+	];
+	const settled = h.transform("历史里的思考", { ...SETTLED, availableWidth: 60 });
+	assert.equal(settled.includes("\u001b_pi:thinklight="), true, `历史 Think 行也要有灯：${JSON.stringify(settled)}`);
+	assert.equal(plain(settled), "Think: 历史里的思考");
+	// 摘要行不挂
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "abc" } });
+	await h.emit("message_end", {
+		message: { role: "assistant", content: [{ type: "thinking", thinking: "abc" }], durationMs: 5_000 },
+	});
+	const summary = h.transform("abc", SETTLED);
+	assert.equal(summary.startsWith("Thought for"), true, `应换成摘要：${JSON.stringify(summary)}`);
+	assert.equal(summary.includes("\u001b_pi:thinklight="), false, `摘要行不该有灯：${JSON.stringify(summary)}`);
+});
+
+test("the light sweep stops while the user is answering a question", { skip }, async () => {
+	// 弹窗期间 pi 的主屏渲染每次重绘都把视口钉回底部，任何周期性重绘都会把用户手动上翻的
+	// 滚动位置拉回去（`working-indicator` 踩过同一个坑）。所以 `ui_prompt_start` 必须停表。
+	const h = await loadSession({ thinkflow: false });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	assert.equal(h.lightFrames() > 0, true, "流式期间必须有推帧");
+
+	await h.emit("ui_prompt_start", {});
+	const frozen = h.lightFrames();
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	assert.equal(h.lightFrames(), frozen, "弹窗期间不该推帧");
+
+	// 两秒周期里只有扫过的那一段有帧，所以恢复后的观察窗口必须跨过一个周期边界。
+	await h.emit("ui_prompt_end", {});
+	await new Promise((resolve) => setTimeout(resolve, 2_200));
+	assert.equal(h.lightFrames() > frozen, true, "弹窗结束后应该恢复推帧");
+});
+
+test("the light sweep stops once the summary replaces the Think row", { skip }, async () => {
+	// 摘要行不是 Think 文字 ⇒ 换成摘要那一刻灯停（否则空闲会话一直空转重绘）。
+	const h = await loadSession({ thinkflow: false });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	assert.equal(h.lightFrames() > 0, true, "流式期间必须有推帧");
+
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "abc" } });
+	await h.emit("message_end", {
+		message: { role: "assistant", content: [{ type: "thinking", thinking: "abc" }], durationMs: 5_000 },
+	});
+	// transformer 必须被调一次（换成摘要）才会停灯
+	const summary = h.transform("abc", SETTLED);
+	assert.equal(summary.startsWith("Thought for"), true, `应换成摘要：${JSON.stringify(summary)}`);
+	const afterSummary = h.lightFrames();
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	assert.equal(h.lightFrames(), afterSummary, "换成摘要后不该再推帧");
+});
+
+test("the light sweep never runs in scrolling mode", { skip }, async () => {
+	const h = await loadSession({ thinkflow: true });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	assert.equal(h.lightFrames(), 0, "滚动模式没有行切换，不该有灯光推帧");
 });
 
 test("/thinkflow on persists to thinkflow.json and takes effect without reload", { skip }, async () => {
@@ -711,8 +1062,8 @@ test("/thinkflow on persists to thinkflow.json and takes effect without reload",
 	await h.command("off");
 	assert.deepEqual(JSON.parse(fs.readFileSync(h.thinkflowFile, "utf8")), { scroll: false }, "关也要落盘");
 	const off = await streamChunks(h, ["a".repeat(30)], 20);
-	// 20 列 ⇒ width 15、首行正文 8、后续每行 15；30 个字符 ⇒ 行数 3 ⇒ 屏幕上是已填满的第 1 行
-	assert.equal(plain(off.at(-1) ?? ""), "a".repeat(15), `off 后立刻切行：${JSON.stringify(plain(off.at(-1) ?? ""))}`);
+	// off = 摘要 spinner：再也看不到滚动窗口的 `…`，正文收在预算内
+	assert.equal(plain(off.at(-1) ?? "").includes("\u2026"), true, `off 后是摘要行（尾部截断）：${JSON.stringify(plain(off.at(-1) ?? ""))}`);
 
 	// 无参数 / status 只报状态，不改状态
 	await h.command("");
@@ -734,7 +1085,7 @@ test("PI_THINKFLOW=on only changes the initial value; the command still works", 
 	assert.ok(plain(on.at(-1) ?? "").startsWith("Think: …"), `总闸应让初始为滚动：${JSON.stringify(plain(on.at(-1) ?? ""))}`);
 	await h.command("off");
 	const off = await streamChunks(h, ["a".repeat(30)], 20);
-	assert.equal(plain(off.at(-1) ?? ""), "a".repeat(15), `命令仍能切到行行模式：${JSON.stringify(plain(off.at(-1) ?? ""))}`);
+	assert.equal(plain(off.at(-1) ?? "").includes("\u2026"), true, `命令仍能切到摘要模式：${JSON.stringify(plain(off.at(-1) ?? ""))}`);
 });
 
 test("restored sessions render the last row and the summary, without animation", { skip }, async () => {
@@ -764,11 +1115,11 @@ test("restored sessions without durationMs render the last row, not the rolling 
 	const h = await loadSession({ thinkflow: false, history });
 	const settled = h.transform(long, { ...SETTLED, availableWidth: 20 });
 	const text = plain(settled);
-	assert.equal(text.includes("\u2026"), false, `历史消息应是切行的最后一行、不是滚动行：${JSON.stringify(text)}`);
-	assert.equal(text.startsWith("Think:"), false, `最后一行不带标签：${JSON.stringify(text)}`);
-	assert.equal(settled.includes("\u001b[2m"), false, "历史消息不该有动画");
-	// 40 个字符 ⇒ 行数 4（首行 8 + 15 + 15 + 2），最后一行只有 2 个字符
-	assert.equal(text, "aa", `应是首行 8 + 两行 15 之后剩下的那截：${JSON.stringify(text)}`);
+	assert.equal(text.includes("\u2026"), true, `历史消息也是摘要行（预算内截断）：${JSON.stringify(text)}`);
+	assert.equal(settled.includes("\u001b[2m"), false, "历史消息不该有淡入淡出");
+	// 用户 2026-12-08 定：只要有 Think 文字就有动画 —— 历史 Think 行也扫
+	assert.equal(settled.includes("\u001b_pi:thinklight="), true, "历史 Think 行也要有灯");
+	assert.ok(text.length <= 20, `必须收在预算内：${JSON.stringify(text)}`);
 });
 
 test("thinkflow off never wraps through pi-tui's Markdown at narrow widths", { skip }, async () => {

@@ -1754,6 +1754,7 @@ export default function (pi: ExtensionAPI) {
 		constrainedSampling: base.constrainedSampling,
 		executionMode: base.executionMode,
 		prepareArguments: base.prepareArguments,
+		outputSchema: base.outputSchema,
 		// `renderShell: "self"` 是为了让“流式接命令字符时屏幕上一行都不出”成为可能。
 		// 默认 shell 下 ToolExecutionComponent 构造里常驻一个 `Spacer(1)`，而 render() 走
 		// `super.render(width)`（Container）会把所有子组件都画出来 —— 所以即使 renderCall

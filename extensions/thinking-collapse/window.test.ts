@@ -13,10 +13,9 @@ import { describe, it } from "node:test";
 
 import {
 	ELLIPSIS,
-	FAINT_OFF,
-	FAINT_ON,
 	HEADER_LABEL,
 	ITALIC_OFF,
+	ITALIC_ON,
 	RIGHT_INSET,
 	buildThinkingRowView,
 	buildThinkingWindow,
@@ -340,10 +339,10 @@ describe("buildThinkingWindow", () => {
 
 	it("does not pad a short last paragraph up to a full line", () => {
 		// 短 thinking 不回填：行尾就是最新内容本身，不会把被顶出去的开头拉回来拼满
-		// 全 CJK：宽度 40 扣掉右侧留白 5 列 = 35，正文预算 28 列
-		//   = `…`(1) + 11 个「中」(22) + 段落逗号 `，`(2) + `短`(2) = 27（第 12 个「中」要 2 列，只剩 1 列放不下）
+		// 全 CJK：宽度 40 扣掉右侧留白 3 列 = 37，正文预算 30 列
+		//   = `…`(1) + 12 个「中」(24) + 段落逗号 `，`(2) + `短`(2) = 29（第 13 个「中」要 2 列，只剩 1 列放不下）
 		const line = render("中".repeat(60) + "\n\n短", 40);
-		assert.equal(line, `${FIRST_PREFIX}${ELLIPSIS}${"中".repeat(11)}，短`);
+		assert.equal(line, `${FIRST_PREFIX}${ELLIPSIS}${"中".repeat(12)}，短`);
 		assert.ok(line.endsWith("短"), `行尾必须是最新内容：${JSON.stringify(line)}`);
 	});
 
@@ -427,9 +426,9 @@ describe("buildThinkingWindow", () => {
 
 	it("keeps the content budget narrower by the label width", () => {
 		const text = "abcdefghij";
-		// 标签 `Think: ` = 7 列；宽度 14 扣留白 5 列 → 9 列（刚好放得下标签 + `…` + 1 列）
+		// 标签 `Think: ` = 7 列；宽度 12 扣留白 3 列 → 9 列（刚好放得下标签 + `…` + 1 列）
 		// → 正文预算 2 → `…` + 1 个字符
-		assert.equal(render(text, 14), `${FIRST_PREFIX}…j`);
+		assert.equal(render(text, 12), `${FIRST_PREFIX}…j`);
 	});
 
 	it("drops the label instead of overflowing when the terminal is too narrow for it", () => {
@@ -447,10 +446,10 @@ describe("buildThinkingWindow", () => {
 });
 
 /**
- * 右侧留白（用户 2026-10-27 定为 3 列，2026-12-08 改为 5 列）：滚动行**不顶格**到右边界，
- * 可见长度收窄到「顶格 − RIGHT_INSET 列」；屏幕上再加上 Markdown 组件自身的右内边距。
+ * 右侧留白（用户 2026-10-27 定为 3 列，2026-12-08 短暂改成 5 列后当天改回 3 列）：行**不顶格**到
+ * 右边界，可见长度收窄到「顶格 − RIGHT_INSET 列」；屏幕上再加上 Markdown 组件自身的右内边距。
  *
- * 留白只在放得下的时候扣：扣完 5 列还必须留得下「`Think: ` 标签 + `…` + 至少 1 列正文」，
+ * 留白只在放得下的时候扣：扣完 3 列还必须留得下「`Think: ` 标签 + `…` + 至少 1 列正文」，
  * 否则宁可顶格 —— 窄终端上为了留白把标签挤掉是本末倒置。
  */
 describe("buildThinkingWindow right inset", () => {
@@ -461,7 +460,7 @@ describe("buildThinkingWindow right inset", () => {
 	});
 
 	it("clips the head RIGHT_INSET columns earlier than it used to", () => {
-		// 34 列正文：不扣留白时预算 35 列 ⇒ 全显示无 `…`；扣了留白预算 30 列 ⇒ 必须头部截断。
+		// 34 列正文：不扣留白时预算 37 列 ⇒ 全显示无 `…`；扣了留白预算 30 列 ⇒ 必须头部截断。
 		// 这条用例正是「留白真的生效了」的判别器（宽度断言在两种实现下都成立）。
 		const line = render("a".repeat(34), 40);
 		assert.ok(line.startsWith(FIRST_PREFIX + ELLIPSIS), `应提前头部截断：${JSON.stringify(line)}`);
@@ -476,17 +475,17 @@ describe("buildThinkingWindow right inset", () => {
 	});
 
 	it("gives the inset up rather than dropping the Think: label", () => {
-		// 宽度 11：扣 5 列只剩 6，装不下「标签 7 + `…` 1 + 正文 1」⇒ 不扣留白，标签保住。
+		// 宽度 11：扣 3 列只剩 8，装不下「标签 7 + `…` 1 + 正文 1」⇒ 不扣留白，标签保住。
 		// 宽度 8 连标签都放不下 ⇒ 整条正文占满（这两格宽度下留白前的行为逐字不变）。
 		assert.equal(render("abcdefghij", 11), `${FIRST_PREFIX}${ELLIPSIS}hij`);
 		assert.equal(render("abcdefghij", 8), `${ELLIPSIS}defghij`);
 	});
 
 	it("applies the inset from the first width that can still hold the label", () => {
-		// 宽度 14：扣 5 列剩 9 = 标签 7 + `…` 1 + 正文 1，刚好够 ⇒ 留白生效、标签仍在
-		const line = render("abcdefghij", 14);
+		// 宽度 12：扣 3 列剩 9 = 标签 7 + `…` 1 + 正文 1，刚好够 ⇒ 留白生效、标签仍在
+		const line = render("abcdefghij", 12);
 		assert.ok(line.startsWith(FIRST_PREFIX), `标签应保住：${JSON.stringify(line)}`);
-		assert.ok(widthOf(line) <= 14 - RIGHT_INSET, `留白应生效：${JSON.stringify(line)}`);
+		assert.ok(widthOf(line) <= 12 - RIGHT_INSET, `留白应生效：${JSON.stringify(line)}`);
 	});
 });
 
@@ -495,6 +494,7 @@ describe("buildThinkingWindow right inset", () => {
  *
  * 与滚动模式共用同一套预算（`rowBudget` 就是 `buildThinkingWindow` 里那三行的搬运），
  * 所以右侧 `RIGHT_INSET` 列留白、`Think: ` 标签、宽终端顶格退让的规则在两种模式下**逐格相同**。
+ * 行行模式的**每一行**都带 `Think: ` 标签（用户 2026-12-08 定），所以每行正文预算都是 `contentWidth`。
  */
 describe("rowBudget", () => {
 	it("mirrors the rolling-line budget: right inset, label, content width", () => {
@@ -506,11 +506,11 @@ describe("rowBudget", () => {
 	});
 
 	it("drops the right inset before it drops the label", () => {
-		// 14 - 5 = 9 ≥ 「标签 7 + `…` 1 + 正文 1」⇒ 留白生效、标签保住
-		const roomy = rowBudget(14, widthOf);
-		assert.equal(roomy.width, 14 - RIGHT_INSET);
+		// 12 - 3 = 9 ≥ 「标签 7 + `…` 1 + 正文 1」⇒ 留白生效、标签保住
+		const roomy = rowBudget(12, widthOf);
+		assert.equal(roomy.width, 12 - RIGHT_INSET);
 		assert.equal(roomy.label, HEADER_LABEL);
-		// 11 - 5 = 6 < 9 ⇒ 不扣留白，宁可顶格也要保住标签
+		// 11 - 3 = 8 < 9 ⇒ 不扣留白，宁可顶格也要保住标签
 		const tight = rowBudget(11, widthOf);
 		assert.equal(tight.width, 11);
 		assert.equal(tight.label, HEADER_LABEL);
@@ -533,30 +533,29 @@ function totalWidth(rows: readonly string[]): number {
 }
 
 describe("splitThinkingRows", () => {
-	it("takes the label out of the first row only, then uses the full width", () => {
-		// 80 列 ⇒ width 75、首行正文 68、后续行 75
+	it("leaves the same label room on every row", () => {
+		// 80 列 ⇒ width 77、每行正文 70（每一行出口都会补 `Think: ` 前缀）
 		const budget = rowBudget(80, widthOf);
-		const rows = splitThinkingRows("a".repeat(68 + 75 + 3), budget, widthOf);
+		const rows = splitThinkingRows("a".repeat(70 + 70 + 3), budget, widthOf);
 		assert.deepEqual(
 			rows.map((row) => row.length),
-			[68, 75, 3],
-			`首行吃满 contentWidth，后续每行吃满 width：${JSON.stringify(rows.map((row) => row.length))}`,
+			[70, 70, 3],
+			`每行都吃满 contentWidth：${JSON.stringify(rows.map((row) => row.length))}`,
 		);
 	});
 
 	it("keeps a wide character whole at the row boundary", () => {
 		const budget = rowBudget(20, widthOf);
-		// contentWidth 8 列 = 4 个汉字；第 5 个必须整字进第二行
+		// contentWidth 10 列 = 5 个汉字；第 6 个必须整字进第二行
 		const rows = splitThinkingRows("一二三四五六七", budget, widthOf);
-		assert.deepEqual(rows, ["一二三四", "五六七"]);
-		for (const row of rows) assert.ok(widthOf(row) <= budget.width, `超宽：${row}`);
+		assert.deepEqual(rows, ["一二三四五", "六七"]);
+		for (const row of rows) assert.ok(widthOf(row) <= budget.contentWidth, `超宽：${row}`);
 	});
 
-	it("never exceeds the first-row budget with the label, nor the later-row budget", () => {
+	it("never exceeds the per-row content budget", () => {
 		const budget = rowBudget(20, widthOf);
 		const rows = splitThinkingRows("中".repeat(40), budget, widthOf);
-		assert.ok(widthOf(rows[0]) <= budget.contentWidth, `首行超预算：${widthOf(rows[0])}`);
-		for (const row of rows.slice(1)) assert.ok(widthOf(row) <= budget.width, `后续行超预算：${widthOf(row)}`);
+		for (const row of rows) assert.ok(widthOf(row) <= budget.contentWidth, `超预算：${widthOf(row)}`);
 	});
 
 	it("returns one row when everything fits, and none for empty text", () => {
@@ -587,19 +586,20 @@ describe("splitThinkingRows", () => {
  * `/thinkflow off` 的出口：取当前那一行、清落单反引号、转义 markdown 钩子、兜底截断，再按需夹 faint。
  */
 describe("buildThinkingRowView", () => {
-	it("renders only the current row, with the label on the first one", () => {
+	it("renders only the current row, labelled on every row", () => {
 		assert.deepEqual(buildThinkingRowView("abc", 80, widthOf, false), { line: HEADER_LABEL + "abc", rows: 1 });
 
-		// 20 列 ⇒ width 15、首行正文 8、后续每行 15 ⇒ 100 个 a：8 + 15×6 = 98，剩 2 个在最后一行
+		// 20 列 ⇒ width 17、每行正文 10 ⇒ 100 个 a 正好 10 行，最后一行也是满的
 		const many = buildThinkingRowView("a".repeat(100), 20, widthOf, false);
-		assert.equal(many.rows, 8);
-		assert.equal(many.line, "a".repeat(2), `应只剩最后一行：${many.line}`);
+		assert.equal(many.rows, 10);
+		assert.equal(many.line, HEADER_LABEL + "a".repeat(10), `最后一行也带前缀：${many.line}`);
 	});
 
-	it("can render an earlier row (the fade-out beat)", () => {
-		const text = "a".repeat(100);
-		assert.equal(buildThinkingRowView(text, 20, widthOf, false, { index: 0 }).line, HEADER_LABEL + "a".repeat(8));
-		assert.equal(buildThinkingRowView(text, 20, widthOf, false, { index: 1 }).line, "a".repeat(15));
+	it("can render an earlier row (the fade-out beat), also labelled", () => {
+		const text = "a".repeat(10) + "b".repeat(10) + "ccccc";
+		assert.equal(buildThinkingRowView(text, 20, widthOf, false, { index: 0 }).line, HEADER_LABEL + "a".repeat(10));
+		assert.equal(buildThinkingRowView(text, 20, widthOf, false, { index: 1 }).line, HEADER_LABEL + "b".repeat(10));
+		assert.equal(buildThinkingRowView(text, 20, widthOf, false, { index: 2 }).line, HEADER_LABEL + "ccccc");
 	});
 
 	it("clamps an out-of-range index instead of returning an empty line", () => {
@@ -608,15 +608,18 @@ describe("buildThinkingRowView", () => {
 		assert.equal(buildThinkingRowView(text, 80, widthOf, false, { index: -3 }).line, HEADER_LABEL + "abcdef");
 	});
 
-	it("wraps the line in faint escapes only when asked, and keeps the text identical", () => {
+	it("never wraps the row in faint or any transition escape", () => {
+		// 用户 2026-12-08 定：行行模式**去掉**淡出 / 淡入两拍过渡，改成硬切 + 灯光扫过。
+		// 灯光是**渲染后**上色（见 `light.ts`），所以出口行里一字节的过渡转义都不该有。
 		const plainLine = buildThinkingRowView("abc", 80, widthOf, true).line;
-		const faint = buildThinkingRowView("abc", 80, widthOf, true, { faint: true }).line;
-		assert.equal(faint, FAINT_ON + plainLine + FAINT_OFF);
-		assert.equal(plainLine.includes(FAINT_ON), false);
+		const previous = buildThinkingRowView("abc", 80, widthOf, true, { index: 0 }).line;
+		assert.equal(plainLine, `${ITALIC_OFF}${HEADER_LABEL}${ITALIC_ON}abc`);
+		assert.equal(previous, plainLine, "不再有淡出 / 淡入相位：选哪一行都只拼标签 + 正文");
+		assert.equal(/[\u001b]\[(?!23m|3m)/.test(plainLine), false, `出口行只许有斜体开关：${JSON.stringify(plainLine)}`);
 	});
 
 	it("emits no escapes at all when ansi is off", () => {
-		const out = buildThinkingRowView("abc", 80, widthOf, false, { faint: true });
+		const out = buildThinkingRowView("abc", 80, widthOf, false);
 		assert.equal(out.line.includes("\u001b"), false);
 	});
 
@@ -630,15 +633,15 @@ describe("buildThinkingRowView", () => {
 			const budget = rowBudget(20, widthOf);
 			assert.ok(hookAwareWidth(row, widthOf) <= budget.width, `超宽：${JSON.stringify(row)}`);
 			assertBalancedBackticks(row);
-			assert.equal(row.includes("](x)"), false, `未配对的 ] 必须被转义：${JSON.stringify(row)}`);
+			assert.equal(/(^|[^\\])\]\(x\)/.test(row), false, `未配对的 ] 必须被转义：${JSON.stringify(row)}`);
 		}
 	});
 
 	it("truncates a single unbreakable token instead of letting pi wrap it", () => {
 		const view = buildThinkingRowView("x".repeat(300), 12, widthOf, false);
-		// 12 列扣不下 5 列留白（装不下「标签 + `…` + 1 列」）⇒ width 12、首行正文 5
-		// ⇒ (300 - 5) / 12 = 24 行余 7 ⇒ 共 26 行
-		assert.equal(view.rows, 26, `切行数不对：${view.rows}`);
+		// 12 列 ⇒ width 9、每行正文 2（标签保住了）⇒ 300 / 2 = 150 行
+		assert.equal(view.rows, 150, `切行数不对：${view.rows}`);
+		assert.equal(view.line, HEADER_LABEL + "xx");
 		assert.ok(widthOf(view.line) <= rowBudget(12, widthOf).width, `超宽：${widthOf(view.line)}`);
 	});
 
@@ -655,30 +658,27 @@ describe("buildThinkingRowView", () => {
 });
 
 /**
- * 换行的相位状态机（`/thinkflow off` 的两拍过渡）。
+ * 换行的相位状态机（`/thinkflow off`）。
  *
- * 终端格子做不了真叠加，所以在时间上错开成两拍：老行淡出 → 新行淡入 → 常态。
- * 每行只花两个 delta 的时间，delta 间隔 20–80ms ⇒ 约 60–100ms 收敛。
+ * 用户 2026-12-08 定：**去掉**「老行淡出 → 新行淡入」的两拍过渡，改成硬切 —— 换行那一帧
+ * 直接显示新行，转场交给渲染后的灯光扫过（`light.ts`）。
  *
  * **正在填的那一行不显示**（`flowRowIndex`）：屏幕上那一行的内容只在换行那一刻变一次，
- * 填入过程完全不可见 —— 用户 2026-12-08 定的口径（“行满一行就切换一次”，而不是新行从左
- * 到右流式长出来）。唯一的例外是还没有完整行的时候（`rows <= 1`）。
+ * 填入过程完全不可见 —— “行满一行就切换一次”，而不是新行从左到右流式长出来。
+ * 唯一的例外是还没有完整行的时候（`rows <= 1`）。
  *
- * 状态机是纯函数、不碰全局：调用方存 `FlowState`。`width` 参与判断是为了让
- * resize / 宽度变化**不重放**动画（否则用户 resize 一次，所有旧行都会重演一遍淡入淡出）。
+ * 状态机是纯函数、不碰全局：调用方存 `FlowState`。`width` 参与判断是为了让 resize 不误判成换行。
  */
 describe("advanceFlow", () => {
 	it("settles on the current row for the first frame and after a width change", () => {
 		assert.deepEqual(advanceFlow(undefined, 1, 80), {
 			state: { rows: 1, width: 80, phase: "settle" },
 			index: 0,
-			faint: false,
 		});
-		// 宽度变了（终端 resize）：不重放动画，直接落在当前行
-		assert.deepEqual(advanceFlow({ rows: 5, width: 80, phase: "out" }, 5, 60), {
+		// 宽度变了（终端 resize）：直接落在当前行
+		assert.deepEqual(advanceFlow({ rows: 5, width: 80, phase: "settle" }, 5, 60), {
 			state: { rows: 5, width: 60, phase: "settle" },
 			index: 3,
-			faint: false,
 		});
 	});
 
@@ -687,7 +687,6 @@ describe("advanceFlow", () => {
 		assert.deepEqual(advanceFlow(undefined, 5, 80), {
 			state: { rows: 5, width: 80, phase: "settle" },
 			index: 3,
-			faint: false,
 		});
 		// 首行还没填满时没有可显示的另一行，例外地显示它自己
 		assert.equal(advanceFlow(undefined, 1, 80).index, 0);
@@ -698,49 +697,35 @@ describe("advanceFlow", () => {
 		assert.deepEqual(advanceFlow({ rows: 2, width: 80, phase: "settle" }, 2, 80), {
 			state: { rows: 2, width: 80, phase: "settle" },
 			index: 0,
-			faint: false,
 		});
 	});
 
-	it("does not animate the first row filling up", () => {
-		// 1 → 2 行：第一行刚填满，而屏幕上本来就一直在显示它（可见行没变）
-		// ⇒ 不淡出（否则淡出与淡入是同一行，只会闪一下）
+	it("cuts hard to the newly filled row on the very frame it fills up", () => {
+		// 2 → 3 行：第 2 行填满 ⇒ **同一帧**就显示它（index 1），不再有「先显示老行淡出」那一拍
+		const frame = advanceFlow({ rows: 2, width: 80, phase: "settle" }, 3, 80);
+		assert.equal(frame.index, 1, "换行那一帧直接落在新行上");
+		assert.deepEqual(frame, {
+			state: { rows: 3, width: 80, phase: "settle" },
+			index: 1,
+		});
+	});
+
+	it("keeps the first row when it fills up (the visible row did not change)", () => {
+		// 1 → 2 行：第一行刚填满，而屏幕上本来就一直在显示它 ⇒ 仍显示第 0 行
 		assert.deepEqual(advanceFlow({ rows: 1, width: 80, phase: "settle" }, 2, 80), {
 			state: { rows: 2, width: 80, phase: "settle" },
 			index: 0,
-			faint: false,
 		});
 	});
 
-	it("fades the previous row out on the frame a new one is filled", () => {
-		// 2 → 3 行：第 2 行填满 ⇒ 淡出换行前屏幕上的第 0 行（不是刚填满的第 1 行）
-		assert.deepEqual(advanceFlow({ rows: 2, width: 80, phase: "settle" }, 3, 80), {
-			state: { rows: 3, width: 80, phase: "out" },
-			index: 0,
-			faint: true,
-		});
-	});
-
-	it("fades the newly filled row in on the next frame, then settles it", () => {
-		assert.deepEqual(advanceFlow({ rows: 3, width: 80, phase: "out" }, 3, 80), {
-			state: { rows: 3, width: 80, phase: "in" },
-			index: 1,
-			faint: true,
-		});
-		assert.deepEqual(advanceFlow({ rows: 3, width: 80, phase: "in" }, 3, 80), {
-			state: { rows: 3, width: 80, phase: "settle" },
-			index: 1,
-			faint: false,
-		});
-	});
-
-	it("restarts the fade when another row fills during a transition", () => {
-		// 淡出途中又满了一行：接着淡出**当前可见**那一行（第 0 行），不跳过它
-		assert.deepEqual(advanceFlow({ rows: 3, width: 80, phase: "out" }, 4, 80), {
-			state: { rows: 4, width: 80, phase: "out" },
-			index: 1,
-			faint: true,
-		});
+	it("cuts hard on every further row, including back-to-back fills", () => {
+		// 连续两帧各满一行：两帧都直接落在新行上，不存在过渡相位
+		let state = { rows: 2, width: 80, phase: "settle" as const };
+		const first = advanceFlow(state, 3, 80);
+		assert.equal(first.index, 1);
+		const second = advanceFlow(first.state, 4, 80);
+		assert.equal(second.index, 2, "连续换行时每一帧都直接切到新行");
+		assert.equal(second.state.phase, "settle");
 	});
 
 	it("never asks for a negative row index", () => {
@@ -760,11 +745,12 @@ describe("flowRowIndex", () => {
 });
 
 /**
- * 第 0 行的出口预算必须**先扣标签**：标签 7 列是随后才拼上去的，而 `@` 的转义会让原文变长。
+ * 出口预算必须**先扣标签**：标签 7 列是随后才拼上去的，而 `@` 的转义会让原文变长。
  * 不扣的话，`hookAwareWidth(出口行)` 会是 `labelWidth + budget.width`，既破坏「原文宽度 ≤ 预算」
  * 这条不变量，也让 `truncateTail` 可能切在刚插入的 `\@` 中间 —— 屏幕上留下一个裸反斜杠。
+ * 行行模式的每一行都拼标签，所以这条对**每一行**都成立（不只 row 0）。
  */
-describe("buildThinkingRowView row-0 budget", () => {
+describe("buildThinkingRowView per-row budget", () => {
 	it("never leaves a bare backslash when a later row has to be truncated", () => {
 		// 回归（2026-12-08，行行模式成为默认后暴露）：`@` 密集的正文里每一行都要重新截一次，
 		// 假如先转义再截，截断点会落在 `\` 与 `@` 之间，屏幕上就多一个裸反斜杠。
@@ -777,10 +763,10 @@ describe("buildThinkingRowView row-0 budget", () => {
 		}
 	});
 
-	it("keeps the first row's escaped raw width inside contentWidth, not the full line width", () => {
+	it("keeps every row's escaped raw width inside contentWidth, not the full line width", () => {
 		// 20 列 ⇒ width 17、contentWidth 10。一整行 `@` 每个都会插一个反斜杠 ⇒ 原文宽度要 +10。
 		const budget = rowBudget(20, widthOf);
-		const view = buildThinkingRowView("@".repeat(10), 20, widthOf, false, { index: 0 });
+		const view = buildThinkingRowView("@".repeat(20), 20, widthOf, false, { index: 0 });
 		assert.ok(
 			hookAwareWidth(view.line, widthOf) <= budget.width,
 			`第 0 行原文宽度 ${hookAwareWidth(view.line, widthOf)} 超出整行预算 ${budget.width}：${JSON.stringify(view.line)}`,
@@ -788,7 +774,7 @@ describe("buildThinkingRowView row-0 budget", () => {
 		assert.equal(view.line.endsWith("\\"), false, `不该留下裸反斜杠残尾：${JSON.stringify(view.line)}`);
 	});
 
-	it("does not cut an inserted escape pair in half at the first row's edge", () => {
+	it("does not cut an inserted escape pair in half at a row's edge", () => {
 		// 一行 `a@` 重复：转义插在 `@` 前。切在 `\` 与 `@` 之间就会漏一个裸反斜杠。
 		const text = "a@".repeat(20);
 		for (let index = 0; index < 3; index++) {

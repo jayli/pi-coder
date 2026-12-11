@@ -17,8 +17,8 @@
  *     段内折行（没有空行）不补逗号 —— 否则模型自己折的每一行都会多一个。
  *   - 整行超出终端宽度时从**头部**丢掉溢出字符、行首补一个 `…`，行尾永远是最新写下的 token；
  *     放得下就全量显示，不补 `…`。
- *   - 行尾**不顶格**：可见宽度比终端少 5 列（`window.ts` 的 `RIGHT_INSET`，用户 2026-10-27 定为 3 列、
- *     2026-12-08 改为 5 列：顶格不好看，要离右边框约 5 个英文字符）。窄到扣完这 5 列就装不下「标签 + `…` + 1 列正文」时不扣。
+ *   - 行尾**不顶格**：可见宽度比终端少 3 列（`window.ts` 的 `RIGHT_INSET`，用户 2026-10-27 定为 3 列、
+ *     2026-12-08 短暂改成 5 列后当天改回 3 列：顶格不好看，要离右边框约 3 个英文字符）。窄到扣完这 3 列就装不下「标签 + `…` + 1 列正文」时不扣。
  *   - 行首带 `Think: ` 标签（顶格，无竖线 gutter），始终钉在这一行最前面。
  *
  * 这里**没有**「短段回填补满整行」的逻辑：曾经有过（最后一段太短时把被顶出去的开头拉回来
@@ -47,13 +47,19 @@
  *
  * ## `/thinkflow on | off`：两种加载动效
  *
- *   - `off`（**出厂默认**）—— 行行切换：按终端宽度切行，屏幕只留**已经填满的那一行**；正在被 token 填的那一行
- *     不显示，填满的瞬间才做一次老行淡出（faint）→ 新行淡入（faint）→ 常态
- *     （`buildThinkingRowView` + `advanceFlow`）。开头第一行例外：还没有完整行时它逐字长出。
+ *   - `off`（**出厂默认**）—— **摘要 spinner**（用户 2026-12-08 重新定义了这一模式）：这一行
+ *     **不再承载流式文本**，屏幕上是一句滞定的摘要，灯每扫过一趟就换一次。摘要从流式到达的
+ *     原文里**抽**（完全离线，不调模型，见 `./thinking-collapse/summary.ts`）：跳过
+ *     `Let me` / `So` / `Now` 这类过程话，只保留带断言形态的完整句，取最后一个。
+ *     首帧抽不到就退回到**原文首行**（用户要求：Think 不能空），之后由灯光的趟号驱动重算。
  *   - `on` —— 一条连续横向滚动的行：文字像水流一样从右往左涌进来，行尾永远
- *     是最新 token（`window.ts` 的 `buildThinkingWindow`）。
+ *     是最新 token（`window.ts` 的 `buildThinkingWindow`）。**这个模式没有任何变化。**
  *
- * 两种模式都**恰好一行**，都扣同样的右侧留白（`RIGHT_INSET` = 5 列）。
+ * 两种模式都**恰好一行**，都扣同样的右侧留白（`RIGHT_INSET` = 3 列）。
+ *
+ * 切换点的实现散布在两层，别只看一处：transformer 负责「这一帧长什么样」，而真正的**内容切换**
+ * 在渲染层补丁（`light-render.ts` 的 `onLightPass` → 本文件的 `summaryFrameLine`）——
+ * 因为灯的位置只由时间决定（`lightCenterAt`），transformer 拿不到逐帧时钟。
  *
  * 状态落盘在 `~/.pi/agent/thinkflow.json`（`{"scroll": true|false}`，见
  * `./thinking-collapse/thinkflow.ts`）；`PI_THINKFLOW=on|off` 只改**初始值**（写盘值优先，
@@ -70,8 +76,16 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import * as piTui from "@earendil-works/pi-tui";
+import { Markdown, visibleWidth } from "@earendil-works/pi-tui";
 
+import { installLightSweep, LIGHT_SWEEP_TIMING, lightElapsedMs, type LightTheme } from "./thinking-collapse/light-render.ts";
+import {
+	advanceSummary,
+	formatSummaryLine,
+	type Summary,
+	type SummaryAdvance,
+} from "./thinking-collapse/summary.ts";
 import {
 	buildThoughtSummary,
 	thoughtRunKey,
@@ -82,12 +96,18 @@ import {
 	saveThinkflowConfig,
 	thinkflowConfigPath,
 } from "./thinking-collapse/thinkflow.ts";
+import { encodeLightMark, lightSchedule } from "./thinking-collapse/light.ts";
 import {
-	advanceFlow,
-	buildThinkingRowView,
 	buildThinkingWindow,
+	countMarkdownHooks,
+	escapeMarkdownHooks,
+	ITALIC_OFF,
+	ITALIC_ON,
+	joinAllLines,
+	normalizeTabs,
 	rowBudget,
-	type FlowState,
+	stripUnpairedBackticks,
+	truncateTail,
 } from "./thinking-collapse/window.ts";
 
 /** 终端明显不支持 ANSI 时不要夹控制码，否则会把 `\x1b[23m` 当字面字符画出来。 */
@@ -102,7 +122,211 @@ function ansiCapable(): boolean {
  */
 const RUN_DURATION_LIMIT = 400;
 
+/** 灯光扫过开关（`PI_THINK_LIGHT=off` 只剥标记、不上色、不推帧）。 */
+const LIGHT_ENABLED = (process.env.PI_THINK_LIGHT ?? "").trim().toLowerCase() !== "off";
+
+/**
+ * 推帧间隔（毫秒）的下限。`PI_THINK_LIGHT_TICK_MS` 可调，但不会小于 pi 自己的渲染节流
+ * （`MIN_RENDER_INTERVAL_MS` = 16ms）—— 再密会被 pi 剔掉，白耗一次 `requestRender`。
+ *
+ * 实际上推帧不是固定间隔：每次用 `lightSchedule` 算出「下一列 / 下一趟」还要多久，按那个数
+ * 排一次性定时器（`label-shadow.ts` 同一套做法）。160 列/秒 ⇒ 一列 6.25ms，比 pi 的节流还密，
+ * 所以封底到 16ms（= 每帧 2.6 列，看不出跳格）。
+ */
+const LIGHT_TICK_MS = (() => {
+	const raw = Number((process.env.PI_THINK_LIGHT_TICK_MS ?? "").trim());
+	return Number.isFinite(raw) && raw >= 5 ? raw : 16;
+})();
+
+/** 探针 widget 的 key：只为从工厂里把 tui 句柄骗到手（注册完立刻注销）。 */
+const LIGHT_PROBE_KEY = "thinking-collapse-light-probe";
+
+/**
+ * 当前会话的主题。**必须由扩展注入** —— `Markdown` 实例的 `this.theme` 是 markdownTheme
+ * （heading / link / code 那套函数），上面**没有 `colors`**（实测），pi-tui 也不导出全局主题
+ * 单例。拿不到就保持 `undefined` ⇒ 补丁只剥标记、不上色（不猜颜色）。
+ */
+let lightTheme: LightTheme | undefined;
+
+/** 从 pi-tui 的命名空间对象里组一份颜色运算；缺任何一个函数就关掉上色（只剥标记）。 */
+function lightColorOpsFrom(tui: unknown): {
+	parseColor(value: string | number): unknown;
+	mixColors(first: unknown, second: unknown, amount: number): unknown;
+	foregroundAnsi(color: unknown, mode: string): string;
+	rgbColor(r: number, g: number, b: number): unknown;
+} | null {
+	const candidate = tui as Record<string, unknown> | null | undefined;
+	const { parseColor, mixColors, foregroundAnsi, rgbColor } = candidate ?? {};
+	if (
+		typeof parseColor !== "function" ||
+		typeof mixColors !== "function" ||
+		typeof foregroundAnsi !== "function" ||
+		typeof rgbColor !== "function"
+	)
+		return null;
+	return { parseColor, mixColors, foregroundAnsi, rgbColor } as never;
+}
+
 export default function (pi: ExtensionAPI) {
+	/**
+	 * 灯光扫过的渲染层补丁：只有带标记的那一行会被剥标记 + 上色，其它 Markdown 输出逐字节不变。
+	 *
+	 * 装在扩展工厂里（模块求值期就装），与 `fenceless-code-block` 同一套做法 —— 补丁为什么
+	 * 打得中（bundle 内联 vs 加载器 virtualModules）见 `light-render.ts` 的文件头。
+	 */
+	installLightSweep({
+		Markdown,
+		measure: visibleWidth,
+		colorOps: lightColorOpsFrom(piTui),
+		resolveTheme: () => lightTheme,
+		// 摘要 spinner：灯每扫过一趟就推进一次摘要（用户 2026-12-08 定）。
+		// 这一层必须同步且极便宜 —— `advanceSummary` 是纯函数，同一趟内直接返回同一个对象。
+		onLightPass: ({ sweepCols, elapsedMs, key }) => summaryFrameLine(sweepCols, elapsedMs, key),
+	});
+
+	// 测试专用：把**扩展实际 patch 的那个 `Markdown` 类**挂到 globalThis 上。
+	//
+	// 为什么需要：扩展 `import "@earendil-works/pi-tui"` 拿到的是**加载器 alias 指向的那份**
+	// （bundle 形态下是 bundle 自己的命名空间），而测试从磁盘 `import` 的 `pi-tui/dist/index.js`
+	// 是**另一个模块实例** —— `Markdown.prototype` 不是同一个对象，补丁只打在扩展那一份上。
+	// pi 的库入口又不导出 `Markdown` / `visibleWidth`，测试没有别的途径拿到同一份。
+	//
+	// 只在 `PI_TEST_EXPOSE_TUI=1` 时挂（e2e 在加载扩展前设好），生产路径一个字节都不多。
+	if (process.env.PI_TEST_EXPOSE_TUI === "1") {
+		(globalThis as Record<string, unknown>)[Symbol.for("pi-thinking-light.tui")] = { Markdown, visibleWidth };
+	}
+
+	/** 推帧用的 tui 句柄（`session_start` 用探针 widget 拿到）。 */
+	let lightTui: { requestRender?: () => void } | undefined;
+	let lightTimer: ReturnType<typeof setTimeout> | undefined;
+	/** 已经排上的那一帧到点的时刻（`lightTimer === undefined` 时不看）。 */
+	let lightDueAt = 0;
+	/** 弹窗期间（`ui_prompt_start` → `ui_prompt_end`）暂停推帧，否则会把用户上翻的滚动位置拉回底部。 */
+	let lightPaused = false;
+	/**
+	 * 屏幕上现在是不是一条 Think 行（不是摘要行、不是滚动行）。
+	 *
+	 * 用户 2026-12-08 定：**只要有 Think 文字就有动画，不依赖流式** —— 所以推帧看的是这个，
+	 * 而不是 `thinkingStreaming`。transformer 每次被调都会更新它（定型的 Think 行也算）。
+	 */
+	let lightRowOnScreen = false;
+	/**
+	 * 当前这一行按多宽扫（= 出口行预算，见 `encodeLightMark`）。
+	 *
+	 * 推帧定时器要用它算「这一趟还剩多久」，所以 transformer 每次出口都记一份。
+	 */
+	let lightSweepCols = 0;
+
+	/**
+	 * 每条 Think 行自己的原文，按段键索引。
+	 *
+	 * 为什么不直接把原文塞进标记：标记是 APC 控制序列，内容会随每次渲染长到几十 KB，
+	 * 还要跟 `visibleWidth` / 终端处理打交道，风险远大于收益。
+	 *
+	 * 为什么不靠单一的模块级变量：**补丁可能同时渲染多条带标记的行**（历史消息 + live 行），
+	 * 而 transformer 每次只写一份全局值 —— 一渲染历史消息，屏幕上那条 live 行的摘要就会被
+	 * 另一段文本的摘要顶掉（实测 e2e 里就是这个串）。所以出口处把「段键 → 原文」登记进表，
+	 * 补丁按标记里的键回来查。
+	 */
+	const summaryTextByKey = new Map<string, string>();
+
+	/**
+	 * 渲染补丁每帧要的那一行（`/thinkflow off` 的摘要 spinner）。
+	 *
+	 * 返回 `null` = 本帧不换内容（滚动模式、没在行行模式、或这个键没登记过原文）。
+	 *
+	 * 两个参数都不能用全局值：
+	 *   - `sweepCols` —— 补丁可能同时拿到多条带标记的行，每条行自己的标记才是它的预算；
+	 *   - `key` —— 同上，同一帧里不同行属于不同段。
+	 */
+	function summaryFrameLine(sweepCols: number, elapsedMs: number, key: string): string | null {
+		if (thinkflowScroll) return null;
+		const text = summaryTextByKey.get(key);
+		if (text === undefined) return null;
+		const prev = summaryStates.get(key);
+		const next = advanceSummary(prev, text, elapsedMs, LIGHT_SWEEP_TIMING.periodMs);
+		if (next !== prev) summaryStates.set(key, next);
+		// 首帧抽不到摘要 ⇒ 退回首行原文（用户要求三：Think 不能空）
+		const fallback = text === "" ? "" : firstRowFallback(text, sweepCols);
+		return writeSummaryLine(next.summary, fallback, sweepCols);
+	}
+
+	/**
+	 * 首帧占位：thinking 的第一行原文（切到行宽）。
+	 *
+	 * 为什么不用 `buildThinkingRowView({ index: 0 })`：那个函数要的是 `availableWidth`（补丁只能给
+	 * `sweepCols`，它已经是扣过 `RIGHT_INSET` 的整行预算），再进去会重复扣一次留白。这里只需要
+	 * 一条不折行的字符串，并且**不挂标签**（`writeSummaryLine` 会补）—— 所以直接用 `joinAllLines`
+	 * 的产物截一下。
+	 *
+	 * 截到 `contentWidth`（已扣标签）后再交给 `writeSummaryLine`，所以最后只会再裁一次、不累加。
+	 */
+	function firstRowFallback(text: string, sweepCols: number): string {
+		const budget = rowBudget(sweepCols, visibleWidth);
+		const first = joinAllLines(normalizeTabs(text).split(/\r\n|[\n\r]/)).trim();
+		if (first === "") return "";
+		return truncateTail(first, budget.contentWidth, visibleWidth);
+	}
+
+	/** 登记一条原文（带容量上限，`Map` 保持插入顺序）。 */
+	function rememberSummaryText(key: string, text: string): void {
+		summaryTextByKey.delete(key);
+		summaryTextByKey.set(key, text);
+		while (summaryTextByKey.size > SUMMARY_STATE_LIMIT) {
+			const oldest = summaryTextByKey.keys().next();
+			if (oldest.done) break;
+			summaryTextByKey.delete(oldest.value);
+		}
+	}
+
+	/** 停掉灯光推帧。 */
+	function stopLight(): void {
+		if (lightTimer !== undefined) {
+			clearTimeout(lightTimer);
+			lightTimer = undefined;
+		}
+	}
+
+	/**
+	 * 排灯光的下一帧。
+	 *
+	 * 条件：开关开着 + 行行模式 + 屏幕上是 Think 行 + 没在弹窗里 + 拿得到 tui。
+	 * 推帧只调 `tui.requestRender()`，上色由渲染层补丁按同一个时钟现算位置。
+	 *
+	 * 延时不是固定值：`lightSchedule` 算「走到下一列」或「下一趟开始」还要多久（两秒间隔里的
+	 * 静止段就排一个长定时器，不空转），封底到 `LIGHT_TICK_MS`（pi 自己的渲染节流）。
+	 */
+	function armLight(): void {
+		if (!LIGHT_ENABLED) {
+			stopLight();
+			return;
+		}
+		if (thinkflowScroll || !lightRowOnScreen || lightPaused || lightTui?.requestRender === undefined) {
+			stopLight();
+			return;
+		}
+		const { nextChangeMs } = lightSchedule(lightElapsedMs(), lightSweepCols, LIGHT_SWEEP_TIMING);
+		const delay = Math.max(LIGHT_TICK_MS, nextChangeMs);
+		const dueAt = Date.now() + delay;
+		// 流式期间 transformer 每帧都会被调：已经排上的那一帧不比这次晚就不动它，
+		// 否则定时器会被不停推倒重建、一帧都发不出来。
+		if (lightTimer !== undefined && lightDueAt <= dueAt) return;
+		stopLight();
+		lightDueAt = dueAt;
+		lightTimer = setTimeout(() => {
+			lightTimer = undefined;
+			try {
+				lightTui?.requestRender?.();
+			} catch {
+				// 拿不到 tui（会话已换 / 非 TUI）：这一帧就算了，不能把异常漏给宿主。
+				return;
+			}
+			armLight();
+		}, delay);
+		// unref：动画不许把进程吊住。
+		lightTimer.unref?.();
+	}
+
 	/**
 	 * `/thinkflow` 的状态：`false`（默认）= 行行切换；`true` = 水流滚动。
 	 *
@@ -112,10 +336,51 @@ export default function (pi: ExtensionAPI) {
 	let thinkflowScroll = initialThinkflowScroll(thinkflowFile);
 
 	/**
-	 * 行行模式的过渡相位。live 消息同一时刻只有一条，所以一个槽就够；
-	 * `message_start` / `message_end` 都清掉，避免跨消息重放动画。
+	 * 滚动模式（`/thinkflow on`）的水流相位。行行模式现在是摘要 spinner，不再切行，
+	 * 所以这个相位只属于 `buildThinkingWindow` 那条路（保留以备切回）。
 	 */
-	let flowState: FlowState | undefined;
+	let flowState: { rows: number; width: number; phase: "settle" } | undefined;
+
+	/**
+	 * `/thinkflow off` 的摘要节拍状态（每条 live 消息一个）。
+	 *
+	 * 为什么现在按**段键**存而不是单个槽：渲染器拿不到消息身份 / contentIndex（见 `thought.ts`
+	 * 头部），而同一时刻屏幕上也只有一条 thinking 行 —— 但恢复会话时多条历史消息会先后被渲染，
+	 * 残留的槽会让它们共用一份摘要。所以按 `thoughtRunKey` 分开存，与秒数表同一个口径。
+	 *
+	 * 容量与 `RUN_DURATION_LIMIT` 同一量级：一个会话几百条消息，不封顶就是一条永不收缩的内存。
+	 */
+	const summaryStates = new Map<string, SummaryAdvance>();
+	/** 摘要状态表的容量上限（超出丢最老的，`Map` 保持插入顺序）。 */
+	const SUMMARY_STATE_LIMIT = 200;
+	/**
+	 * 摘要行的出口：`Think: ` + 正文，**恰好一行**（用户要求二：永不折行）。
+	 *
+	 * 与 `buildThinkingRowView` 共用同一套出口链（`rowBudget` → 删落单反引号 → 转义 markdown 钩子
+	 * → 尾部兜底截断），宽度口径用 `hookAwareWidth` 的含义等价地手算：先按可见宽度裁，再转义，
+	 * 转义后超预算就再裁一次。摘要是一句话，重点在前半段 ⇒ 从**尾部**截断（与滚动行相反）。
+	 */
+	function writeSummaryLine(summary: Summary | null, fallback: string, availableWidth: number): string {
+		const budget = rowBudget(availableWidth, visibleWidth);
+		const body = formatSummaryLine(summary, fallback);
+		if (body === "") return budget.label;
+
+		const limit = budget.contentWidth;
+		// 先按可见宽度裁（转义会插反斜杠、让原文变长，所以预算里先扣掉要插入的数量）
+		let content = stripUnpairedBackticks(body);
+		content = truncateTail(content, Math.max(1, limit - countMarkdownHooks(content)), visibleWidth);
+		content = stripUnpairedBackticks(escapeMarkdownHooks(content));
+		// 转义可能让原文宽度重新超预算：用带转义开销的口径再收一次
+		if (visibleWidth(content) + countMarkdownHooks(content) > limit) {
+			content = truncateTail(content, Math.max(1, limit - countMarkdownHooks(content)), visibleWidth);
+			content = stripUnpairedBackticks(escapeMarkdownHooks(content));
+		}
+
+		const label = budget.label;
+		if (label === "") return content;
+		// 标签要正常字形（关掉 pi 给的斜体再开回来），与 `buildThinkingRowView` 同一套
+		return ansiCapable() ? ITALIC_OFF + label + ITALIC_ON + content : label + content;
+	}
 
 	/**
 	 * 当前这一轮 thinking 是否**仍在流式输出**。
@@ -270,10 +535,50 @@ export default function (pi: ExtensionAPI) {
 		thinkflowFile = thinkflowConfigPath();
 		thinkflowScroll = initialThinkflowScroll(thinkflowFile);
 		resetMessageRuns();
+		stopLight();
 		hydrateRunDurations(ctx);
+		try {
+			lightTheme = ctx.ui?.theme as LightTheme | undefined;
+		} catch {
+			// stale ctx / 非 TUI：拿不到主题就只剥标记、不上色
+			lightTheme = undefined;
+		}
+
+		// 推帧需要一个 tui 句柄。扩展 API 里只有 `setWidget` 的工厂参数会把 tui 交给扩展
+		// （与 `below-editor-after-statusline` 同一手法）：注册一个 render 返回空数组的探针，
+		// 拿到 tui 后立刻注销 —— 整个过程在同一个同步块里，出不了帧、屏幕上看不到东西。
+		if (!LIGHT_ENABLED || ctx.mode !== "tui" || !ctx.hasUI) return;
+		try {
+			ctx.ui.setWidget(
+				LIGHT_PROBE_KEY,
+				(tui) => {
+					lightTui = tui as { requestRender?: () => void };
+					return { render: (): string[] => [], invalidate() {} };
+				},
+				{ placement: "aboveEditor" },
+			);
+			ctx.ui.setWidget(LIGHT_PROBE_KEY, undefined);
+		} catch {
+			// 没有 UI / ctx 已失效：拿不到 tui 就是不推帧，行照旧显示（只是灯不动）。
+			lightTui = undefined;
+		}
+	});
+
+	// 弹窗期间停表：pi 的主屏渲染每次重绘都把视口钉在底部，任何周期性重绘都会把用户手动
+	// 上翻的滚动位置立刻拉回去（`working-indicator` 踩过同一个坑）。
+	pi.on("ui_prompt_start", async () => {
+		lightPaused = true;
+		stopLight();
+	});
+	pi.on("ui_prompt_end", async () => {
+		lightPaused = false;
+		armLight();
 	});
 
 	// thinking 块的起止（段计时与摘要都在同一条边界上）。
+	//
+	// ⚠️ 这里**不碰灯光**：用户 2026-12-08 定「只要有 Think 文字就有动画，不依赖流式」——
+	// 推帧由 transformer 自己判（`lightRowOnScreen`），事件只管段计时与摘要。
 	pi.on("message_start", async (event) => {
 		if (event.message.role === "assistant") {
 			thinkingStreaming = false;
@@ -330,10 +635,18 @@ export default function (pi: ExtensionAPI) {
 				// 不发 start 的后端退到第一个 delta）。
 				if (!runStartedAt.has(contentIndex)) runStartedAt.set(contentIndex, Date.now());
 				if (streamEvent.type === "thinking_delta") appendRunText(contentIndex, streamEvent.delta);
+				// 流式期间屏幕上一定有 Think 行（还没换摘要）⇒ 开灯。transformer 也会自己判
+				// 一次（`lightRowOnScreen`），这里先开上是因为 **transformer 不一定每个 delta
+				// 都被调**（pi 的重绘节奏与事件是两条路）。
+				lightRowOnScreen = true;
+				armLight();
 				break;
 			// thinking_end 是正常收尾；text_* / toolcall_* 是兼底 —— 个别后端不发 thinking_end
 			// （pi 自带的 pi-messages provider 实测一个都没有），不能让摘要一直等下去，
 			// 也不能让段的表一直开着。
+			//
+			// ⚠️ 这里**不停灯**：用户 2026-12-08 定「只要有 Think 文字就有动画」—— 收表后
+			// 查不到秒数时仍是 Think 行，必须继续扫。换成摘要那一刻由 transformer 停。
 			case "thinking_end":
 				thinkingStreaming = false;
 				if (typeof streamEvent.content === "string" && streamEvent.content.trim() !== "") {
@@ -354,7 +667,7 @@ export default function (pi: ExtensionAPI) {
 
 	// `/thinkflow on|off`：水流滚动 / 行行切换。
 	pi.registerCommand("thinkflow", {
-		description: "Thinking line animation: on = scrolling stream, off = row-by-row (on | off)",
+		description: "Thinking line animation: on = scrolling stream, off = summary spinner (on | off)",
 		handler: async (args, ctx) => {
 			const arg = args.trim().toLowerCase();
 			if (arg === "on" || arg === "off") {
@@ -370,10 +683,12 @@ export default function (pi: ExtensionAPI) {
 				thinkflowScroll = next;
 				// 换模式时丢掉相位：否则切到行行模式的第一帧会拿着上一个模式的行数去比对
 				flowState = undefined;
+				if (next) stopLight();
+				else armLight();
 				ctx.ui.notify(
 					next
 						? "Thinkflow: on (one rolling line, newest token at the tail)"
-						: "Thinkflow: off (row by row, only the current line is shown)",
+						: "Thinkflow: off (one summary line, advanced once per light sweep)",
 					"info",
 				);
 				return;
@@ -397,35 +712,66 @@ export default function (pi: ExtensionAPI) {
 		// 不必等整条消息；查不到秒数就不自造数字，退回当前模式的原形态。
 		if (!thinkingStreaming) {
 			const elapsed = runDurationsByKey.get(thoughtRunKey(markdown));
-			if (elapsed !== undefined) return buildThoughtSummary(markdown, elapsed, context.availableWidth, visibleWidth);
+			if (elapsed !== undefined) {
+				// 摘要行不是 Think 文字 ⇒ 不挂标记、不扫
+				lightRowOnScreen = false;
+				stopLight();
+				return buildThoughtSummary(markdown, elapsed, context.availableWidth, visibleWidth);
+			}
 		}
 
 		const useAnsi = ansiCapable();
 		// 滚动模式（默认）：与改造前逐字节相同。
 		if (thinkflowScroll) {
+			lightRowOnScreen = false;
+			stopLight();
 			return buildThinkingWindow(markdown, context.availableWidth, visibleWidth, useAnsi);
 		}
 
-		// 行行模式：一次算行数、一次按相位取行。两次调用必须用同一个 `markdown`，
-		// 否则 `rows` 与 `line` 会出自不同文本。
+		// 行行模式 = **摘要 spinner**（用户 2026-12-08 定，重新设计了这一模式）：
 		//
-		// 非流式（历史消息 / 恢复会话）也走这里，与 spec §边界情形 5 一致：直接渲染最后一行，
-		// 不带动画。`advanceFlow` 给首帧就是 `settle + flowRowIndex`，所以无需单独分支 ——
-		// 但**不能**把 `flowState` 带到下一帧历史重渲染上去（宽度不变时它会推进相位）。
+		// 这一行**不再跟随 token 增长**。屏幕上是一句滞定的摘要，灯每扫过一趟就推进一次候选。
+		// 真正的内容切换发生在渲染补丁里（`onLightPass` → `summaryFrameLine`）—— 因为灯的位置
+		// 只由时间决定，transformer 拿不到逐帧时钟。
 		//
-		// 注意**不能**用「要渲染的就是当前行 ⇒ 直接返回 `current.line`」那个早退：`current.line`
-		// 是**最后一行**，而流式期间显示的是**已经填满的上一行**（`flowRowIndex`）—— 两者只在
-		// 首行还没填满（`rows - 1 === flowRowIndex(rows)`）时重合。淡入那一帧恰好是「刚填满的整行」，
-		// 它必须带 faint（否则「两拍」退化成「老行暗一下 → 新行硬切」），所以早退必须把 faint 排除在外。
+		// 这里只做三件事：记录本条消息的段键与原文（供 `summaryFrameLine` 用）、挂标记、开灯。
+		// 出口内容是**首帧占位**：这一帧抽得到就显示摘要，抽不到就是首行原文（用户要求三：
+		// Think 不能空）。之后每一帧由补丁按趟号重算。
+		//
+		// 标记必须挂在**行尾**：挂行首会被 marked 当正文吃掉，还会拆开 `_x_` / `~~x~~` 配对（实测）。
 		const budget = rowBudget(context.availableWidth, visibleWidth);
-		const current = buildThinkingRowView(markdown, context.availableWidth, visibleWidth, useAnsi);
-		if (!context.isStreaming) return current.line;
-		const frame = advanceFlow(flowState, current.rows, budget.width);
-		flowState = frame.state;
-		if (!frame.faint && frame.index === current.rows - 1) return current.line;
-		return buildThinkingRowView(markdown, context.availableWidth, visibleWidth, useAnsi, {
-			index: frame.index,
-			faint: frame.faint,
-		}).line;
+
+		// 段键 = 这一条 markdown 的归一哈希（与 `thought.ts` 的秒数表同一个口径），所以摘要状态
+		// 也跟着同一条「连续 thinking 块」走 —— 恢复会话 / 交错思考都不会串到另一段去。
+		// 登记「段键 → 原文」：渲染补丁按标记里的键回来查这一段该显示什么。
+		const key = thoughtRunKey(markdown);
+		rememberSummaryText(key, markdown);
+
+		const state = summaryStates.get(key);
+		const advanced = advanceSummary(state, markdown, lightElapsedMs(), LIGHT_SWEEP_TIMING.periodMs);
+		if (advanced !== state) summaryStates.set(key, advanced);
+		const fallback = markdown === "" ? "" : firstRowFallback(markdown, budget.width);
+		// 摘要行**不自带斜体开关**（`writeSummaryLine` 里已按 `ansiCapable()` 处理标签字形）——
+		// pi 给 thinking 块的默认样式本来就带 italic，与 `thought.ts` 的回具同一套取舍。
+		const line = writeSummaryLine(advanced.summary, fallback, budget.width);
+
+		// 屏幕上就是 Think 行 ⇒ 开灯（推帧由 `armLight` 负责，它看的是同一个「有没有 Think 行」）
+		lightRowOnScreen = true;
+		// 推帧定时器要拿扫描宽度算「这一趟还剩多久」—— 与标记里那个数是同一个（预算宽度）。
+		lightSweepCols = budget.width;
+		armLight();
+		// 灯光标记（零宽 APC，渲染层剥掉）。两个约束：
+		//
+		//   1. **标记本身不占列**，任何时候都能挂 —— 之前试过「没余量就不挂」，结果正文总是填满
+		//      或被截到预算宽度，几乎永远没余量，灯就从来不亮了。
+		//   2. 只有**行尾是裸 URL / `](`** 时才需要前面垫一个空格（实测：紧跟在后面会被 marked
+		//      吸进 URL token，渲染成超链接文本的一部分）。那个空格占 1 列，会把行顶超预算 ⇒
+		//      垫不了就不挂那一帧（代价是那一帧退回静态行，换行照旧硬切）。
+		if (!useAnsi) return line;
+		// 摘要行永远不会以裸 URL 结尾（它是一句自然语言），但这条判断很便宜，留着当兼底。
+		const needsSpacer = /(?:\]\(|https?:\/\/|ftp:\/\/|www\.)[^\s]*$/.test(line);
+		if (!needsSpacer) return `${line}${encodeLightMark(budget.width, key)}`;
+		const room = budget.width - visibleWidth(line);
+		return room >= 1 ? `${line} ${encodeLightMark(budget.width, key)}` : line;
 	});
 }
