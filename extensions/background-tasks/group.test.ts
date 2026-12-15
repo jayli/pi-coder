@@ -375,8 +375,11 @@ describe("正文的一行汇总（用户 2026-12-13 定，第二轮）", () => {
 		assert.equal(batchSummaryLine(3), "3 background tasks finished.");
 	});
 
-	it("单任务 / 0 个 → undefined（保留完整正文，与改这条之前逐字节一致）", () => {
-		assert.equal(groupSummaryLine(1), undefined);
+	it("单任务也用合并汇总（用户 2026-12-15 定）", () => {
+		assert.equal(groupSummaryLine(1), "All 1 tasks in the background.");
+	});
+
+	it("0 个 → undefined；终态通知的单任务仍保留完整正文", () => {
 		assert.equal(groupSummaryLine(0), undefined);
 		assert.equal(batchSummaryLine(1), undefined);
 		assert.equal(batchSummaryLine(0), undefined);
@@ -394,6 +397,11 @@ describe("标题的数量后缀", () => {
 	it("0 / 1 个 → 空串（单块标题逐字节不变）", () => {
 		assert.equal(taskCountSuffix(0), "");
 		assert.equal(taskCountSuffix(1), "");
+	});
+
+	it("minCount=1 时单任务也带数量（单任务合并形态用）", () => {
+		assert.equal(taskCountSuffix(1, "tasks", 1), " (1 tasks)");
+		assert.equal(taskCountSuffix(0, "tasks", 1), "");
 	});
 
 	it("2 个以上 → ` (N tasks)`", () => {

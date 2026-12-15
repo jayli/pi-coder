@@ -451,6 +451,8 @@ function taskSnapshotDetails(
  */
 interface BgToolRenderState {
 	outcome?: BgToolOutcome;
+	/** 单任务合并形态（`run_in_background` 有表快照时）：标题也带数量后缀。 */
+	mergedSingle?: boolean;
 }
 
 /** renderCall / renderResult 拿到的 context 里、本扩展真正会读的那几个字段。 */
@@ -729,12 +731,16 @@ function bgToolRenderers(
 					// 工具块只有圆点、不打任何标记（用户 2026-09-30 定）：点的颜色就是结局灯
 					//（绿=成功、灰=执行中/没办成、红=真错误），标记只属于终态通知。
 					const parts = bgToolTitleParts(outcome);
-					// 折叠组的数量后缀（用户 2026-12-13 定）：只在多成员分组里出现，单块时为空串，
+					// 折叠组的数量后缀（用户 2026-12-13 定）：默认只在多成员分组里出现，单块时为空串，
 					// 标题与改这条之前逐字节相同。数量挂**当前画区的这一块**（组里任何时刻只有它画）。
+					// 单任务合并形态（用户 2026-12-15 定）：有表快照的单任务块也带数量（` (1 tasks)`）。
+					const memberCount = config.grouped === true ? groupMemberCount(context.toolCallId) : 0;
 					const suffix =
-						config.grouped === true
-							? (config.groupSuffix ?? taskCountSuffix)(groupMemberCount(context.toolCallId))
-							: "";
+						config.grouped !== true
+							? ""
+							: config.taskTable === true && state?.mergedSingle === true
+								? taskCountSuffix(memberCount, "tasks", 1)
+								: (config.groupSuffix ?? taskCountSuffix)(memberCount);
 					const title =
 						`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(displayName))}` +
 						(suffix === "" ? "" : theme.fg("muted", suffix));
@@ -764,15 +770,19 @@ function bgToolRenderers(
 			// 快照在这里取一次：它是**冻结的**内容（用户 2026-10-16 选快照而非实时视图），
 			// 所以按 width 缓存排版仍然安全。
 			const snapshot = config.taskTable === true ? taskSnapshot(result?.details) : undefined;
-			// 多任务分组只留一行汇总（用户 2026-12-13 定，第二轮）：`All 5 tasks in the background.`
+			// 折叠分组只留一行汇总（用户 2026-12-13 定，第二轮；2026-12-15 扩到单任务）：
+			// `All 5 tasks in the background.` / `All 1 tasks in the background.`
 			// 最新那块的三行「已启动 / 命令 / 日志」连着起时几乎一模一样（命令一长还折成三四行），
-			// 而下面那张表已经把每个任务写全了。单块时为 `undefined`，照旧画完整三行。
+			// 而下面那张表已经把每个任务写全了。**单任务也压**（用户 2026-12-15 定）：只要有表快照，
+			// 单块也走合并形态（标题带 ` (1 tasks)`、正文一行、表里一行）。
 			// **展开态不压**（ctrl+o 是「看全部」的出口）；**没表时不压**（表格画不出来 / 旧快照
 			// 时，汇总行说的事就没有依据了，宁可留着那三行）。
+			const memberCount = config.grouped === true ? groupMemberCount(context.toolCallId) : 0;
 			const summary =
 				config.grouped === true && !expanded && (snapshot?.tasks.length ?? 0) > 0
-					? groupSummaryLine(groupMemberCount(context.toolCallId))
+					? groupSummaryLine(memberCount)
 					: undefined;
+			if (context.state) context.state.mergedSingle = summary !== undefined && memberCount === 1;
 			const bodyLines = summary === undefined ? sourceLines : [summary];
 			// `background_output` 折叠态的正文摘要化（用户 2026-12-13 定）：header 只留 status +
 			// WARNING + `Log:`，正文压成一行 `… (N lines, ctrl+o to expand)` / `(no new output)`。

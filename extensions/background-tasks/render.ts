@@ -70,8 +70,9 @@
  *
  * ## 连续调用折叠时的标题后缀
  *
- * `taskCountSuffix` 给出 ` (5 tasks)`（用户 2026-12-13 定）：只有多成员分组才带，单块时
- * 返回空串、标题与改这条之前逐字节相同。分组状态本身在 `group.ts`。
+ * `taskCountSuffix` 给出 ` (5 tasks)`（用户 2026-12-13 定）：默认只有多成员分组才带，单块时
+ * 返回空串；单任务合并形态（2026-12-15 定，有表快照的单任务块）传 `minCount = 1` 也带
+ * ` (1 tasks)`。分组状态本身在 `group.ts`。
  */
 
 /** 树前缀：`│ ` = 还有下文，`└ ` = 末行。各自 2 列（box-drawing 字符 + 空格）。 */
@@ -196,10 +197,11 @@ export interface BgToolTitleParts {
  * 标题的数量后缀（用户 2026-12-13 定）：` (5 tasks)` / ` (4 outputs)`。
  *
  * 连续调用折叠成一块后只剩一块画正文，标题必须自己回答「这块代表几个」。单块
- * （`count <= 1`）返回空串 —— 那时标题与改这条之前**逐字节相同**，历史块重放不变形。
+ * （`count < minCount`）默认返回空串 —— 那时标题与改这条之前**逐字节相同**，历史块重放不变形。
+ * `minCount = 1` 给单任务合并形态用（用户 2026-12-15 定）：` (1 tasks)`。
  */
-export function taskCountSuffix(count: number, noun = "tasks"): string {
-	if (!Number.isFinite(count) || count < 2) return "";
+export function taskCountSuffix(count: number, noun = "tasks", minCount = 2): string {
+	if (!Number.isFinite(count) || count < minCount) return "";
 	return ` (${Math.floor(count)} ${noun})`;
 }
 
@@ -220,16 +222,18 @@ export function killCountSuffix(count: number): string {
 }
 
 /**
- * 折叠分组正文的那一行汇总（用户 2026-12-13 定，第二轮）：`All 5 tasks in the background.`
+ * 折叠分组正文的那一行汇总（用户 2026-12-13 定，第二轮；2026-12-15 扩到单任务）：
+ * `All 1 tasks in the background.` / `All 5 tasks in the background.`
  *
  * 早先把最新那条的「已启动 / 命令 / 日志」三行整段搬上屏，可命令一长就折成三四行，五个任务
- * 连着起时那几行几乎一模一样 —— 真正新增的信息只有下面那张表。所以多任务时正文只留这一行，
- * 其余交给表；**单块（`count <= 1`）返回 `undefined`**，照旧画完整三行（那时它就是全部信息）。
+ * 连着起时那几行几乎一模一样 —— 真正新增的信息只有下面那张表。所以有表时正文只留这一行，
+ * 其余交给表；**单任务也用同一行**（用户 2026-12-15 定）：只有一个任务时也走合并形态，
+ * 只不过表里只有一行。**0 / 异常返回 `undefined`**（保留完整三行）。
  *
  * 折行、预览截断、表都不受影响：这是「正文该写什么」，不是「怎么排」。
  */
 export function groupSummaryLine(count: number): string | undefined {
-	if (!Number.isFinite(count) || count < 2) return undefined;
+	if (!Number.isFinite(count) || count < 1) return undefined;
 	return `All ${Math.floor(count)} tasks in the background.`;
 }
 

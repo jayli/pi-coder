@@ -2228,7 +2228,34 @@ test("折叠：结果陆续回来时区里逐块接力，绝不出现「只有�
 	await h.shutdown();
 });
 
-test("折叠：标题的数量只在多成员时出现，单块与改这条之前逐字节相同", { skip }, async () => {
+test("折叠：单个任务也用合并格式（标题带 (1 tasks)、一行汇总、表一行）", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	pi.initTheme("dark");
+	await fireEvent(h, "message_start", { message: assistantMessage({ type: "toolCall", id: "solo", name: "run_in_background", arguments: {} }) });
+
+	const component = new pi.ToolExecutionComponent("run_in_background", "solo", { command: "npm test" }, {}, definition, { requestRender() {} }, h.projectDir);
+	component.setExpanded(false);
+	component.markExecutionStarted();
+	component.updateResult(runResult("solo", 1), false);
+	const lines = component.render(80).map(plain);
+	assert.equal(lines[1], "• Run in background (1 tasks)", `单任务标题也带数量：${JSON.stringify(lines[1])}`);
+	assert.equal(lines[2], "  │ All 1 tasks in the background.", `单任务正文压成汇总行：${JSON.stringify(lines[2])}`);
+	assert.ok(lines[3]!.includes("└ ┌"), `表首行接过 └：${JSON.stringify(lines[3])}`);
+	assert.match(lines.join("\n"), /→ bg_1/, "表里带焦点标记的那一行");
+	assert.ok(!lines.join("\n").includes("Started solo"), "不再显示启动三行");
+	assert.ok(!lines.join("\n").includes("Command:"), "不再显示 Command 行");
+
+	// 展开态（ctrl+o）仍画完整三行
+	component.setExpanded(true);
+	const expanded = component.render(80).map(plain);
+	assert.match(expanded.join("\n"), /Started solo in the background/, "展开态画完整正文");
+	await h.shutdown();
+});
+
+test("折叠：无快照的旧单块退回旧形态，标题与正文都不变", { skip }, async () => {
 	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
 	const h = await loadHarness();
 	await startFreshSession(h);

@@ -2,6 +2,22 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
+## Unreleased
+
+Snapshot sync of the upstream `clients/pi` commit `43f978c` (2026-12-16); no version bump, so 2.6.5 stays the package version. Extension count unchanged at **45**; suite **3121 → 3124** tests on the flagged runner (raw **3012 → 3015**, +3). The window makes a single `run_in_background` block use the merged grouping form.
+
+### Changed
+
+- **`background-tasks/` single `run_in_background` blocks use the merged form** (upstream `43f978c`): a single task with a table snapshot now renders `• Run in background (1 tasks)`, the one-line `All 1 tasks in the background.` body and a one-row overview table instead of the three-line start/command/log body. Old blocks with no snapshot keep the byte-identical three-line form, and `ctrl+o` still expands to the full body. `taskCountSuffix` gains a `minCount` parameter (default 2; the merged single-task title passes 1) and `groupSummaryLine` returns the summary line from `count >= 1`.
+- **`docs/`** — `docs/handbook.zh.md` takes the matching handbook row with the scrub preserved, and `README.md` / `docs/extensions.md` describe the single-task merged form and the updated test-file counts.
+
+### Notes
+
+- **Privacy preserved without a re-scrub pass**: the upstream commit touched only `background-tasks/` (not on the delta-7 scrub list) and one handbook row; the four extension files were copied directly and the handbook line merged with `git merge-file` (clean), so the standing delta-7 scrub was neither restored nor overwritten. Verified five ways: term sweep over `extensions/ config/ themes/ skills/ docs/handbook.zh.md` (**no hits**), per-term handbook `grep -c` (all zero), credential-shape token set-difference against `git archive HEAD` (**no additions**), hostname/IP/port set-difference against the previous handbook (**no new entries**), and real-user-path / e-mail set-difference (**no additions**).
+- **Measured on 2.6.5 + 43f978c against pi 1.10.0**, from outside the seatbelt boundary (a background task), with `PI_TEST_PI_ENTRY` at the real bundle and `--test-force-exit`: **3124 tests — 3102 pass / 2 fail / 0 cancelled / 20 skipped**; without the flag **3138 — 3116 pass / 2 fail / 0 cancelled / 20 skipped**. The **2 failures are the recorded `interrupt-marker.e2e.test.ts` baseline** and the **20 skipped** are the recorded `web-search-tree` (17) + `pi-tui-image-fix` (3) cases; the 14-test `bash-group/render.test.ts` registration drop persists unchanged. The **+3 raw** reconciles exactly: `background-tasks/group.test.ts` **47 → 49 (+2)** and `background-tasks/index.test.ts` **97 → 98 (+1)**.
+- **The extension tree loads with `errors: []` and `warnings: []`** through pi's own `discoverAndLoadExtensions` against **1.10.0**: **45 entries → 45 extension records**.
+- **Snapshot hygiene**: `diff -rq extensions` shows exactly delta 5 (`bash-command-collapse/render.test.ts`'s repo-root walk-up) plus the 21 delta-7 files; `docs/handbook.zh.md` differs from upstream only by the delta-7 scrub; `package.json` version unchanged.
+
 ## 2.6.5 — 2026-12-15
 
 Snapshot sync of the upstream `clients/pi` window `ade692e..1cac77f` (three commits, 2026-12-15). Extension count unchanged at **45**; suite **3105 → 3121** tests on the flagged runner (raw **2996 → 3012**, +16). The window extends the grouping work to `background_output` / `background_kill`, makes a single-member memory group two-line, fixes the notification head not refreshing per frame, and renames three tool-block titles.
