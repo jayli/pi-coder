@@ -388,7 +388,7 @@ pass-through），`Qwen3.8-Max-DogFooding` 则对应 `gateway/config.yaml` 里�
 ### 主题文件
 
 **五套皮肤的共同约定之一：`toolTitle` 一律指向前景色**（用户 2026-12-05 定）。工具调用的标题词
-（`• Run` / `• Edit` / `• task_set` / `• background_output` …）现在全线是「`•` 圆点 `dim` + 标题词
+（`• Run` / `• Edit` / `• task_set` / `• Background output` …）现在全线是「`•` 圆点 `dim` + 标题词
 前景色 + 加粗」，与 codex 的 `• ` + bold 同形 —— 标题不再用自己的颜色去区分，区分靠**字重**。
 `pi-coder-1337` 从 `funcBlue` 改成 `fg`（`#f8f8f2`），其余四套同批跟上：ayu `fg`（`#BFBDB6`）、
 catppuccin `fg`（`#f8f8f2`）、coffee / nightfox `fg`（各为 `#f8f8f2`，它们本来就跟 1337 共用底色与

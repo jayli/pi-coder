@@ -107,6 +107,8 @@ The **2.6.5 sync** (upstream `ade692e..1cac77f`, three commits, 2026-12-15) adds
 
 The **43f978c sync** (upstream `1cac77f..43f978c`, one commit, 2026-12-16, no version bump) adds **+3** (3121 → 3124 flagged; raw 3012 → 3015) — `background-tasks/group.test.ts` 47 → 49 (+2) and `background-tasks/index.test.ts` 97 → 98 (+1). The raw and flagged deltas agree exactly.
 
+The **24cb067 sync** (upstream `43f978c..24cb067`, one commit, 2026-12-16, no version bump) adds **0** (3124 flagged / 3138 unflagged unchanged): only a tool-title string and its assertion changed.
+
 The **20 skipped** are the whole `web-search-tree/index.test.ts` suite (**17**, it resolves `pi-web-access` from `~/.pi/agent/npm` and skips when that copy is absent) plus **3** real-pi cases in `pi-tui-image-fix/patch.test.ts` that skip when they cannot resolve the installed bundle the same way. **Nothing is cancelled any more on pi 1.10.0**: through 2.6.1 `--test-force-exit` cancelled `theme-extra/colors.test.ts`'s equivalence case, and that file now reports 8 of 8 with the flag as well as without it. The **2 failures are the recorded baseline**, not noise: they are `interrupt-marker`'s tool-phase marker cases described above and they reproduce in `clients/pi/` (8 tests, 6 pass, 2 fail there too). The `markdownTransformer` class that dominated 2.5.7–2.5.9 is gone — upstream rewrote that harness with `/thinkflow` (see above) — and so is the `pi-tui-image-fix` fixture-aliasing class recorded in 2.5.8.
 
 Run inside a pi session instead, the same suite reports 23 fewer passes and 23 more skips (the real-sandbox cases declared skipped rather than executed). That is not comparable test-for-test to the row above; the total is unchanged.

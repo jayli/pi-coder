@@ -1297,7 +1297,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "background_output",
 		label: "Background Output",
-		...bgToolRenderers("background_output", { summarizeBody: true, grouped: true, groupSuffix: outputCountSuffix }),
+		...bgToolRenderers("background_output", { summarizeBody: true, grouped: true, groupSuffix: outputCountSuffix, title: "Background output" }),
 		description: [
 			"Read the output of a background task started with run_in_background.",
 			"Incremental by default: each call returns only what was produced since the previous read. Pass offset to re-read from an absolute character position.",

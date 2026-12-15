@@ -1189,7 +1189,7 @@ test("标题行：执行中（结果未到）是灰 • 工具名、无标记", 
 	const definition = h.extension.tools.get("background_output")!.definition as any;
 	const ctx = renderContext({ isPartial: true });
 	const title = plain(definition.renderCall({}, plainTheme, ctx).render(80)[0]!);
-	assert.equal(title, "• background_output", `执行中标题（顶格）：${JSON.stringify(title)}`);
+	assert.equal(title, "• Background output", `执行中标题（顶格）：${JSON.stringify(title)}`);
 	await h.shutdown();
 });
 
