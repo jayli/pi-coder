@@ -27,6 +27,7 @@ import {
 	memoryMetaKeyLength,
 	memoryReadGroupCountText,
 	memoryReadGroupRowSegments,
+	memoryReadGroupRowSegmentLines,
 	memoryPreviewRows,
 	memoryReadBodyLines,
 	memoryReadHeaderLineCount,
@@ -328,6 +329,58 @@ describe("Memory Read / Memory Write 合并组行（1. name: description）", ()
 		const width = segments.reduce((sum, segment) => sum + visibleWidth(segment.text), 0);
 		assert.ok(width <= 18, `宽度 ${width} 不得超预算`);
 		assert.ok(segments.at(-1)!.text.endsWith("…"));
+	});
+});
+
+describe("单成员组允许一条记录占两行（用户 2026-12-15 定）", () => {
+	const joinLines = (lines: ReturnType<typeof memoryReadGroupRowSegmentLines>): string[] =>
+		lines.map((segments) => segments.map((segment) => segment.text).join(""));
+
+	it("maxLines=1 时与 memoryReadGroupRowSegments 逐字节相同", () => {
+		const entry = { index: 1, name: "alpha", description: "a very long description here" };
+		assert.deepEqual(memoryReadGroupRowSegmentLines(entry, 20, 1), [memoryReadGroupRowSegments(entry, 20)]);
+		assert.deepEqual(memoryReadGroupRowSegmentLines(entry, 20), [memoryReadGroupRowSegments(entry, 20)]);
+	});
+
+	it("单行放得下时不为了凑两行而折行", () => {
+		const entry = { index: 1, name: "one", description: "短描述" };
+		assert.equal(memoryReadGroupRowSegmentLines(entry, 80, 2).length, 1);
+	});
+
+	it("放不下时折成两行：第一行 序号+名字+描述前半，第二行描述续行", () => {
+		const entry = { index: 1, name: "alpha", description: "01234567890123456789" };
+		const lines = memoryReadGroupRowSegmentLines(entry, 20, 2);
+		assert.equal(lines.length, 2);
+		assert.deepEqual(lines[0]!.slice(0, 3), [
+			{ slot: "muted", text: "1. " },
+			{ slot: "syntaxKeyword", text: "alpha" },
+			{ slot: "muted", text: ": " },
+		]);
+		assert.deepEqual(lines[0]![3], { slot: "text", text: "0123456789" });
+		assert.deepEqual(lines[1], [{ slot: "text", text: "0123456789" }]);
+		for (const line of lines) {
+			const width = line.reduce((sum, segment) => sum + visibleWidth(segment.text), 0);
+			assert.ok(width <= 20, `行宽 ${width} 不得超预算`);
+		}
+		assert.equal(joinLines(lines).join(""), "1. alpha: 01234567890123456789");
+	});
+
+	it("超过两行才截断补 …（第二行末尾）", () => {
+		const entry = {
+			index: 1,
+			name: "alpha",
+			description: "0123456789".repeat(10),
+		};
+		const lines = memoryReadGroupRowSegmentLines(entry, 20, 2);
+		assert.equal(lines.length, 2);
+		assert.ok(joinLines([lines[1]!])[0]!.endsWith("…"));
+		const second = lines[1]!.reduce((sum, segment) => sum + visibleWidth(segment.text), 0);
+		assert.ok(second <= 20);
+	});
+
+	it("名字自己就放不下 → 沿用单行截断回退", () => {
+		const entry = { index: 1, name: "very-long-memory-name", description: "desc" };
+		assert.deepEqual(memoryReadGroupRowSegmentLines(entry, 10, 2), [memoryReadGroupRowSegments(entry, 10)]);
 	});
 });
 

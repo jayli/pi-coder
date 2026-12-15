@@ -317,7 +317,7 @@ test("codemode 块：圆点列 0、正文列 2，命令行带状态圆点", { sk
 	assert.equal(lines[0], "", "第 0 行是 pi 的固定留白");
 	assert.equal(firstColumn(lines[1]!), 0, `块首行该以圆点开头：${JSON.stringify(lines[1])}`);
 	assert.equal(lines[1]!.slice(0, 2), `${BAR} `, `圆点后面接一格空格：${JSON.stringify(lines[1])}`);
-	assert.equal(lines[1]!.slice(2, 10), "codemode", `工具名该从列 2 开始：${JSON.stringify(lines[1])}`);
+	assert.equal(lines[1]!.slice(2, 11), "Code Mode", `工具名该从列 2 开始：${JSON.stringify(lines[1])}`);
 	// 代码正文也从列 2 开始（与 `codemode` 的 `c` 同列）
 	const codeLine = lines.find((l) => l.includes("const PI_PKG"));
 	assert.ok(codeLine, "代码正文必须出现");
@@ -326,15 +326,15 @@ test("codemode 块：圆点列 0、正文列 2，命令行带状态圆点", { sk
 
 test("codemode 块：标题右侧状态 —— 执行中 (doing)、结束 (done)", { skip }, () => {
 	const pending = trimmed(text({ noResult: true }));
-	assert.ok(pending[1]!.includes("codemode (doing)"), `未出结果时标题带 (doing)：${JSON.stringify(pending[1])}`);
+	assert.ok(pending[1]!.includes("Code Mode (doing)"), `未出结果时标题带 (doing)：${JSON.stringify(pending[1])}`);
 	assert.equal(pending[1]!.includes("(done)"), false);
 	const partial = trimmed(text({ partial: true }));
-	assert.ok(partial[1]!.includes("codemode (doing)"), `流式中标题带 (doing)：${JSON.stringify(partial[1])}`);
+	assert.ok(partial[1]!.includes("Code Mode (doing)"), `流式中标题带 (doing)：${JSON.stringify(partial[1])}`);
 	const done = trimmed(text());
-	assert.ok(done[1]!.includes("codemode (done)"), `结束后标题带 (done)：${JSON.stringify(done[1])}`);
+	assert.ok(done[1]!.includes("Code Mode (done)"), `结束后标题带 (done)：${JSON.stringify(done[1])}`);
 	assert.equal(done[1]!.includes("(doing)"), false);
 	const expanded = trimmed(text({ expanded: true }));
-	assert.ok(expanded[1]!.includes("codemode (done)"), `展开态标题也带 (done)：${JSON.stringify(expanded[1])}`);
+	assert.ok(expanded[1]!.includes("Code Mode (done)"), `展开态标题也带 (done)：${JSON.stringify(expanded[1])}`);
 });
 
 test("codemode 块：整块没有底色（三种状态底都不画）", { skip }, () => {
@@ -408,7 +408,7 @@ test("codemode 块：代码折叠提示行挂 `│ ` 而不是吃掉 `└ `", { 
 
 test("codemode 块：折叠态代码只显示 4 行，超长行单行缩略不折行", { skip }, () => {
 	const lines = trimmed(text());
-	const titleIndex = lines.findIndex((l) => l.slice(2, 10) === "codemode");
+	const titleIndex = lines.findIndex((l) => l.slice(2, 11) === "Code Mode");
 	const hintIndex = lines.findIndex((l) => l.includes("... (2 more lines, ctrl+o to expand)"));
 	const codeLines = lines.slice(titleIndex + 1, hintIndex);
 	assert.equal(codeLines.length, 4, `只该显示 4 行代码：${JSON.stringify(codeLines)}`);

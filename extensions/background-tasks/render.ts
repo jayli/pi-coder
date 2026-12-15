@@ -193,14 +193,30 @@ export interface BgToolTitleParts {
 }
 
 /**
- * 折叠分组的标题后缀（用户 2026-12-13 定）：` (5 tasks)`。
+ * 标题的数量后缀（用户 2026-12-13 定）：` (5 tasks)` / ` (4 outputs)`。
  *
- * 连续起任务时只剩最后一块画正文，标题必须自己回答「这块代表几个」。单块（`count <= 1`）
- * 返回空串 —— 那时标题与改这条之前**逐字节相同**，历史块重放不变形。
+ * 连续调用折叠成一块后只剩一块画正文，标题必须自己回答「这块代表几个」。单块
+ * （`count <= 1`）返回空串 —— 那时标题与改这条之前**逐字节相同**，历史块重放不变形。
  */
-export function taskCountSuffix(count: number): string {
+export function taskCountSuffix(count: number, noun = "tasks"): string {
 	if (!Number.isFinite(count) || count < 2) return "";
-	return ` (${Math.floor(count)} tasks)`;
+	return ` (${Math.floor(count)} ${noun})`;
+}
+
+/**
+ * `background_output` 折叠分组的标题后缀（用户 2026-12-15 定）：` (4 outputs)`。
+ *
+ * 与 `taskCountSuffix` 同一个理由，只是名词换掉 —— 这些块读的是输出、不是任务。
+ */
+export function outputCountSuffix(count: number): string {
+	return taskCountSuffix(count, "outputs");
+}
+
+/**
+ * `background_kill` 折叠分组的标题后缀（用户 2026-12-15 定）：` (N kills)`。
+ */
+export function killCountSuffix(count: number): string {
+	return taskCountSuffix(count, "kills");
 }
 
 /**
@@ -227,6 +243,17 @@ export function groupSummaryLine(count: number): string | undefined {
 export function batchSummaryLine(count: number): string | undefined {
 	if (!Number.isFinite(count) || count < 2) return undefined;
 	return `${Math.floor(count)} background tasks finished.`;
+}
+
+/**
+ * 终态通知折叠组的标题后缀（用户 2026-12-15 定）：` (10 tasks finished)`。
+ *
+ * 折叠成一块后只剩最新那条的标题，标题必须自己回答「这一批一共结束了几个」。单成员
+ * （`count <= 1`）返回空串 —— 那时标题与改这条之前逐字节相同。
+ */
+export function noticeCountSuffix(count: number): string {
+	if (!Number.isFinite(count) || count < 2) return "";
+	return ` (${Math.floor(count)} tasks finished)`;
 }
 
 /** 终态通知标题行该画什么：点的色槽 + 行末标记（恒为 `✔`，与点同色）。 */

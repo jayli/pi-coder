@@ -1069,7 +1069,7 @@ const BG_WAIT_NO_RUN = {
 	details: { mode: "management", results: [] },
 };
 
-test("bg_wait 的展示：标题只有 • bg_wait、正文挂树、无标记、不画任务表", { skip }, async () => {
+test("bg_wait 的展示：标题只有 • Background wait、正文挂树、无标记、不画任务表", { skip }, async () => {
 	const h = await loadHarness();
 	const renderers = (h.extension.toolRenderers ?? [])[0]!("bg_wait", () => undefined) as any;
 	assert.ok(renderers);
@@ -1078,7 +1078,7 @@ test("bg_wait 的展示：标题只有 • bg_wait、正文挂树、无标记、
 	assert.deepEqual(lines, ['  └ No active run matched "bg_1". Nothing to wait for.'], `单行正文直接挂 └：${JSON.stringify(lines)}`);
 
 	const title = plain(renderers.renderCall({ id: "bg_1", timeoutMs: 240_000 }, plainTheme, ctx).render(80)[0]!);
-	assert.equal(title, "• bg_wait", `标题只留工具名（新形态与另三个块一致）：${JSON.stringify(title)}`);
+	assert.equal(title, "• Background wait", `标题只留工具名（新形态与另三个块一致）：${JSON.stringify(title)}`);
 	assert.ok(!title.includes("✔") && !title.includes("✘"), "工具块不打任何标记");
 	assert.ok(!lines.join("\n").includes("┌"), "bg_wait 不带任务总览表");
 	await h.shutdown();
@@ -1146,7 +1146,7 @@ test("bg_wait 整块无底色：真组件渲染后不含背景 SGR，且尾部�
 	assert.notEqual(raw[raw.length - 1]!.trim(), "", "最后一行不是空行（无下边界空行）");
 	for (const line of raw) assert.ok(!line.includes("\x1b[48"), `不该有背景 SGR：${JSON.stringify(line)}`);
 	const visible = raw.map(plain).filter((line) => line.trim() !== "");
-	assert.equal(visible[0], "• bg_wait", `标题行顶格：${JSON.stringify(visible[0])}`);
+	assert.equal(visible[0], "• Background wait", `标题行顶格：${JSON.stringify(visible[0])}`);
 	assert.equal(visible[1], '  └ No active run matched "bg_1". Nothing to wait for.', `正文挂树：${JSON.stringify(visible[1])}`);
 	assert.equal(visible.length, 2, `除 pi 固定的上方一行留白外，上下都不多空行：${JSON.stringify(visible)}`);
 	await h.shutdown();
@@ -1162,7 +1162,7 @@ test("标题行：成功 / ok:false 都只有 • 工具名（工具块无任何
 	definition.renderResult(RUN_RESULT, { expanded: false, isPartial: false }, plainTheme, okCtx);
 	const okTitle = plain(definition.renderCall({}, plainTheme, okCtx).render(80)[0]!);
 	// 工具块不打任何标记：✔ 只属于终态通知，✘ 对工具块也是多余的（圆点已表达结局）。
-	assert.equal(okTitle, "• run_in_background", `成功标题（顶格、无标记）：${JSON.stringify(okTitle)}`);
+	assert.equal(okTitle, "• Run in background", `成功标题（顶格、无标记）：${JSON.stringify(okTitle)}`);
 	assert.ok(!okTitle.includes("✔") && !okTitle.includes("✘"), "工具块不该出现任何标记");
 	// 成功与 pending / declined 的可见文本相同，区分只在圆点颜色：成功走 success（绿）。
 	const okPainted = definition.renderCall({}, paintedTheme, okCtx).render(80)[0]!;
@@ -1177,7 +1177,7 @@ test("标题行：成功 / ok:false 都只有 • 工具名（工具块无任何
 		noCtx,
 	);
 	const noTitle = plain(definition.renderCall({}, plainTheme, noCtx).render(80)[0]!);
-	assert.equal(noTitle, "• run_in_background", `declined 标题（无 ✘）：${JSON.stringify(noTitle)}`);
+	assert.equal(noTitle, "• Run in background", `declined 标题（无 ✘）：${JSON.stringify(noTitle)}`);
 	assert.ok(!noTitle.includes("✔") && !noTitle.includes("✘"), "declined 也不该出现任何标记");
 	const noPainted = definition.renderCall({}, paintedTheme, noCtx).render(80)[0]!;
 	assert.match(noPainted, /dim\(\u2022\)/, "declined 圆点走 dim 槽（灰）");
@@ -1726,10 +1726,10 @@ test("整块无底色：self 壳经 pi 真实组件渲染后不含背景 SGR（\
 		assert.ok(!line.includes("\x1b[48"), `不该有背景 SGR：${JSON.stringify(line)}`);
 	}
 	const visible = raw.map(plain).filter((line) => line.trim() !== "");
-	assert.ok(visible[0]!.startsWith("• run_in_background"), `标题行顶格（圆点前无空格）：${JSON.stringify(visible[0])}`);
+	assert.ok(visible[0]!.startsWith("• Run in background"), `标题行顶格（圆点前无空格）：${JSON.stringify(visible[0])}`);
 	assert.ok(!visible[0]!.includes("✔"), "工具块成功不打 ✔（对号只属于终态通知）");
-	assert.equal(visible[0]!.indexOf("r"), 2, `标题里 r 在列 2：${JSON.stringify(visible[0])}`);
-	// 树符与标题对齐：`│` / `└` 在列 2，正好是 `run_in_background` 首字母 r 的正下方
+	assert.equal(visible[0]![2], "R", `标题里 R 在列 2：${JSON.stringify(visible[0])}`);
+	// 树符与标题对齐：`│` / `└` 在列 2，正好是 `Run in background` 首字母 R 的正下方
 	for (const line of visible.slice(1)) {
 		assert.equal(line.search(/[│└]/), 2, `树符应在列 2（与 r 对齐）：${JSON.stringify(line)}`);
 	}
@@ -2160,7 +2160,7 @@ test("折叠：连续起 3 个任务只剩最后一块画，标题带 (3 tasks)"
 	assert.deepEqual(second.render(80), [], "第二块也被折叠");
 	const thirdLines = third.render(80).map(plain);
 	assert.equal(thirdLines[0], "", "self 壳固定的首行留白");
-	assert.equal(thirdLines[1], "• run_in_background (3 tasks)", `标题带数量：${JSON.stringify(thirdLines[1])}`);
+	assert.equal(thirdLines[1], "• Run in background (3 tasks)", `标题带数量：${JSON.stringify(thirdLines[1])}`);
 	// 多任务分组只留一行汇总（用户 2026-12-13 定，第二轮）：三行「已启动 / 命令 / 日志」都被表替代。
 	// 有表时正文树不闭合（`└ ` 交给表格首行），所以这一行是 `│ `
 	assert.equal(thirdLines[2], "  │ All 3 tasks in the background.", `正文压成一行汇总：${JSON.stringify(thirdLines[2])}`);
@@ -2172,7 +2172,7 @@ test("折叠：连续起 3 个任务只剩最后一块画，标题带 (3 tasks)"
 	first.setExpanded(true);
 	const expanded = first.render(80).map(plain);
 	assert.match(expanded.join("\n"), /Started c1 in the background/, "展开态第一块画自己的正文");
-	assert.match(expanded[1]!, /run_in_background/, "展开态仍有标题");
+	assert.match(expanded[1]!, /Run in background/, "展开态仍有标题");
 	await h.shutdown();
 });
 
@@ -2206,7 +2206,7 @@ test("折叠：结果陆续回来时区里逐块接力，绝不出现「只有�
 	// 结果还没到：只画一行标题（有数量），正文与表都没有 —— 但不该是整块空白。
 	const before = visible();
 	assert.equal(before.length, 1, `没有结果时只剩一行标题：${JSON.stringify(before)}`);
-	assert.equal(before[0], "• run_in_background (3 tasks)");
+	assert.equal(before[0], "• Run in background (3 tasks)");
 
 	// 每回来一个结果，区里就必须出现那个任务的正文 —— 这是用户报的那处观感问题的核心断言。
 	for (const [index, id] of ["r1", "r2", "r3"].entries()) {
@@ -2222,7 +2222,7 @@ test("折叠：结果陆续回来时区里逐块接力，绝不出现「只有�
 			`数量始终在：${JSON.stringify(lines)}`,
 		);
 		// 同时只有一个块在画（接力，不是叠加）：任一时刻只有一份标题行。
-		const titles = lines.filter((line: string) => line.includes("run_in_background"));
+		const titles = lines.filter((line: string) => line.includes("Run in background"));
 		assert.equal(titles.length, 1, `同时只留一块在画：${JSON.stringify(titles)}`);
 	}
 	await h.shutdown();
@@ -2241,7 +2241,7 @@ test("折叠：标题的数量只在多成员时出现，单块与改这条之�
 	component.markExecutionStarted();
 	component.updateResult(runResult("solo"), false);
 	const lines = component.render(80).map(plain);
-	assert.equal(lines[1], "• run_in_background", `单块标题不带数量：${JSON.stringify(lines[1])}`);
+	assert.equal(lines[1], "• Run in background", `单块标题不带数量：${JSON.stringify(lines[1])}`);
 	assert.ok(!lines.join("\n").includes("tasks)"), "单块没有 (N tasks)");
 	await h.shutdown();
 });
@@ -2305,15 +2305,16 @@ test("折叠：Thinking / 别的工具调用断组，但旁白不断（用户 20
 	await h.shutdown();
 });
 
-test("折叠：background_output / background_kill 永远不参与折叠", { skip }, async () => {
+test("折叠：连续 background_output 折成一组（标题带 (N outputs)）", { skip }, async () => {
 	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
 	const h = await loadHarness();
 	await startFreshSession(h);
 	pi.initTheme("dark");
-	// 两个相邻的 background_output 块：都画自己的正文（它们讲的是不同的增量读）
+	// 一条消息里连着读 3 个任务的输出 → 一个 background_output 分组（用户 2026-12-15 定）
 	await fireEvent(h, "message_start", { message: assistantMessage(
 		{ type: "toolCall", id: "o1", name: "background_output", arguments: {} },
 		{ type: "toolCall", id: "o2", name: "background_output", arguments: {} },
+		{ type: "toolCall", id: "o3", name: "background_output", arguments: {} },
 	) });
 	const definition = h.extension.tools.get("background_output")!.definition as any;
 	const mount = (id: string) => {
@@ -2321,10 +2322,82 @@ test("折叠：background_output / background_kill 永远不参与折叠", { ski
 		component.setExpanded(false);
 		component.markExecutionStarted();
 		component.updateResult({ content: [{ type: "text", text: `output of ${id}` }], details: { ok: true } }, false);
-		return component.render(80).map(plain);
+		return component;
 	};
-	assert.match(mount("o1").join("\n"), /output of o1/);
-	assert.match(mount("o2").join("\n"), /output of o2/);
+	const blocks = ["o1", "o2", "o3"].map(mount);
+	const renders = blocks.map((component) => component.render(80).map(plain));
+	assert.deepEqual(renders[0], [], "第一个被顶替成 0 行");
+	assert.deepEqual(renders[1], [], "第二个被顶替成 0 行");
+	assert.ok(renders[2].join("\n").includes("output of o3"), "只留最新那块画正文");
+	assert.ok(renders[2][1]!.includes("(3 outputs)"), `标题带数量：${JSON.stringify(renders[2][1])}`);
+	await h.shutdown();
+});
+
+test("折叠：连续 background_kill 折成一组（标题带 (N kills)）", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	pi.initTheme("dark");
+	// 一条消息里连着杀 3 个任务 → 一个 background_kill 分组（用户 2026-12-15 定）
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "toolCall", id: "k1", name: "background_kill", arguments: {} },
+		{ type: "toolCall", id: "k2", name: "background_kill", arguments: {} },
+		{ type: "toolCall", id: "k3", name: "background_kill", arguments: {} },
+	) });
+	const killDef = h.extension.tools.get("background_kill")!.definition as any;
+	const mountKill = (id: string) => {
+		const component = new pi.ToolExecutionComponent("background_kill", id, { id: "bg_1" }, {}, killDef, { requestRender() {} }, h.projectDir);
+		component.setExpanded(false);
+		component.markExecutionStarted();
+		component.updateResult({ content: [{ type: "text", text: `killed ${id}` }], details: { ok: true } }, false);
+		return component;
+	};
+	const blocks = ["k1", "k2", "k3"].map(mountKill);
+	const renders = blocks.map((component) => component.render(80).map(plain));
+	assert.deepEqual(renders[0], [], "第一个被顶替成 0 行");
+	assert.deepEqual(renders[1], [], "第二个被顶替成 0 行");
+	assert.ok(renders[2].join("\n").includes("killed k3"), "只留最新那块画正文");
+	assert.ok(renders[2][1]!.includes("(3 kills)"), `标题带数量：${JSON.stringify(renders[2][1])}`);
+	await h.shutdown();
+});
+
+test("折叠：run_in_background 与 background_output 各自成组，不混在一起", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	pi.initTheme("dark");
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "toolCall", id: "r1", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "r2", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "p1", name: "background_output", arguments: {} },
+		{ type: "toolCall", id: "p2", name: "background_output", arguments: {} },
+	) });
+	const runDef = h.extension.tools.get("run_in_background")!.definition as any;
+	const outDef = h.extension.tools.get("background_output")!.definition as any;
+	const mountRun = (id: string) => {
+		const c = new pi.ToolExecutionComponent("run_in_background", id, { command: "sleep 2" }, {}, runDef, { requestRender() {} }, h.projectDir);
+		c.setExpanded(false);
+		c.markExecutionStarted();
+		c.updateResult(runResult(id, 2), false);
+		return c;
+	};
+	const mountOut = (id: string) => {
+		const c = new pi.ToolExecutionComponent("background_output", id, { id: "bg_1" }, {}, outDef, { requestRender() {} }, h.projectDir);
+		c.setExpanded(false);
+		c.markExecutionStarted();
+		c.updateResult({ content: [{ type: "text", text: `output of ${id}` }], details: { ok: true } }, false);
+		return c;
+	};
+	const r1 = mountRun("r1");
+	const r2 = mountRun("r2");
+	const p1 = mountOut("p1");
+	const p2 = mountOut("p2");
+	assert.deepEqual(r1.render(80), [], "r1 折叠到它自己那组");
+	assert.ok(r2.render(80).map(plain)[1]!.includes("(2 tasks)"), "r 组只有 2 个");
+	assert.deepEqual(p1.render(80), [], "p1 折叠到它自己那组");
+	const p2Lines = p2.render(80).map(plain);
+	assert.ok(p2Lines.join("\n").includes("output of p2"));
+	assert.ok(p2Lines[1]!.includes("(2 outputs)"), `output 组只有 2 个、不混进 run 组：${JSON.stringify(p2Lines[1])}`);
 	await h.shutdown();
 });
 
@@ -2349,7 +2422,7 @@ test("折叠：会话开始（/resume）从会话记录重建分组", { skip }, 
 	// 前两块折叠成 0 行。这就是「区里永远不是空的」。
 	assert.deepEqual(definition.renderCall({}, plainTheme, ctxOf("h1")).render(80), [], "h1 被折叠");
 	assert.deepEqual(definition.renderCall({}, plainTheme, ctxOf("h2")).render(80), [], "h2 被折叠");
-	assert.equal(title("h3"), "• run_in_background (3 tasks)", `历史重建后标题带数量：${JSON.stringify(title("h3"))}`);
+	assert.equal(title("h3"), "• Run in background (3 tasks)", `历史重建后标题带数量：${JSON.stringify(title("h3"))}`);
 
 	// 结果陆续回来（历史重建时 pi 逐块调 renderResult）→ 画区移交给**最新已有结果**的那块，
 	// 被顶替的立刻折叠成 0 行。
@@ -2460,7 +2533,7 @@ test("head 渲染：标题=最新 id，正文一行 status，表列本组成员�
 	for (const m of members) registerNotice(m);
 
 	const lines = renderer({ customType: NOTICE_ENTRY_TYPE, data: members[0] }, { expanded: false }, plainTheme).render(80).map(plain);
-	assert.equal(lines[0], "• Background task bg_3 finished ✔", `标题用最新 id：${JSON.stringify(lines[0])}`);
+	assert.equal(lines[0], "• Background task bg_3 finished (3 tasks finished) ✔", `标题用最新 id + 数量摘要：${JSON.stringify(lines[0])}`);
 	assert.match(lines[1]!, /bg_3 finished successfully/, `正文只有一行 status：${JSON.stringify(lines[1])}`);
 	assert.ok(!lines.join("\n").includes("Command: cmd bg_3"), "不画 Command 行");
 	assert.ok(!lines.join("\n").includes("Full log:"), "不画 Full log 行");
@@ -2472,6 +2545,34 @@ test("head 渲染：标题=最新 id，正文一行 status，表列本组成员�
 	assert.equal(renderer({ customType: NOTICE_ENTRY_TYPE, data: members[1] }, { expanded: false }, plainTheme), undefined);
 	// 未登记的组 ⇒ undefined
 	assert.equal(renderer({ customType: NOTICE_ENTRY_TYPE, data: noticeData("other", true, "bg_9") }, { expanded: false }, plainTheme), undefined);
+	await h.shutdown();
+});
+
+test("head 同一组件实例随后续成员长行（每帧现读组状态，不缓存注册时快照）", { skip }, async () => {
+	const h = await loadHarness();
+	resetNoticeGroups();
+	armNoticeGrouping();
+	const renderer = h.extension.entryRenderers!.get(NOTICE_ENTRY_TYPE) as any;
+	const head = noticeData("grow", true, "bg_1");
+	registerNotice(head);
+	// pi 的真实时序：head 先建组件；后续成员只 registerNotice + 追加 member entry，
+	// 只会 `requestRender` 重画这个已有组件（不重建）。
+	const component = renderer({ customType: NOTICE_ENTRY_TYPE, data: head }, { expanded: false }, plainTheme);
+	assert.equal(component.render(80).map(plain)[0], "• Background task bg_1 finished ✔", "单成员标题逐字节不变");
+	for (let i = 2; i <= 7; i++) registerNotice(noticeData("grow", false, `bg_${i}`));
+	const joined = component.render(80).map(plain).join("\n");
+	assert.match(joined, /Background task bg_7 finished/, "标题跟着最新成员走");
+	assert.match(joined, /\(7 tasks finished\)/, `标题带数量摘要：${joined}`);
+	assert.match(joined, /bg_7 finished successfully/, "正文用最新那行 status");
+	for (let i = 1; i <= 7; i++) assert.ok(joined.includes(`bg_${i}`), `bg_${i} 在组表里`);
+	assert.match(joined, /→ bg_7/, "最新成员带 →");
+
+	// 第 8 条：组表上限 7、最旧一条被折叠成 `…+N tasks` 行
+	registerNotice(noticeData("grow", false, "bg_8"));
+	const eight = component.render(80).map(plain).join("\n");
+	assert.match(eight, /→ bg_8/, "最新成员换成 bg_8");
+	assert.match(eight, /…\+1 tasks/, `超 7 条折叠行：${eight}`);
+	assert.ok(!/\bbg_1\b/.test(eight.replace(/…\+1 tasks/, "")), "最早那条不再占一行");
 	await h.shutdown();
 });
 

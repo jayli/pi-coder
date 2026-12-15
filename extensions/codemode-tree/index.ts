@@ -269,7 +269,8 @@ export default function (pi: ExtensionAPI) {
 					(width) => {
 						const rendered = [...inner.render(contentWidth(width))];
 						if (rendered.length > 0) {
-							rendered[0] = `${rendered[0]!.replace(/\s+$/, "")}${statusSuffix(theme, context.isPartial === true)}`;
+							// title 单词用 `Code Mode`（用户 2026-12-15 定），内置渲染器写的是 `codemode`
+							rendered[0] = `${rendered[0]!.replace("codemode", "Code Mode").replace(/\s+$/, "")}${statusSuffix(theme, context.isPartial === true)}`;
 						}
 						return withCallGutter(rendered, theme.fg(dotSlot, "•"), theme.fg("dim", "│ "), isConnected());
 					},
@@ -278,7 +279,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 
-			const title = `${theme.fg("toolTitle", theme.bold("codemode"))}${statusSuffix(theme, context.isPartial === true)}`;
+			const title = `${theme.fg("toolTitle", theme.bold("Code Mode"))}${statusSuffix(theme, context.isPartial === true)}`;
 			const code = typeof args?.code === "string" ? args.code : null;
 			const lines: string[] = [];
 			if (code === null) {

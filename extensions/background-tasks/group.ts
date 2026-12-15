@@ -1,5 +1,5 @@
 /**
- * background-tasks/group.ts —— 连续 `run_in_background` 调用折叠成**一整块**的共享状态。
+ * background-tasks/group.ts —— 连续 `run_in_background` / `background_output` 调用折叠成**一整块**的共享状态。
  *
  * 用户 2026-12-13 定：一次起 5 个后台任务时，屏幕上原来是 5 个几乎一样的块 —— 每个都带
  * 自己的「已启动 / 命令 / 日志」三行，而且**每块都把整张总览表再贴一遍**（第 N 块里前 N-1
@@ -29,19 +29,21 @@
  *      最后一个工具也返回结果才显示正文，五个任务在跑的那整段里区里只剩一行标题、下方空白，
  *      全部启动后才一次性跳出完整表格。改成「最新已出结果的那块」之后，第一个结果一到就有
  *      三行正文 + 表格，之后每回来一个就接力一次 —— 表格行数随之一行一行长起来。
- *   2. **标题带数量**：`(N tasks)` 只在 N > 1 时出现（`render.ts` 的 `taskCountSuffix`），
- *      单块时标题与改这条之前逐字节相同 —— 历史块重放不变形。
+ *   2. **标题带数量**：`(N tasks)` / `(N outputs)` / `(N kills)` 只在 N > 1 时出现（`render.ts` 的
+ *      `taskCountSuffix` / `outputCountSuffix` / `killCountSuffix`），单块时标题与改这条之前逐字节相同 —— 历史块
+ *      重放不变形。
  *   3. **展开态（ctrl+o）不折叠**：每块各画自己的正文。折叠是「默认视图」，要看全用 pi
  *      自己的展开键，与 explored-group 同一套口径。
  *
  * ## 断组规则（与 explored-group 同源，用户 2026-12-13 定）
  *
- * 一个分组 = **不被打断的最长连续 `run_in_background` 序列**（可跨 assistant 消息）。以下
+ * 一个分组 = **不被打断的最长连续同工具序列**（可跨 assistant 消息）。以下
  * 任一出现即封口：
  *
  *   - **非空** `thinking` 块（空块不断 —— `deepseek-flash` 每轮都会开一个空 thinking 块）
  *   - `user` 消息
- *   - 任何**其它**工具调用（`background_output` / `background_kill` / `bg_wait` / bash …）
+ *   - 任何**其它**工具调用（换一种可折叠工具也算：`run_in_background` / `background_output` /
+ *     `background_kill` 各自成组；`bg_wait` / bash 等直接封口）
  *
  * 不在列表里的一律不断 —— 换了 assistant 消息也不断（模型常在一条消息里连起几个，也会
  * 分两条消息起：实测 mc-heavy 会话就是 `text | bg` 然后下一条消息 `bg`）。
@@ -82,11 +84,24 @@
  * 从 `ctx.sessionManager.buildContextEntries()` 重放一遍 —— 与流式期间走**同一个**函数。
  */
 
-/** 参与折叠的工具名（本扩展自己注册的那个）。 */
+/** 参与折叠的工具名（本扩展自己注册的三个：起任务、读输出、杀任务）。 */
 export const GROUPED_TOOL = "run_in_background";
+export const GROUPED_OUTPUT_TOOL = "background_output";
+export const GROUPED_KILL_TOOL = "background_kill";
+
+/**
+ * 某个工具名是否参与「连续调用折叠成一整块」（用户 2026-12-15 定：`background_output`
+ * 与 `background_kill` 也折叠）。不同工具混进同一组会互相干扰（起任务 / 读输出 / 杀任务是
+ * 三种不同的陈述），所以分组按工具名隔离（见 `register`）。
+ */
+export function isGroupedTool(name: unknown): name is string {
+	return name === GROUPED_TOOL || name === GROUPED_OUTPUT_TOOL || name === GROUPED_KILL_TOOL;
+}
 
 /** 一个分组：成员是 toolCallId，顺序 = 调用顺序（**最后一个**是最新启动的那个）。 */
 interface Group {
+	/** 组内工具名：不同可折叠工具不混进同一个组。 */
+	tool: string;
 	members: string[];
 	/**
 	 * 已经有**结果**到达的成员（`renderResult` 时登记）。
@@ -181,9 +196,9 @@ function setMemberInvalidate(id: string | undefined, invalidate: () => void): vo
  *
  * 两个动作绑在一起，因为它们的调用点总在一起；分开写只会读出一堆重复两行的调用。
  */
-export function registerWithInvalidate(id: string | undefined, invalidate: () => void): void {
+export function registerWithInvalidate(id: string | undefined, invalidate: () => void, tool: string = GROUPED_TOOL): void {
 	setMemberInvalidate(id, invalidate);
-	register(id as string);
+	register(id as string, tool);
 }
 
 /**
@@ -216,12 +231,14 @@ function isUsableId(id: unknown): id is string {
  * 没开闸就不该有任何块被折叠（详见文件头）。真会话里 `message_start` / `session_start`
  * 一定先于第一个块渲染。
  */
-export function register(id: string): Group | null {
+export function register(id: string, tool: string = GROUPED_TOOL): Group | null {
 	if (!isArmed() || !isUsableId(id)) return null;
 	const state = getState();
 	const existing = state.byId.get(id);
 	if (existing) return existing;
-	if (!state.open) state.open = { members: [], ready: new Set() };
+	// 同工具的连续调用归同一组；换了工具就另开一组（`run_in_background` 与
+	// `background_output` 不混在一起）。
+	if (!state.open || state.open.tool !== tool) state.open = { tool, members: [], ready: new Set() };
 	const group = state.open;
 	group.members.push(id);
 	state.byId.set(id, group);
@@ -331,7 +348,7 @@ function thinkingText(block: unknown): string {
  * |---|---|
  * | `thinking` | 非空 → 断组；空的停在游标上（见下） |
  * | `text` | 不断组（旁白，见文件头） |
- * | `run_in_background` 的 toolCall | 登记 |
+ * | `run_in_background` / `background_output` / `background_kill` 的 toolCall | 登记（同工具归一组，换工具开新组） |
  * | 其它 toolCall | 断组 |
  *
  * 空 thinking 块的处理与 explored-group 逐字一致：pi 在 `content_block_start` 就把块塞进
@@ -372,7 +389,7 @@ export function replayMessage(message: unknown): number {
 			continue;
 		}
 		if (block.type === "toolCall" && typeof block.name === "string" && typeof block.id === "string") {
-			if (block.name === GROUPED_TOOL) register(block.id);
+			if (isGroupedTool(block.name)) register(block.id, block.name);
 			else beginBreak();
 		}
 	}
@@ -418,8 +435,8 @@ export function hydrateFromHistory(entries: unknown): void {
  */
 export function noteToolCall(toolName: string, id: string): void {
 	arm();
-	if (toolName === GROUPED_TOOL) {
-		register(id);
+	if (isGroupedTool(toolName)) {
+		register(id, toolName);
 		return;
 	}
 	beginBreak();

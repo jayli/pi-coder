@@ -874,7 +874,7 @@ test("折叠态 description 单行截断：超宽补 …，不折成多行；展
 	assert.ok(!expanded.some((line: string) => line.includes("to expand")), "展开态不出提示行");
 });
 
-test("memory_write 折叠态合并组：一行一条、lints 仍可见；展开态仍是原详细块", { skip }, async () => {
+test("memory_write 单条折叠态：一条记录占两行，lints 仍可见；展开态仍是原详细块", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
 	resetForTesting();
@@ -900,8 +900,11 @@ test("memory_write 折叠态合并组：一行一条、lints 仍可见；展开�
 		collapsed[1]!.startsWith(`  │ 1. ${WRITE_ARGS.name}: `),
 		`组行带 name + description：${JSON.stringify(collapsed)}`,
 	);
-	assert.ok(collapsed[1]!.endsWith("…"), `宽 80 描述截断补 …：${JSON.stringify(collapsed[1])}`);
-	assert.equal(collapsed[2], `  └ ${lintText}`, `lint 折叠态仍可见：${JSON.stringify(collapsed)}`);
+	assert.ok(collapsed[2]!.startsWith("  │ "), `续行挂树前缀：${JSON.stringify(collapsed)}`);
+	const rowText = [collapsed[1]!, collapsed[2]!].map((line) => line.replace(/^ {2}[│└] /, "")).join("");
+	assert.ok(!rowText.includes("…"), `两行合起来放得下就不截断：${JSON.stringify(collapsed)}`);
+	assert.ok(rowText.includes(WRITE_ARGS.description), "两行合起来是完整描述");
+	assert.equal(collapsed[3], `  └ ${lintText}`, `lint 折叠态仍可见：${JSON.stringify(collapsed)}`);
 	assert.ok(!collapsed.join("\n").includes("line one"), "折叠态不画 content");
 
 	const expanded = definition.renderResult(result, { expanded: true }, plainTheme, renderContext({ args: WRITE_ARGS })).render(80).map(plain);
@@ -971,13 +974,15 @@ test("memory_write 经 pi 真组件渲染：args 的 description 进正文、con
 	component.markExecutionStarted();
 	component.updateResult(WRITE_RESULT, false);
 	const visible = component.render(80).map(plain).filter((line) => line.trim() !== "");
-	assert.equal(visible.length, 2, `折叠态只应是组头 + 一行：${JSON.stringify(visible)}`);
+	assert.equal(visible.length, 3, `折叠态=组头 + 两行记录：${JSON.stringify(visible)}`);
 	assert.equal(visible[0], "• Memory Write (1 memory)");
 	assert.ok(
-		visible[1]!.startsWith(`  └ 1. ${WRITE_ARGS.name}: `),
+		visible[1]!.startsWith(`  │ 1. ${WRITE_ARGS.name}: `),
 		`折叠态应画 Memory Write 组行：${JSON.stringify(visible)}`,
 	);
-	assert.ok(visible[1]!.endsWith("…"), `长描述应截断补 …：${JSON.stringify(visible[1])}`);
+	assert.ok(visible[2]!.startsWith("  └ "), `续行挂 └：${JSON.stringify(visible)}`);
+	const rowText = [visible[1]!, visible[2]!].map((line) => line.replace(/^ {2}[│└] /, "")).join("");
+	assert.ok(rowText.includes(WRITE_ARGS.description), `两行合起来是完整 description：${JSON.stringify(visible)}`);
 	assert.ok(!visible.join("\n").includes("line one"), `折叠态不画 content：${JSON.stringify(visible)}`);
 });
 

@@ -48,6 +48,7 @@ import {
 	memoryListEntrySegments,
 	memoryPreviewRows,
 	memoryReadBodyLines,
+	memoryReadGroupRowSegmentLines,
 	memoryReadGroupRowSegments,
 	memoryReadHeaderLineCount,
 	memorySearchHeadingSegments,
@@ -259,9 +260,12 @@ function extractWriteLints(details: Record<string, unknown>, sourceLines: readon
 /**
  * 画合并组的组头 + 已就绪成员行（`memory_read` / `memory_write` 共用，用户 2026-12-15 定）。
  *
- * 每行一条、不折行：行文本先按可见宽度截断补 `…`（`memoryReadGroupRowSegments`），
+ * 每行一条、不折行：行文本先按可见宽度截断补 `…`（`memoryReadGroupRowSegmentLines`），
  * 再按段上色 —— 宽度算法不碰 ANSI。全部成员逐行列出，不设行数上限；`memory_write` 的回压
  * 警告（lints）紧跟在该条下面，同样单行截断 —— 警告不能藏在 ctrl+o 里。
+ *
+ * **组里只有一条记录时允许它占两行**（用户 2026-12-15 定：单成员分组太单薄）；两条以上
+ * 每条仍只占一行。
  */
 function renderMemoryGroupLines(
 	theme: Theme,
@@ -279,9 +283,11 @@ function renderMemoryGroupLines(
 		.map((member, index) => ({ member, position: index + 1 }))
 		.filter((entry) => entry.member.ready);
 	if (ready.length === 0) return lines;
+	// 只有一条记录时放行两行（组里成员数，不是已就绪数：成员一登记就定下组的大小）。
+	const rowMaxLines = members.length === 1 ? 2 : 1;
 	const bodies: string[] = [];
 	for (const entry of ready) {
-		const segments = memoryReadGroupRowSegments(
+		const segmentLines = memoryReadGroupRowSegmentLines(
 			{
 				index: entry.position,
 				name: entry.member.name,
@@ -289,8 +295,11 @@ function renderMemoryGroupLines(
 				fallbackText: entry.member.fallbackText,
 			},
 			bodyWidth,
+			rowMaxLines,
 		);
-		bodies.push(segments.map((segment) => theme.fg(segment.slot, segment.text)).join(""));
+		for (const segments of segmentLines) {
+			bodies.push(segments.map((segment) => theme.fg(segment.slot, segment.text)).join(""));
+		}
 		for (const lint of entry.member.lints ?? []) {
 			bodies.push(theme.fg("text", truncateSingleLine(lint, bodyWidth)));
 		}

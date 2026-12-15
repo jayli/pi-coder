@@ -101,8 +101,9 @@
  * 断组规则与 `explored-group` 同源：非空 thinking、非空旁白文本、user 消息、任何**其它**
  * 工具调用都会封口；换 assistant 消息不断（模型常分两条消息起任务）。
  *
- * 只有 `run_in_background` 传 `grouped: true` —— `background_output` / `background_kill` /
- * `bg_wait` 每次讲的都是不同的东西，合并会把增量读的输出藏起来。
+ * `run_in_background` / `background_output` / `background_kill` 都传 `grouped: true`（用户
+ * 2026-12-15 定），标题分别带 ` (N tasks)` / ` (N outputs)` / ` (N kills)`；三者各自成组、不混在一起。
+ * 只有 `bg_wait` 不参与 —— 它属于 pi-subagents。
  *
  * ## 第四个块：`bg_wait`（别人注册的工具，只换渲染）
  *
@@ -164,7 +165,10 @@ import {
 	collapsedOutputHeaderLines,
 	fitLogLine,
 	groupSummaryLine,
+	killCountSuffix,
+	noticeCountSuffix,
 	outputBodySummaryLine,
+	outputCountSuffix,
 	previewMoreLinesHint,
 	splitOutputHeaderBody,
 	taskCountSuffix,
@@ -683,12 +687,12 @@ function bgToolRenderers(
 		/**
 		 * 参与「连续调用折叠成一整块」（用户 2026-12-13 定，见 `group.ts`）。
 		 *
-		 * 只有 `run_in_background` 打开：它连起几个时每块都会重贴一遍总览表，而最后一块
-		 * 的快照本来就已经是完整注册表 ⇒ 折叠掉前几块不丢信息。其余工具（
-		 * `background_output` / `background_kill` / `bg_wait`）每次讲的都是不同的东西，
-		 * 合并会把增量读的输出藏起来。
+		 * `run_in_background` / `background_output` / `background_kill` 打开（用户 2026-12-15 定）；
+		 * 三种工具各自成组，不混在一起。`bg_wait` 不参与。
 		 */
 		grouped?: boolean;
+		/** 折叠分组的标题数量后缀；默认 `taskCountSuffix`（` (N tasks)`）。 */
+		groupSuffix?: (count: number) => string;
 		/**
 		 * 折叠态把正文压成一行摘要（用户 2026-12-13 定）。
 		 *
@@ -699,8 +703,11 @@ function bgToolRenderers(
 		summarizeBody?: boolean;
 		/** 结局分类；默认读 `details.ok`（本扩展三个工具），`bg_wait` 传自己的（details 形状不同）。 */
 		classify?: (isError: boolean, details: unknown) => BgToolOutcome;
+		/** 标题上显示的名字（用户 2026-12-15 定）；不给就用工具名原文。 */
+		title?: string;
 	} = {},
 ) {
+	const displayName = config.title ?? toolName;
 	return {
 		renderShell: "self" as const,
 		renderCall(_args: unknown, theme: Theme, context: BgToolRenderContext) {
@@ -710,7 +717,7 @@ function bgToolRenderers(
 			const state = context.state;
 			// 分组登记（用户 2026-12-13 定，见 `group.ts`）：把「登记 + 叫醒入口」放在 renderCall 里，
 			// 因为那块的身份（toolCallId）与重渲入口只在这里拿得到。`register` 幂等。
-			if (config.grouped === true) registerGroupedBlockWithInvalidate(context.toolCallId, context.invalidate);
+			if (config.grouped === true) registerGroupedBlockWithInvalidate(context.toolCallId, context.invalidate, toolName);
 			return {
 				render(width: number): string[] {
 					// 被顶替的块**一行都不画**（标题也不要）：整组只留一块标题 + 正文 + 表。
@@ -724,9 +731,12 @@ function bgToolRenderers(
 					const parts = bgToolTitleParts(outcome);
 					// 折叠组的数量后缀（用户 2026-12-13 定）：只在多成员分组里出现，单块时为空串，
 					// 标题与改这条之前逐字节相同。数量挂**当前画区的这一块**（组里任何时刻只有它画）。
-					const suffix = config.grouped === true ? taskCountSuffix(groupMemberCount(context.toolCallId)) : "";
+					const suffix =
+						config.grouped === true
+							? (config.groupSuffix ?? taskCountSuffix)(groupMemberCount(context.toolCallId))
+							: "";
 					const title =
-						`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(toolName))}` +
+						`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(displayName))}` +
 						(suffix === "" ? "" : theme.fg("muted", suffix));
 					// 标题行顶格（不挂 BODY_INDENT），所以折行预算就是整个宽度
 					return wrapTextWithAnsi(title, Math.max(1, width || 80));
@@ -743,7 +753,7 @@ function bgToolRenderers(
 			const expanded = options?.expanded === true;
 			// 分组登记也在这里做一次：结果比 `renderCall` 先到的路径（历史重建时有）否则会
 			// 漏登记，那块就不参与折叠了。`register` 幂等，多调无副作用。
-			if (config.grouped === true) registerGroupedBlockWithInvalidate(context.toolCallId, context.invalidate);
+			if (config.grouped === true) registerGroupedBlockWithInvalidate(context.toolCallId, context.invalidate, toolName);
 			// 结果到了 ⇒ 本块抢到「画正文」的位置（只留**最新已有结果**的那块画），
 			// 并把原来那块叫醒重判。必须在折叠判断之前做，否则本块会先把自己折叠掉。
 			if (config.grouped === true) markResultArrived(context.toolCallId);
@@ -1191,7 +1201,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "run_in_background",
 		label: "Run In Background",
-		...bgToolRenderers("run_in_background", { taskTable: true, grouped: true }),
+		...bgToolRenderers("run_in_background", { taskTable: true, grouped: true, title: "Run in background" }),
 		description: [
 			"Start a shell command in the background and return immediately with a task id and log path.",
 			"Use it instead of bash for anything expected to outlive one tool call: test suites, builds, dev servers, watchers, long downloads.",
@@ -1277,7 +1287,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "background_output",
 		label: "Background Output",
-		...bgToolRenderers("background_output", { summarizeBody: true }),
+		...bgToolRenderers("background_output", { summarizeBody: true, grouped: true, groupSuffix: outputCountSuffix }),
 		description: [
 			"Read the output of a background task started with run_in_background.",
 			"Incremental by default: each call returns only what was produced since the previous read. Pass offset to re-read from an absolute character position.",
@@ -1328,7 +1338,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "background_kill",
 		label: "Background Kill",
-		...bgToolRenderers("background_kill"),
+		...bgToolRenderers("background_kill", { grouped: true, groupSuffix: killCountSuffix, title: "Background kill" }),
 		description: [
 			"Stop a background task started with run_in_background.",
 			"Sends SIGTERM to the task's whole process group, then SIGKILL after a grace period if it is still alive. Pass signal to override.",
@@ -1561,38 +1571,43 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	// `undefined` ⇒ `hasContent() === false` ⇒ `addCustomEntryToChat` 整块跳过（真 0 行）。
 	// 而 `appendEntry` 走 `entry_appended` → 立即上屏，不进队列 —— 这才是「通知一到就上屏」。
 	//
-	// **无状态纯函数**：pi 在加载时注册它、回放历史与实时追加时都调它，所以只读 `entry.data`
-	// 与分组单例，不碰本扩展的闭包状态。member（`head: false`）返回 `undefined`；head 每帧
-	// 读组状态，成员 append 本身就触发 `requestRender`，所以块是原地长行的。
+	// **成员必须在 render() 里现读**：pi 在后续 member entry 追加时只调 `ui.requestRender()`
+	// 重画已有组件，**不会**重建 head 的 `CustomEntryComponent`（重建只在 `setExpanded` /
+	// `invalidate` 时发生）。把 `groupMembers()` 的结果在注册时取一次放进闭包，后续 6 条
+	// 通知都到了屏幕上还是第一帧（2026-12-15 实测）。member（`head: false`）返回 `undefined`。
 	pi.registerEntryRenderer<NoticeEntryData>(NOTICE_ENTRY_TYPE, (entry, options, theme) => {
 		const data = entry?.data;
 		if (!data || typeof data.group !== "string" || !data.notice) return undefined;
 		if (data.head !== true) return undefined;
-		const members = groupMembers(data.group);
 		// 历史里没登记上（重放失败 / 旧条目）就不画 —— 不画比画一个只有自己的块诚实。
-		if (members.length === 0) return undefined;
-		const latest = members[members.length - 1]!;
-		const latestTask = latest.notice.task as { id?: unknown };
-		const outcome = classifyBgNotificationOutcome(latestTask);
-		const parts = bgNotificationTitleParts(outcome);
-		// 标题恒用单任务形态（用户 2026-12-13 定）：`Background task bg_7 finished`。
-		const title = notificationTitle(latestTask?.id, undefined);
+		if (groupMembers(data.group).length === 0) return undefined;
 		const expanded = options?.expanded === true;
-		// 折叠态只留最新那条的一行 status；展开态画本组每个成员的完整正文
-		// （member 不在 chatContainer 里，ctrl+o 够不着它们，只能由 head 一块画）。
-		const bodyLines = expanded
-			? members
-					.flatMap((member) => member.notice.body.replace(/<\/?background-task-notification>/g, "").trim().split("\n"))
-			: [latest.notice.statusLine];
-		const tableTasks = members.map((member) => member.notice.task);
-		const memberIds = members.map((member) => String((member.notice.task as { id?: unknown }).id ?? ""));
-		const focusId = String(latestTask?.id ?? "");
-		// head 每帧读组状态，所以不缓存排版：缓存会把新成员卡在旧帧里。
 		return {
 			render(width: number): string[] {
+				// 每帧从分组单例现读：新成员 append 只触发 requestRender，靠这里才看得见。
+				const members = groupMembers(data.group);
+				if (members.length === 0) return [];
+				const latest = members[members.length - 1]!;
+				const latestTask = latest.notice.task as { id?: unknown };
+				const outcome = classifyBgNotificationOutcome(latestTask);
+				const parts = bgNotificationTitleParts(outcome);
+				// 标题恒用单任务形态（用户 2026-12-13 定）：`Background task bg_7 finished`；
+				// 多成员时尾部带数量摘要（用户 2026-12-15 定）：` (10 tasks finished)`。
+				const title = notificationTitle(latestTask?.id, undefined);
+				const suffix = noticeCountSuffix(members.length);
+				// 折叠态只留最新那条的一行 status；展开态画本组每个成员的完整正文
+				// （member 不在 chatContainer 里，ctrl+o 够不着它们，只能由 head 一块画）。
+				const bodyLines = expanded
+					? members.flatMap((member) => member.notice.body.replace(/<\/?background-task-notification>/g, "").trim().split("\n"))
+					: [latest.notice.statusLine];
+				const tableTasks = members.map((member) => member.notice.task);
+				const memberIds = members.map((member) => String((member.notice.task as { id?: unknown }).id ?? ""));
+				const focusId = String(latestTask?.id ?? "");
 				const total = Math.max(1, width || 80);
 				const titleText =
-					`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(title))} ${theme.fg(parts.markSlot, parts.mark)}`;
+					`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(title))}` +
+					(suffix === "" ? "" : theme.fg("muted", suffix)) +
+					` ${theme.fg(parts.markSlot, parts.mark)}`;
 				const lines = wrapTextWithAnsi(titleText, total);
 				const bodyWidth = Math.max(1, total - BODY_INDENT.length - GUTTER_WIDTH);
 				const rows: string[] = [];
@@ -1638,7 +1653,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	// 其余工具名原样交回去。
 	pi.registerToolRenderer((toolName, next) => {
 		if (toolName !== BG_WAIT_TOOL) return next();
-		return bgToolRenderers(BG_WAIT_TOOL, { classify: classifyBgWaitOutcome });
+		return bgToolRenderers(BG_WAIT_TOOL, { classify: classifyBgWaitOutcome, title: "Background wait" });
 	});
 
 	// ── 生命周期：任务随会话生死 ───────────────────────────────────────────

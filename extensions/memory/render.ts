@@ -43,9 +43,10 @@
  * `memory_read` 与 `memory_write` 折叠态不再画单条详细块，而是把连续读 / 写单条记忆的调用
  * 各自合并成 `Memory Read` / `Memory Write` 组：标题 `• Memory Read (N memories)` /
  * `• Memory Write (N memories)`，每行一条 `1. <name>: <description>`（不折行，超宽以 `…`
- * 截断，不设行数上限）；`memory_write` 的回压 lints 紧跟在该条下面（同样单行截断）。
- * 组的分组状态/断组在 `group.ts`；行分段由 `memoryReadGroupRowSegments` 定。展开态
- * （ctrl+o）仍沿用下面这套单条详细形态。
+ * 截断，不设行数上限）；**单成员组允许这一条折成两行**（用户 2026-12-15 定，免得单成员分组
+ * 太单薄，第二行超宽才截断补 `…`）；`memory_write` 的回压 lints 紧跟在该条下面（同样单行
+ * 截断）。组的分组状态/断组在 `group.ts`；行分段由 `memoryReadGroupRowSegments` /
+ * `memoryReadGroupRowSegmentLines` 定。展开态（ctrl+o）仍沿用下面这套单条详细形态。
  *
  * ## `memory_read` / `memory_write` 的简化形态（用户 2026-12-14 定，展开态沿用）
  *
@@ -391,6 +392,72 @@ export function memoryReadGroupRowSegments(
 		];
 	}
 	return [{ slot: "text", text: truncated }];
+}
+
+/** 按可见宽度把纯文本切成头 / 余两段（贪心装包，不折词）。 */
+function splitByVisibleWidth(text: string, maxWidth: number): { head: string; rest: string } {
+	if (maxWidth <= 0) return { head: "", rest: text };
+	const chars = Array.from(text);
+	let used = 0;
+	let index = 0;
+	for (; index < chars.length; index += 1) {
+		const width = charWidth(chars[index]!);
+		if (used + width > maxWidth) break;
+		used += width;
+	}
+	return { head: chars.slice(0, index).join(""), rest: chars.slice(index).join("") };
+}
+
+/**
+ * 合并组里一条记录的**多行**分段（用户 2026-12-15 定：组里只有一条记录时允许它占两行，
+ * 免得单成员分组看起来太单薄；两条以上每条仍只占一行）。
+ *
+ * `maxLines <= 1` 与 `memoryReadGroupRowSegments` 逐字节相同。`maxLines >= 2` 时：
+ *   - 单行放得下 → 仍是单行（不为了凑两行而折行）；
+ *   - 放不下 → 第一行是 `序号. 名字: 描述前半`，第二行是描述续行，超过第二行才截断补 `…`；
+ *   - 名字自己就占满 / 没名字的兜底形状 → 沿用单行的截断回退。
+ */
+export function memoryReadGroupRowSegmentLines(
+	entry: MemoryReadGroupRowInput,
+	maxWidth: number,
+	maxLines: number = 1,
+): MemoryRowSegment[][] {
+	const single = memoryReadGroupRowSegments(entry, maxWidth);
+	const limit = Number.isFinite(maxLines) ? Math.max(1, Math.floor(maxLines)) : 1;
+	if (limit <= 1 || maxWidth <= 0) return [single];
+	const index = Number.isFinite(entry.index) ? Math.max(1, Math.floor(entry.index)) : 1;
+	const prefix = `${index}. `;
+	const name = entry.name?.trim() ?? "";
+	if (name !== "") {
+		const description = (entry.description ?? "").replace(/\s+/g, " ").trim();
+		const body = description !== "" ? description : (entry.fallbackText ?? "").replace(/\s+/g, " ").trim();
+		const nameAndSep = `${prefix}${name}: `;
+		if (body === "" || visibleWidth(nameAndSep) + visibleWidth(body) <= maxWidth) return [single];
+		if (visibleWidth(nameAndSep) + 1 > maxWidth) return [single];
+		const { head, rest } = splitByVisibleWidth(body, maxWidth - visibleWidth(nameAndSep));
+		const first: MemoryRowSegment[] = [
+			{ slot: "muted", text: prefix },
+			{ slot: "syntaxKeyword", text: name },
+			{ slot: "muted", text: ": " },
+			{ slot: "text", text: head.trimEnd() },
+		];
+		const remaining = rest.trimStart();
+		if (remaining === "") return [first];
+		return [first, [{ slot: "text", text: truncateSingleLine(remaining, maxWidth) }]];
+	}
+	const fallback = (entry.fallbackText ?? entry.description ?? "").replace(/\s+/g, " ").trim();
+	const plain = fallback === "" ? `${prefix}(unknown)` : `${prefix}${fallback}`;
+	if (visibleWidth(plain) <= maxWidth) return [single];
+	const { head, rest } = splitByVisibleWidth(plain, maxWidth);
+	const first: MemoryRowSegment[] = head.startsWith(prefix)
+		? [
+				{ slot: "muted", text: prefix },
+				{ slot: "text", text: head.slice(prefix.length).trimEnd() },
+			]
+		: [{ slot: "text", text: head.trimEnd() }];
+	const remaining = rest.trimStart();
+	if (remaining === "") return [first];
+	return [first, [{ slot: "text", text: truncateSingleLine(remaining, maxWidth) }]];
 }
 
 /** `memory_read` 读一条时，元信息头之后（第一个空行之后）的正文源行。 */

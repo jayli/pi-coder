@@ -26,7 +26,7 @@ import {
 	resetGroups,
 	shouldCollapseGroupedBlock,
 } from "./group.ts";
-import { batchSummaryLine, groupSummaryLine, taskCountSuffix } from "./render.ts";
+import { batchSummaryLine, groupSummaryLine, killCountSuffix, noticeCountSuffix, outputCountSuffix, taskCountSuffix } from "./render.ts";
 
 /** 造一条 assistant 消息（content 块按调用顺序）。 */
 function assistant(...content: unknown[]) {
@@ -222,10 +222,53 @@ describe("断组：只有非空 thinking / user / 其它工具断（旁白不断
 		assert.equal(groupMemberCount("b"), 1);
 	});
 
-	it("其它工具调用断组（background_output / bash …）", () => {
-		replayMessage(assistant(call("a"), call("b", "background_output"), call("c")));
+	it("其它工具调用断组（bash / bg_wait …）", () => {
+		replayMessage(assistant(call("a"), call("b", "bash"), call("c", "bg_wait"), call("d")));
 		assert.equal(groupMemberCount("a"), 1);
-		assert.equal(groupMemberCount("c"), 1);
+		assert.equal(groupMemberCount("d"), 1);
+	});
+
+	it("连续 background_kill 自成一个组（用户 2026-12-15 定）", () => {
+		replayMessage(assistant(call("k1", "background_kill"), call("k2", "background_kill"), call("k3", "background_kill")));
+		assert.equal(groupMemberCount("k1"), 3);
+		assert.equal(shouldCollapseGroupedBlock("k1", false), true);
+		assert.equal(shouldCollapseGroupedBlock("k3", false), false);
+	});
+
+	it("三种可折叠工具各自成组、不混在一起", () => {
+		replayMessage(assistant(
+			call("r1"), call("r2"),
+			call("o1", "background_output"), call("o2", "background_output"),
+			call("k1", "background_kill"), call("k2", "background_kill"),
+		));
+		assert.equal(groupMemberCount("r1"), 2);
+		assert.equal(groupMemberCount("o1"), 2);
+		assert.equal(groupMemberCount("k1"), 2);
+	});
+
+	it("连续 background_output 自成一个组（用户 2026-12-15 定）", () => {
+		replayMessage(assistant(call("o1", "background_output"), call("o2", "background_output"), call("o3", "background_output")));
+		assert.equal(groupMemberCount("o1"), 3);
+		assert.equal(shouldCollapseGroupedBlock("o1", false), true);
+		assert.equal(shouldCollapseGroupedBlock("o3", false), false);
+	});
+
+	it("run_in_background 与 background_output 各自成组、不混在一起", () => {
+		replayMessage(assistant(call("r1"), call("r2"), call("o1", "background_output"), call("o2", "background_output")));
+		assert.equal(groupMemberCount("r1"), 2);
+		assert.equal(groupMemberCount("o1"), 2);
+		// 反向也成立：断组后先读输出、再起任务 → 各成一组
+		replayMessage(assistant(think("换个话题"), call("o3", "background_output"), call("r3")));
+		assert.equal(groupMemberCount("o3"), 1, "工具切换封口旧组");
+		assert.equal(groupMemberCount("r3"), 1);
+	});
+
+	it("tool_call 兜底：background_output 也登记（同工具有归属）", () => {
+		noteToolCall("background_output", "x1");
+		noteToolCall("background_output", "x2");
+		assert.equal(groupMemberCount("x1"), 2);
+		noteToolCall("background_output", "x3");
+		assert.equal(groupMemberCount("x3"), 3);
 	});
 
 	it("user 消息断组", () => {
@@ -363,5 +406,32 @@ describe("标题的数量后缀", () => {
 		assert.equal(taskCountSuffix(Number.NaN), "");
 		assert.equal(taskCountSuffix(Number.POSITIVE_INFINITY), "");
 		assert.equal(taskCountSuffix(-3), "");
+	});
+});
+
+describe("background_output 分组的数量后缀（用户 2026-12-15 定）", () => {
+	it("0 / 1 个 → 空串；2 个以上 → ` (N outputs)`", () => {
+		assert.equal(outputCountSuffix(0), "");
+		assert.equal(outputCountSuffix(1), "");
+		assert.equal(outputCountSuffix(2), " (2 outputs)");
+		assert.equal(outputCountSuffix(5), " (5 outputs)");
+	});
+});
+
+describe("background_kill 分组的数量后缀（用户 2026-12-15 定）", () => {
+	it("0 / 1 个 → 空串；2 个以上 → ` (N kills)`", () => {
+		assert.equal(killCountSuffix(0), "");
+		assert.equal(killCountSuffix(1), "");
+		assert.equal(killCountSuffix(2), " (2 kills)");
+		assert.equal(killCountSuffix(10), " (10 kills)");
+	});
+});
+
+describe("终态通知折叠组的标题后缀（用户 2026-12-15 定）", () => {
+	it("0 / 1 个 → 空串；2 个以上 → ` (N tasks finished)`", () => {
+		assert.equal(noticeCountSuffix(0), "");
+		assert.equal(noticeCountSuffix(1), "");
+		assert.equal(noticeCountSuffix(2), " (2 tasks finished)");
+		assert.equal(noticeCountSuffix(10), " (10 tasks finished)");
 	});
 });
