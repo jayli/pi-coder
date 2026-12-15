@@ -61,6 +61,7 @@
 import { FooterComponent as PiFooterComponent } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { homedir } from "node:os";
 import { readGitDiffStat } from "./git.ts";
 import { findRenderContainer, freezeFooterContainer, releaseFooterGuard } from "./footer-guard.ts";
 import { suppressBuiltInFooter } from "./footer-suppress.ts";
@@ -263,6 +264,7 @@ export default function statusline(pi: ExtensionAPI) {
 				render(width: number): string[] {
 					// 截断 / 缩进 / 不折行 / `(+a -b)` 优先的约定在 line.ts 里，统一由单测覆盖；
 					// `Ctx` 段的估算兜底也在那一层（`source.getEstimatedContextUsage`）。
+					// `home` 让第二行的 cwd 缩成 `~/…`（用户 2026-12-05 定）。
 					const lines = composeFooterLines(
 						theme,
 						source,
@@ -271,6 +273,7 @@ export default function statusline(pi: ExtensionAPI) {
 						width,
 						truncateToWidth,
 						visibleWidth,
+						homedir(),
 					);
 					// 换会话时按身份比对我们是否还在容器里，不在就拿这份行重放（见 footer-guard.ts）。
 					lastFooterLines = lines;

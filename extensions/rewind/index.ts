@@ -54,10 +54,12 @@ import {
 } from "./checkpoints.ts";
 import { runRewindFlow } from "./flow.ts";
 import { pickFromList } from "./picker.ts";
+// 键名与 `statusline/line.ts` 共用一份常量：有后台任务时那条 statusline 会认出这个键
+// 并把它从第二行剔掉（见 rewind/status.ts 的文件头）。
+import { STATUS_KEY } from "./status.ts";
 
 /** Claude Code / pi both use a 500 ms double-escape window. */
 const DOUBLE_ESCAPE_WINDOW_MS = 500;
-const STATUS_KEY = "rewind";
 
 interface RewindState {
   store: RewindStore | null;

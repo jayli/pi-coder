@@ -17,8 +17,10 @@ import {
 	type StatuslineState,
 	type StatuslineTheme,
 	BRANCH_ICON,
+	DOCK_SEPARATOR,
 	LEADING_INDENT,
 	MODEL_ICON,
+	abbreviateHome,
 	composeFooterLines,
 	ELLIPSIS,
 	STATUS_PRIORITY,
@@ -33,13 +35,14 @@ import { STATUS_KEY as PLAN_MODE_STATUS_KEY } from "../plan-mode/render.ts";
 // 后台任务 dock 的保留键住在 background-tasks 那边：这里 import 它而不是重写字面量，
 // 两份字面量一旦漂移，下面的用例就会静默测不到真正的 dock 行。
 import { STATUS_KEY as BACKGROUND_DOCK_STATUS_KEY } from "../background-tasks/status.ts";
-// 结轮提示的两行由发布侧生成，所以这里 import 真模块而不是手写字符串：本用例要钉的
-// 就是「发布侧格式 → footer 行」这条跨模块契约（措辞 / 缩进 / 字形都算）。
-import {
-	NOTE_GLYPH,
-	TURN_ENDED_NOTE,
-	formatBackgroundStatus,
-} from "../background-tasks/status.ts";
+// 结轮提示的第二行已经去掉，但 dock 值仍可能带换行（旧发布 / 未来的第二行），
+// 所以拆行契约留着：这里直接给两行字面量，不再依赖发布侧生成。
+import { formatBackgroundStatus } from "../background-tasks/status.ts";
+// `└` 在 status.ts 里已随结轮提示一起删除，这里需要它只为验证拆行契约，所以本地钉一个
+// 同字形常量（只用于伪造多行 dock 值，不与发布侧共用）。
+const NOTE_GLYPH = "\u2514";
+// rewind 的保留键同理：有后台任务时 statusline 要认出这条并剔掉它。
+import { STATUS_KEY as REWIND_STATUS_KEY } from "../rewind/status.ts";
 
 // 口播流程的保留键住在 voice 那边（与 dock 键同一套跨目录 import 取舍）：两份字面量一旦
 // 漂移，主行末段的 `reporting` 会静默不显示、或者同一件事在第二行重复显示。
@@ -624,10 +627,10 @@ describe("composeFooterLines", () => {
 	});
 });
 
-describe("composeFooterLines — background-task dock row", () => {
+describe("composeFooterLines — background-task dock inline (用户 2026-12-05 定)", () => {
 	const DOCK = "⚙ bg_1 running 12s · npm run test --silent";
 
-	function lines(statuses: Map<string, string>, width = 200) {
+	function lines(statuses: Map<string, string>, width = 200, home?: string) {
 		return composeFooterLines(
 			plain,
 			sourceOf(),
@@ -636,31 +639,100 @@ describe("composeFooterLines — background-task dock row", () => {
 			width,
 			(t) => t,
 			measure,
+			home,
 		);
 	}
 
-	it("renders the dock as its own last row, out of the joined status line", () => {
+	it("把 dock 接在第二行尾部，而不是独占最后一行", () => {
 		const rendered = lines(
 			new Map([
 				["cwd", " 📁 /tmp/repo"],
 				[BACKGROUND_DOCK_STATUS_KEY, DOCK],
 			]),
 		);
-		assert.equal(rendered.length, 3);
-		assert.equal(rendered[1], " 📁 /tmp/repo", "第二行只剩 cwd，dock 不在里面");
-		assert.equal(rendered[2], ` ${DOCK}`, "dock 是最后一行，同样缩进一格");
+		assert.equal(rendered.length, 2, "不再有第三行");
+		assert.equal(rendered[1], ` 📁 /tmp/repo${DOCK_SEPARATOR}${DOCK}`);
 	});
 
-	it("does not consume the five-item status budget", () => {
-		const statuses = new Map<string, string>([
-			[BACKGROUND_DOCK_STATUS_KEY, DOCK],
-		]);
+	it("段间用竖线，不是圆点（用户 2026-12-13 定）", () => {
+		// 锁住**字形**而不是只引常量：值被改回去而测试跟着变时，这条会红。
+		assert.equal(DOCK_SEPARATOR, " | ");
+		const rendered = lines(
+			new Map([
+				["cwd", " 📁 ~/jayli/litellm-any"],
+				[BACKGROUND_DOCK_STATUS_KEY, DOCK],
+			]),
+		);
+		assert.equal(rendered[1], " 📁 ~/jayli/litellm-any | ⚙ bg_1 running 12s · npm run test --silent");
+		// dock **内部**的那个圆点不动（id / 状态 / 时长与命令是一个整体）。
+		assert.ok(rendered[1]!.includes("12s \u00b7 npm run test"), rendered[1]);
+	});
+
+	it("dock 接在 cwd / checkpoints 之后，一直算是行尾那半", () => {
+		const rendered = lines(
+			new Map([
+				["cwd", " 📁 /Users/example/ttt/a"],
+				["rewind", "◆ 3 checkpoints"],
+				[BACKGROUND_DOCK_STATUS_KEY, DOCK],
+			]),
+			200,
+			"/Users/example",
+		);
+		// 有 dock 时 checkpoints 让位（见下一条），cwd 仍缩成 `~/ ttt/a`。
+		assert.equal(rendered[1], ` 📁 ~/ttt/a${DOCK_SEPARATOR}${DOCK}`);
+	});
+
+	describe("有后台任务时 ◆ N checkpoints 让位（用户 2026-12-05 定）", () => {
+		it("dock 在时隐藏 checkpoints，其余 status 照常", () => {
+			const withDock = lines(
+				new Map([
+					["plan-mode", "⏵ bypass"],
+					["cwd", " 📁 /tmp/repo"],
+					["rewind", "◆ 3 checkpoints"],
+					[BACKGROUND_DOCK_STATUS_KEY, DOCK],
+				]),
+			);
+			assert.ok(!withDock[1]!.includes("checkpoints"), withDock[1]);
+			assert.equal(withDock[1], ` ⏵ bypass | 📁 /tmp/repo${DOCK_SEPARATOR}${DOCK}`);
+		});
+
+		it("没有 dock 时 checkpoints 照旧显示", () => {
+			const rendered = lines(
+				new Map([
+					["cwd", " 📁 /tmp/repo"],
+					["rewind", "◆ 3 checkpoints"],
+				]),
+			);
+			assert.equal(rendered[1], " 📁 /tmp/repo | ◆ 3 checkpoints");
+		});
+
+		it("空 dock 不当成 dock，checkpoints 仍在", () => {
+			const rendered = lines(
+				new Map([
+					["rewind", "◆ 3 checkpoints"],
+					[BACKGROUND_DOCK_STATUS_KEY, "   "],
+				]),
+			);
+			assert.equal(rendered[1], " ◆ 3 checkpoints");
+		});
+
+		it("键名必须与 rewind 发布侧一致", () => {
+			assert.equal(REWIND_STATUS_KEY, "rewind");
+			assert.notEqual(REWIND_STATUS_KEY, BACKGROUND_DOCK_STATUS_KEY);
+		});
+	});
+
+	it("dock 不再占 5 条 status 的预算，但也不再自占一行", () => {
+		const statuses = new Map<string, string>([[BACKGROUND_DOCK_STATUS_KEY, DOCK]]);
 		for (let i = 0; i < 6; i++) statuses.set(`k${i}`, `v${i}`);
 		const rendered = lines(statuses);
 		const joined = rendered[1]!;
-		assert.equal(joined.split(" | ").length, 5, joined);
-		assert.ok(joined.endsWith("v4") && !joined.includes("v5"), joined);
-		assert.equal(rendered[2], ` ${DOCK}`);
+		// 从**行尾**切掉 dock 再数头部：分隔符与段间那套同为 ` | `，从头部找
+		// `indexOf(DOCK_SEPARATOR)` 会切在第一个段间隔上（2026-12-13 改竖线时暴露）。
+		assert.ok(joined.endsWith(`${DOCK_SEPARATOR}${DOCK}`), joined);
+		const head = joined.slice(0, joined.length - `${DOCK_SEPARATOR}${DOCK}`.length);
+		assert.equal(head.split(" | ").length, 5, joined);
+		assert.ok(head.endsWith("v4") && !head.includes("v5"), joined);
 	});
 
 	it("keeps pre-coloured dock text verbatim (the publisher paints its own segments)", () => {
@@ -675,7 +747,7 @@ describe("composeFooterLines — background-task dock row", () => {
 			(t) => t,
 			measure,
 		);
-		assert.equal(rendered.length, 2, "没有其它 status 时只有主行 + dock 行");
+		assert.equal(rendered.length, 2, "主行 + 第二行（只有 dock）");
 		assert.equal(rendered[1], ` ${coloured}`, "不能再包一层 muted");
 	});
 
@@ -695,7 +767,7 @@ describe("composeFooterLines — background-task dock row", () => {
 		assert.deepEqual(rendered, [` ${DOC} | ᗌ main (+0 -0)`, " 📁 /tmp/repo"]);
 	});
 
-	it("truncates only the dock row's tail, never its id / status / elapsed", () => {
+	it("超宽时只截行尾（命令），dock 的 id / 状态 / 时长永远看得见", () => {
 		// 真截断（与 index.ts 注入的 pi-tui `truncateToWidth` 同口径：按可见列数）。
 		const truncate = (text: string, max: number, ellipsis: string) =>
 			[...text].length > max ? `${[...text].slice(0, max - 1).join("")}${ellipsis}` : text;
@@ -709,10 +781,30 @@ describe("composeFooterLines — background-task dock row", () => {
 			measure,
 		);
 		assert.equal(rendered.length, 2);
-		const dock = rendered[1]!;
-		assert.equal([...dock].length, 30, dock);
-		assert.ok(dock.endsWith(ELLIPSIS), dock);
-		assert.ok(dock.includes("bg_1 running 12s"), "头部三段永远看得见");
+		const row = rendered[1]!;
+		assert.equal([...row].length, 30, row);
+		assert.ok(row.endsWith(ELLIPSIS), row);
+		assert.ok(row.includes("bg_1 running 12s"), "头部三段永远看得见");
+	});
+
+	it("窄到连 cwd 都放不下时，先掉的也是左边那半，`…` 落在行尾", () => {
+		const truncate = (text: string, max: number, ellipsis: string) =>
+			[...text].length > max ? `${[...text].slice(0, max - 1).join("")}${ellipsis}` : text;
+		const rendered = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", new Map([
+				["cwd", " 📁 /very/long/working/directory/name"],
+				[BACKGROUND_DOCK_STATUS_KEY, DOCK],
+			])),
+			stateOf(),
+			40,
+			truncate,
+			measure,
+		);
+		const row = rendered[1]!;
+		assert.equal([...row].length, 40, row);
+		assert.ok(row.endsWith(ELLIPSIS), row);
 	});
 
 	it("pins the reserved key to the publisher's literal", () => {
@@ -720,8 +812,8 @@ describe("composeFooterLines — background-task dock row", () => {
 		assert.notEqual(BACKGROUND_DOCK_STATUS_KEY, PLAN_MODE_STATUS_KEY);
 	});
 
-	it("把多行 dock 值拆成多行（结轮提示的第二行）", () => {
-		const multi = formatBackgroundStatus(
+	it("dock 恒为单行：发布侧不再产出第二行，footer 也不多出 footer 行", () => {
+		const single = formatBackgroundStatus(
 			{ fg: (_slot, text) => text },
 			[
 				{
@@ -736,44 +828,32 @@ describe("composeFooterLines — background-task dock row", () => {
 			],
 			12_000,
 			10_000,
-			{ settledAt: 1_000 },
 		)!;
-		assert.equal(multi.split("\n").length, 2, "发布侧给的就是两行");
-		assert.equal(multi.split("\n")[0], DOCK, "第一行就是原来的单行文案");
+		assert.equal(single.includes("\n"), false, "发布侧只给一行");
+		assert.equal(single, DOCK);
 
-		const rendered = lines(new Map([[BACKGROUND_DOCK_STATUS_KEY, multi]]));
-		assert.equal(rendered.length, 3, "主行 + dock 两行");
+		const rendered = lines(new Map([[BACKGROUND_DOCK_STATUS_KEY, single]]));
+		assert.equal(rendered.length, 2, "主行 + 并进 dock 的第二行，没有第三行");
 		assert.equal(rendered[1], ` ${DOCK}`);
-		// 行内缩进由发布侧给（`└` 悬在 id 下方就靠它的 NOTE_INDENT），footer 只加 LEADING_INDENT。
-		// 用常量拼期望值而不是数字符：缩进量由两个模块共同决定，写死就成第二个真相。
-		assert.equal(rendered[2], `${LEADING_INDENT}  ${NOTE_GLYPH} ${TURN_ENDED_NOTE}`);
+	});
+
+	it("多行 dock 值各自成行（拆行契约仍在，旧发布 / 未来第二行不被默默丢掉）", () => {
+		const multi = `${DOCK}\n\n  ${NOTE_GLYPH} 说明`;
+		const rendered = lines(new Map([[BACKGROUND_DOCK_STATUS_KEY, multi]]));
+		assert.equal(rendered.length, 3, "主行 + 并进 dock 的第二行 + 额外那一行");
+		assert.equal(rendered[1], ` ${DOCK}`);
+		// 行内缩进由发布侧给，footer 只加 LEADING_INDENT；空行不产生 footer 行。
+		assert.equal(rendered[2], `${LEADING_INDENT}  ${NOTE_GLYPH} 说明`);
 		for (const row of rendered) assert.equal(row.includes("\n"), false, JSON.stringify(row));
-
-		// 对齐约定：`└` 悬在第一行任务 id 的首字符那一列。
-		assert.equal(rendered[2]!.indexOf(NOTE_GLYPH), rendered[1]!.indexOf("bg_1"), "└ 应当悬在 id 下方");
 	});
 
-	it("保留第二行的行内缩进（不 trim），只跳过纯空行", () => {
-		// 行内缩进由发布侧决定（`└` 悬在 id 下方就靠它），所以 footer 侧不能 trim 掉；
-		// 否则多行用例里的对齐会静默消失。空行则不产生行。
-		const rendered = lines(
-			new Map([[BACKGROUND_DOCK_STATUS_KEY, `${DOCK}\n\n  ${NOTE_GLYPH} 说明\n  `]]),
-		);
-		assert.equal(rendered.length, 3, "空行不产生 footer 行");
-		assert.equal(
-			rendered[2],
-			`${LEADING_INDENT}  ${NOTE_GLYPH} 说明`,
-			"行内缩进原样保留（只加 LEADING_INDENT 那一格）",
-		);
-	});
-
-	it("多行 dock 的每一行各自参与截断", () => {
+	it("多行 dock 的额外行也参与截断", () => {
 		const truncate = (text: string, max: number, ellipsis: string) =>
 			[...text].length > max ? `${[...text].slice(0, max - 1).join("")}${ellipsis}` : text;
 		const rendered = composeFooterLines(
 			plain,
 			sourceOf(),
-			gitOf("main", new Map([[BACKGROUND_DOCK_STATUS_KEY, `${DOCK}\n  ${NOTE_GLYPH} ${TURN_ENDED_NOTE}`]])),
+			gitOf("main", new Map([[BACKGROUND_DOCK_STATUS_KEY, `${DOCK}\n  ${NOTE_GLYPH} 一段很长的额外说明`]])),
 			stateOf(),
 			30,
 			truncate,
@@ -784,6 +864,69 @@ describe("composeFooterLines — background-task dock row", () => {
 			assert.ok([...row].length <= 30, `${row} 超宽`);
 		}
 		assert.ok(rendered[1]!.includes("bg_1 running 12s"), "第一行头部三段永远看得见");
+	});
+});
+
+describe("abbreviateHome — 用户目录缩成 `~`（用户 2026-12-05 定）", () => {
+	const HOME = "/Users/example";
+
+	it("缩掉 home 前缀，保留路径边界", () => {
+		assert.equal(abbreviateHome("/Users/example/ttt/a", HOME), "~/ttt/a");
+		assert.equal(abbreviateHome("/Users/example", HOME), "~");
+		assert.equal(abbreviateHome("/Users/example/", HOME), "~/", "尾随斜线也不算越界");
+	});
+
+	it("只在边界处缩：同名前缀 / 词中间出现都不动", () => {
+		assert.equal(abbreviateHome("/Users/example2/ttt/a", HOME), "/Users/example2/ttt/a");
+		assert.equal(abbreviateHome("x/Users/example/ttt", HOME), "x/Users/example/ttt");
+		assert.equal(abbreviateHome("/tmp/repo", HOME), "/tmp/repo");
+	});
+
+	it("一个值里出现多个路径 / 带图标时逐段缩", () => {
+		assert.equal(abbreviateHome(" 📁 /Users/example/ttt/a", HOME), " 📁 ~/ttt/a");
+		assert.equal(
+			abbreviateHome("/Users/example/a /Users/example/b", HOME),
+			"~/a ~/b",
+		);
+		// `|` / `·` 也是段边界（别人拼过的 status 值）。
+		assert.equal(abbreviateHome("/Users/example/a|/Users/example/b", HOME), "~/a|~/b");
+		assert.equal(abbreviateHome("/Users/example/a \u00b7 /Users/example/b", HOME), "~/a \u00b7 ~/b");
+	});
+
+	it("home 缺省 / 空 / 根目录时原样返回", () => {
+		assert.equal(abbreviateHome("/Users/example/a", undefined), "/Users/example/a");
+		assert.equal(abbreviateHome("/Users/example/a", ""), "/Users/example/a");
+		assert.equal(abbreviateHome("/usr/bin", "/"), "/usr/bin");
+	});
+
+	it("第二行的 cwd 真的被缩了，预着色的值不碰", () => {
+		const rendered = formatExtensionStatuses(plain, gitOf("main", new Map([["cwd", " 📁 /Users/example/ttt/a"]])), {
+			home: HOME,
+		});
+		assert.equal(rendered, "📁 ~/ttt/a");
+
+		const esc = String.fromCharCode(27);
+		const coloured = `${esc}[2m/Users/example/ttt/a${esc}[0m`;
+		assert.equal(
+			formatExtensionStatuses(plain, gitOf("main", new Map([["cwd", coloured]])), { home: HOME }),
+			coloured,
+			"发布侧自己着过色的文案属于它的版式，不动",
+		);
+	});
+
+	it("composeFooterLines 把 home 透到第二行（主行不受影响）", () => {
+		const rendered = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", new Map([["cwd", " 📁 /Users/example/ttt/a"]])),
+			stateOf(),
+			200,
+			(t) => t,
+			measure,
+			HOME,
+		);
+		assert.equal(rendered[0], ` ${DOC} | ᗌ main (+0 -0)`);
+		assert.equal(rendered[1], " 📁 ~/ttt/a");
 	});
 });
 

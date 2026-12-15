@@ -683,13 +683,14 @@ test("着色：命令续行的 `│` 是 dim，不跟着后面 token 的颜色�
 	assert.ok(runPrefix, `Run 前缀应当是圆点 + 空格 + toolTitle 正常色 + 粗体：${JSON.stringify(run)}`);
 	// 前缀直接顶在行首（没有 SGR 48 的底色前缀），见下面的「无底色」用例
 	assert.equal(run.startsWith("\u001b[38;2;"), true, `bash 块首行不该有底色：${JSON.stringify(run)}`);
-	// `│ ` 的 dim 色与正文的 path 色（syntaxString）都从主题现取，不写死色值 ——
+	// `│ ` 的 dim 色与正文的 path 色都从主题现取，不写死色值 ——
 	// 测试要钉的是「两者是分离的两段 SGR、且 path 在前缀之后」，不是它们具体是什么颜色。
 	const chainPrefix = new RegExp(`${escapeRe(slotAnsi("dim"))}│ \\u001b\\[39m`).exec(continuation);
 	assert.ok(chainPrefix, `续行的 │ 应当是 dim 灰、且颜色在正文前闭合：${JSON.stringify(continuation)}`);
-	// 正文的 path 色（syntaxString）出现在 `│ ` 之后，而不是包住它
+	// 正文的 path 色现在与正文同槽（`text`，用户 2026-12-13 定：路径/字符串不再用 syntaxString），
+	// 出现在 `│ ` 之后，而不是包住它
 	const chainIndex = continuation.indexOf(chainPrefix![0]);
-	const pathIndex = continuation.indexOf(slotAnsi("syntaxString"));
+	const pathIndex = continuation.indexOf(slotAnsi("text"));
 	assert.ok(pathIndex > chainIndex, "path 色必须排在 │ 前缀之后");
 });
 

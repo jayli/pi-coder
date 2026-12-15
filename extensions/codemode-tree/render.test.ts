@@ -14,10 +14,16 @@ import test from "node:test";
 
 import {
 	BODY_INDENT,
+	CALL_PREVIEW_COUNT,
+	CODE_PREVIEW_LINES,
 	CONTENT_OFFSET,
 	GUTTER_LEAD,
 	MARGIN_WIDTH,
 	contentWidth,
+	formatCallDuration,
+	formatCollapsedCall,
+	formatCost,
+	formatElapsedDuration,
 	isBlankLine,
 	isExpandHintLine,
 	shapeResultLines,
@@ -158,4 +164,35 @@ test("结果树：`└ ` 之上的空行带 `│`、之下不补（与 bash 的 
 	// 结构符与正文之间没有多余空格：`└ ` 自带那一格
 	assert.equal(glyphs(lines[3]!).indexOf("body"), 4);
 	assert.equal(GUTTER_LEAD.length, MARGIN_WIDTH);
+});
+
+test("折叠态预算：代码 4 行、调用清单 8 条", () => {
+	assert.equal(CODE_PREVIEW_LINES, 4);
+	assert.equal(CALL_PREVIEW_COUNT, 8);
+});
+
+test("耗时格式：调用用 ms/s，页脚用 s / m / h", () => {
+	assert.equal(formatCallDuration(undefined), "");
+	assert.equal(formatCallDuration(4), "4ms");
+	assert.equal(formatCallDuration(158.4), "158ms");
+	assert.equal(formatCallDuration(1234), "1.2s");
+	assert.equal(formatElapsedDuration(0), "0.0s");
+	assert.equal(formatElapsedDuration(65400), "1m 5s");
+	assert.equal(formatElapsedDuration(3600_000 + 65_000), "1h 1m 5s");
+	assert.equal(formatCost(0.5), "$0.50");
+	assert.equal(formatCost(0.0042), "$0.0042");
+});
+
+test("折叠态调用行：状态图标、参数 80 字符截断、耗时与费用同内置口径", () => {
+	const plainCall = (call: Record<string, unknown>): string =>
+		plain(formatCollapsedCall(call as any, theme));
+	assert.equal(plainCall({ name: "read", args: '{"path":"a.ts"}', status: "ok", durationMs: 4 }), '✓ read {"path":"a.ts"} 4ms');
+	assert.equal(plainCall({ name: "grep", args: "", status: "running" }), "… grep");
+	assert.equal(plainCall({ name: "bash", args: "", status: "error" }), "✗ bash");
+	assert.equal(plainCall({ name: "bash", args: "", status: "cancelled" }), "⊘ bash");
+	const longArgs = "x".repeat(100);
+	const line = plainCall({ name: "grep", args: longArgs, status: "ok", durationMs: 1200, cost: 0.0042 });
+	assert.ok(line.includes(`${'x'.repeat(77)}...`), "超过 80 字符的参数裁到 77 + ...");
+	assert.ok(line.endsWith("1.2s $0.0042"), `耗时与费用跟在行尾：${JSON.stringify(line)}`);
+	assert.ok(!line.includes("x".repeat(78)), "截断后的参数不能再超长");
 });

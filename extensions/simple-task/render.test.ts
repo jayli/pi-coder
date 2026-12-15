@@ -16,9 +16,12 @@
  *   - 整块**没有上下边界空行**（pi 默认壳 `Box(1, 1)` 的上下两条全没了）：
  *     块的第 0 行是 pi self 模式固定的那一行留白（`render()` 里 `lines.push("")`），
  *     第 1 行就是工具标题本身，最后一行是结果本身；
- *   - 标题与结果正文都从**列 1** 起（每行前置一个空格、不顶格 —— 用户 2026-09-26 定：
- *     补回默认壳原本提供的那一列左边距，由 Text 的 `paddingX = 1` 画）；
- *   - 失败结果（校验失败 / execute 抛错）同样从列 1 起（用户 2026-10-13 定）：isError 走
+ *   - 标题与结果正文都从**列 0** 起算（每行自己画前缀 —— 用户 2026-12-19 定）：标题行首是
+ *     状态圆点 `• `（圆点列 0、工具名列 2），结果行整体退到**两格缩进**（列 2），
+ *     于是 `✔` 落在工具名首字母正下方。之前用 Text 的 `paddingX = 1` 统一左移一列
+ *     （用户 2026-09-26 定），但 Text 的左右 padding 同宽、首行与后续行也不能不同，
+ *     画不出「首行圆点 + 其余行缩进」，所以三个渲染器换成按行拼的自绘组件；
+ *   - 失败结果（校验失败 / execute 抛错）同样退到列 2（用户 2026-10-13 定不顶格）：isError 走
  *     index.ts 的 renderFailureResult 自绘 —— 修复前成功路径的 renderResult 读不到错误
  *     形状里的 details 而抛错，内核退回自己的 fallback（paddingX = 0，顶格）；现形状
  *     照抄内核 fallback 的 10 行预览 + 展开提示，只补缩进；对照断言钉住内核 fallback
@@ -260,13 +263,13 @@ test("整块没有任何底色（pending / 成功 / 失败三种底都不画）"
 	assert.equal(other.render(79).some(hasBg), true, "其他工具的底色必须还在");
 });
 
-test("失败结果不顶格：错误正文与截断提示都从列 1 起（用户 2026-10-13 定）", { skip }, () => {
+test("失败结果不顶格：错误正文与截断提示都从列 2 起（用户 2026-10-13 定）", { skip }, () => {
 	const args = { tasks: [1, 2, 3, 4, 5] };
 	const failed = validationFailureResult(args);
 	const visible = renderBlock("task_set", args, failed).map(plain);
 	assert.equal(visible[0], "", "第 0 行是 pi 的固定留白");
-	assert.equal(visible[1]!.startsWith(" task_set"), true, "标题行从列 1 起");
-	// 每行 = 恰好一个空格 + 内核错误原文行（原文自身带的缩进原样保留 —— 用户样例的逐字形状）
+	assert.equal(visible[1]!.startsWith("• task_set"), true, "标题行是圆点 + 工具名（圆点列 0）");
+	// 每行 = 恰好两格缩进 + 内核错误原文行（原文自身带的缩进原样保留 —— 用户样例的逐字形状）
 	const srcLines = (failed.content[0]!.text ?? "").split("\n").slice(0, 10);
 	srcLines.forEach((src, index) => {
 		const rendered = visible[2 + index]!;
@@ -275,18 +278,18 @@ test("失败结果不顶格：错误正文与截断提示都从列 1 起（用�
 			return;
 		}
 		assert.equal(
-			rendered.startsWith(` ${src}`),
+			rendered.startsWith(`  ${src}`),
 			true,
-			`第 ${index} 行该是「空格 + 原文」：${JSON.stringify({ src, rendered })}`,
+			`第 ${index} 行该是「两格缩进 + 原文」：${JSON.stringify({ src, rendered })}`,
 		);
 	});
-	// 截断提示与内核 fallback 同文案，同样从列 1 起
+	// 截断提示与内核 fallback 同文案，同样从列 2 起
 	const hint = visible.find((line) => line.includes("more lines"));
 	assert.ok(hint, "非展开态该有 ... (N more lines) 提示");
-	assert.equal(hint.startsWith(" ... ("), true, `提示行该从列 1 起：${JSON.stringify(hint)}`);
+	assert.equal(hint.startsWith("  ... ("), true, `提示行该从列 2 起：${JSON.stringify(hint)}`);
 });
 
-test("失败结果展开态（ctrl+o）不裁剪、全文都从列 1 起", { skip }, () => {
+test("失败结果展开态（ctrl+o）不裁剪、全文都从列 2 起", { skip }, () => {
 	const args = { tasks: [1, 2, 3, 4, 5] };
 	const visible = renderBlock("task_set", args, validationFailureResult(args), true).map(plain);
 	assert.equal(visible.some((line) => line.includes("more lines")), false, "展开态不该有截断提示");
@@ -296,8 +299,8 @@ test("失败结果展开态（ctrl+o）不裁剪、全文都从列 1 起", { ski
 test("三个工具的失败结果都不顶格（共享同一条 isError 分支）", { skip }, () => {
 	for (const name of ["task_set", "task_update", "task_get"]) {
 		const visible = renderBlock(name, {}, { content: [{ type: "text", text: "boom" }], details: {}, isError: true }).map(plain);
-		assert.equal(visible[2]!.startsWith(" boom"), true, `${name} 失败正文该从列 1 起：${JSON.stringify(visible[2])}`);
-		assert.equal(visible[2]!.startsWith("  "), false, `${name} 失败正文不该顶格或两格：${JSON.stringify(visible[2])}`);
+		assert.equal(visible[2]!.startsWith("  boom"), true, `${name} 失败正文该从列 2 起：${JSON.stringify(visible[2])}`);
+		assert.equal(visible[2]!.startsWith("   "), false, `${name} 失败正文不该顶格或三格：${JSON.stringify(visible)}`);
 	}
 });
 
@@ -329,7 +332,7 @@ test("对照：内核 fallback（renderResult 抛错的 definition）保持列 0
 	);
 });
 
-test("无边界空行：标题是块的第一行、结果是最后一行，正文在列 1（每行前置一个空格）", { skip }, () => {
+test("无边界空行：标题是块的第一行、结果是最后一行；圆点列 0、结果缩进列 2", { skip }, () => {
 	assert.ok(cached);
 	for (const [name, sample] of Object.entries(SAMPLES)) {
 		for (const [label, lines] of [
@@ -339,15 +342,18 @@ test("无边界空行：标题是块的第一行、结果是最后一行，正�
 			const visible = lines.map(plain);
 			// 首行是 pi self 模式的固定留白（render() 里 lines.push("")），它不是块的一部分
 			assert.equal(visible[0], "", `${name} ${label}：第 0 行是 pi 的固定留白`);
-			// 块的第一行就是工具标题：前置**恰好一个**空格（不顶格，也不是两格）
-			assert.equal(visible[1]!.startsWith(` ${name}`), true, `${name} ${label}：第 1 行该是「空格 + 标题」：${JSON.stringify(visible)}`);
-			assert.notEqual(visible[1]!.startsWith(`  ${name}`), true, `${name} ${label}：不该有两个前导空格：${JSON.stringify(visible[1])}`);
+			// 块的第一行就是工具标题：圈点顶格（列 0），工具名从列 2 起
+			assert.equal(
+				visible[1]!.startsWith(`• ${name}`),
+				true,
+				`${name} ${label}：第 1 行该是「圆点 + 空格 + 标题」：${JSON.stringify(visible)}`,
+			);
 			// 最后一行是内容本身（没有下边界空行）
 			assert.notEqual(visible[visible.length - 1]!.trim(), "", `${name} ${label}：最后一行不该是空行：${JSON.stringify(visible)}`);
-			// 结果行同样前置一个空格、不顶格
+			// 结果行退到两格缩进（列 2），与工具名首字母对齐
 			if (visible.length > 2) {
-				assert.equal(visible[2]!.startsWith(" ") && visible[2]!.trim() !== "", true, `${name} ${label}：结果行该前置一个空格：${JSON.stringify(visible[2])}`);
-				assert.notEqual(visible[2]!.startsWith("  "), true, `${name} ${label}：结果行不该有两个前导空格：${JSON.stringify(visible[2])}`);
+				assert.equal(visible[2]!.startsWith("  ") && visible[2]!.trim() !== "", true, `${name} ${label}：结果行该两格缩进：${JSON.stringify(visible[2])}`);
+				assert.notEqual(visible[2]!.startsWith("   "), true, `${name} ${label}：结果行不该三格以上缩进：${JSON.stringify(visible[2])}`);
 			}
 		}
 	}

@@ -1,6 +1,6 @@
 /**
  * summary.ts — `/thinkflow off` 的「摘要 spinner」：从流式到达的 thinking 原文里**抽**一句摘要，
- * 按灯光的节拍每趟换一次。
+ * 每次换句后按分段加权的随机冷却（`[400, 700]ms` 占 3/4、`(700, 1100]ms` 占 1/4，段内均匀，中位数 600ms）切换一次。
  *
  * 与 `window.ts` / `thought.ts` 同一套约定：本模块**不 import pi / pi-tui**，宽度函数由调用方注入，
  * 所以 `node --test` 能直接跑：
@@ -58,24 +58,30 @@
  * 长度按语言分档（`MIN_ZH_SENTENCE = 12` 字 / `MIN_SENTENCE = 20` 字符）：中文 12 字已经
  * 相当于英文约 25–35 字符的信息量。
  *
- * ## 节拍跟灯光对齐
+ * ## 切换节拍：随机冷却（与灯光解耦）
  *
- * 用户 2026-12-08 定：**灯每扫过一趟，就推进一次摘要**，且「不管摘要有没有更新，都一律通过光照
- * 扫过来切新摘要」。所以 `advanceSummary` 只看 `elapsedMs` 落在第几个 `periodMs`（趟号），
- * 趟号一变就重算一次，趟号之内逐帧零成本。
+ * 用户 2026-12-15 定：**摘要切换间隔随机**：总区间 `[400, 1100]ms`，但**分段加权** ——
+ * `[400, 700]` 的抽中概率是 `(700, 1100]` 的三倍（3/4 vs 1/4），两段内各自均匀。
+ * 于是中位数落在 600ms（`[400, 700]` 的 2/3 处）。前史：起初均匀 `[500, 1400]`
+ * （中位数 0.95s；上限先由 1.7s 收到 1.4s，下限再由 700ms 收到 500ms），2026-12-15 再压成
+ * `[500, 1300]` 并以 900ms 切分为 2/3 vs 1/3，随后下限收到 400ms、切分点移到 800ms；
+ * 最后压成 `[400, 1100]`、以 700ms 切分为 3/4 vs 1/4。
+ * 每次真正换句后重新抽一个冷却：冷却期内不换显示；冷却到期后，
+ * 只有候选与当前显示不同才切换。
  *
- * 两个必然结果（刻意接受，不是 bug）：
+ * 为什么不需要单独的候选队列：`summarizeThinking` 永远对**当前最新全文**取最后一个合格句，
+ * 所以冷却期里缓存多条候选的最后结果就是「最新的一句」—— 到期后第一次检查拿到的就是它，
+ * 切换完自然清空。抽不到新句或抽到同一句就保持原摘要，不自造内容。
  *
- *   - `PI_THINK_LIGHT=off` 时灯不扫，但本模块**照常**按 2 秒节拍推进（用户 2026-12-08 选的口径：
- *     功能不依赖装饰层，关灯只是为了关动画）。扩展侧照常推帧即可。
- *   - 一条 thinking 块里同一句摘要可能连续好几趟不变（后面全是过程话）—— 那是诚实的：模型这会儿
- *     确实没写下新的结论。
+ * 与灯光**解耦**：灯光每趟固定 2s —— 如果仍在灯光趟边界检查，随机冷却会被量化成固定
+ * 2s 一换，随机性完全失效。所以摘要自己按冷却时刻判（切换可能落在扫光中途或静止段），
+ * 灯光照旧独立扫过。
  *
  * ## 为什么不需要「切换点列号」
  *
- * 用户先描述为「切换点是光斑中心那个字符」，随后在 2026-12-08 明确选择 **整行一次换掉**：
- * 切换时刻取「光斑中心走到行中」那一刻，然后整行静止到下趟。所以本模块只给 `pass`（趟号）与
- * `summary`，不给列号 —— 逐列揭示的形态已被明确否决（会显示半句话，还要每帧裁文本）。
+ * 用户先描述为「切换点是光斑中心那个字符」，随后在 2026-12-08 明确选择 **整行一次换掉**。
+ * 所以本模块只给 `summary`，不给列号 —— 逐列揭示的形态已被明确否决（会显示半句话，
+ * 还要每帧裁文本）。
  */
 
 /** 一条摘要：句子本身 + 它在原文里的起始下标（用于去重与测试断言）。 */
@@ -88,16 +94,26 @@ export interface Summary {
 
 /** `advanceSummary` 的跨帧状态。只依赖时间与文本，不依赖终端宽度（宽度是出口层的事）。 */
 export interface SummaryAdvance {
-	/** 当前帧该显示的摘要；`null` = 还没有任何合格候选（调用方退回首行原文）。 */
+	/** 当前该显示的摘要；`null` = 还没有任何合格候选（调用方退回首行原文）。 */
 	summary: Summary | null;
-	/** 当前处在第几趟（`floor(elapsedMs / periodMs)`）；`-1` 表示还没推进过。 */
-	pass: number;
-	/** 这一趟扫到原文的哪个长度（诊断用；同一趟内不重算）。 */
-	scanned: number;
+	/** 上一次切换（含首次出现摘要）的时刻，与 `elapsedMs` 同一时间基准。 */
+	switchedAtMs: number;
+	/** 允许下一次切换的最早时刻（`switchedAtMs + 随机冷却`）；无摘要时为 `-Infinity`。 */
+	nextSwitchAtMs: number;
+	/** 上次评估过的文本长度；同一长度重复渲染直接复用状态。 */
+	evaluatedLength: number;
 }
 
 /** 默认扫描上限（字符）：只取末尾这么多参与候选收集 —— 尾部才是「现在在想什么」。 */
 export const MAX_SCAN = 8_000;
+
+/** 摘要切换的冷却区间（毫秒）：默认 `[400, 1100]`。 */
+export const SUMMARY_SWITCH_MIN_MS = 400;
+export const SUMMARY_SWITCH_MAX_MS = 1_100;
+/** 两段概率的切分点（毫秒）：`[400, 700]` 拿 3/4，`(700, 1100]` 拿 1/4 ⇒ 下段概率是上段的三倍。 */
+export const SUMMARY_SWITCH_SPLIT_MS = 700;
+/** 下段（`min` → `split`）的总概率；上段（`split` → `max`）拿剩下的 1/4。 */
+const LOWER_SPLIT_PROBABILITY = 3 / 4;
 
 /** 英文句子的长度区间（字符）。太短没信息，太长一行装不下还得截。 */
 export const MIN_SENTENCE = 20;
@@ -463,46 +479,108 @@ export function summarizeThinking(text: string, options: { maxScan?: number } = 
 	return null;
 }
 
+/** 一次冷却的取值区间；非法值退回默认 `[400, 1100]`。 */
+function normalizeCooldown(minRaw: unknown, maxRaw: unknown): { min: number; max: number } {
+	const min =
+		typeof minRaw === "number" && Number.isFinite(minRaw) && minRaw >= 0 ? minRaw : SUMMARY_SWITCH_MIN_MS;
+	const maxRawValid = typeof maxRaw === "number" && Number.isFinite(maxRaw) && maxRaw >= 0;
+	const max = Math.max(min, maxRawValid ? maxRaw : SUMMARY_SWITCH_MAX_MS);
+	return { min, max };
+}
+
 /**
- * 推进一趟节拍。纯函数 —— 调用方存 `SummaryAdvance`（扩展里每条 live 消息一个）。
+ * 抽一个切换冷却（毫秒）。默认分段加权分布：
+ * `[400, 700]` 占 3/4、`(700, 1100]` 占 1/4（两段内各自均匀），中位数 600ms。
+ * 自定义区间按默认区间同样的比例（3/7 处）切分，两段权重不变。
  *
- * 规则只有两条：
+ * `rng` 可注入（测试用）；返回 NaN / 越界值按 0.5 处理，不抛。
+ */
+export function randomSwitchDelayMs(
+	options: { minSwitchMs?: number; maxSwitchMs?: number; rng?: () => number } = {},
+): number {
+	const { min, max } = normalizeCooldown(options.minSwitchMs, options.maxSwitchMs);
+	const rng = typeof options.rng === "function" ? options.rng : Math.random;
+	const raw = rng();
+	const unit = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+	const range = max - min;
+	// 默认区间 [400, 1100] 下 split 正好是 700（400 + 700 * 3/7）。
+	const split =
+		min +
+		range *
+			((SUMMARY_SWITCH_SPLIT_MS - SUMMARY_SWITCH_MIN_MS) / (SUMMARY_SWITCH_MAX_MS - SUMMARY_SWITCH_MIN_MS));
+	if (unit < LOWER_SPLIT_PROBABILITY) {
+		return Math.round(min + (unit / LOWER_SPLIT_PROBABILITY) * (split - min));
+	}
+	return Math.round(split + ((unit - LOWER_SPLIT_PROBABILITY) / (1 - LOWER_SPLIT_PROBABILITY)) * (max - split));
+}
+
+/** `advanceSummary` 的可选参数：扫描上限、冷却区间与随机源（测试注入）。 */
+export interface SummaryAdvanceOptions {
+	maxScan?: number;
+	minSwitchMs?: number;
+	maxSwitchMs?: number;
+	rng?: () => number;
+}
+
+/**
+ * 推进摘要状态。纯函数 —— 调用方存 `SummaryAdvance`（扩展里每条 live 思路一个）。
  *
- *   1. **趟号变了才重算**（`floor(elapsedMs / periodMs)`）：同一趟之内逐帧零成本，
- *      这正是「每帧都会被调用」的 transformer 路径能承受的代价。
- *   2. 趟号变了但抽不到新摘要 ⇒ **保留上一句**（`summary` 不变），不自造内容。
+ * 规则：
  *
- * `periodMs` 由调用方从灯光参数传入（与 `LIGHT_SWEEP_TIMING.periodMs` 同一个数），
- * 所以摘要的节拍与灯光**永远是同一拍**，不需要第二个开关。
- *
- * `pass` 为 `-1` 的初始态也走「重算」分支 —— 第一趟就该有摘要。
+ *   1. **首次出现摘要不等待冷却**：`summary` 为 null 时，任何合格候选立刻上屏，
+ *      并从这一刻起抽第一个随机冷却。
+ *   2. **冷却期内不换显示**（`elapsedMs < nextSwitchAtMs`）：原样返回同一个状态对象，
+ *      逐帧零成本；期间到达的新候选由「始终看最新全文」隐式持有，不排队。
+ *   3. **冷却到期后**：`summarizeThinking` 拿最新全文的最后一句合格句；只有与当前显示
+ *      不同才切换并重抽冷却。抽不到 / 同一句 ⇒ 保持原摘要，等后续文本更新。
+ *   4. `evaluatedLength` 相同的重复渲染直接复用状态（否则更新为本次长度）。
  */
 export function advanceSummary(
 	prev: SummaryAdvance | undefined,
 	text: string,
 	elapsedMs: number,
-	periodMs: number,
-	options: { maxScan?: number } = {},
+	options: SummaryAdvanceOptions = {},
 ): SummaryAdvance {
-	const period = Number.isFinite(periodMs) && periodMs >= 200 ? periodMs : 2_000;
 	const elapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
-	const pass = Math.floor(elapsed / period);
+	const state: SummaryAdvance = prev ?? {
+		summary: null,
+		switchedAtMs: -Infinity,
+		nextSwitchAtMs: -Infinity,
+		evaluatedLength: -1,
+	};
+	// 冷却期内：不换显示，连抽句都不跑
+	if (state.summary !== null && elapsed < state.nextSwitchAtMs) return state;
+	const length = typeof text === "string" ? text.length : 0;
+	// 同一长度的文本已经评估过：重复渲染同一帧不重复跑正则
+	if (state.evaluatedLength === length) return state;
 
-	const state: SummaryAdvance = prev ?? { summary: null, pass: -1, scanned: -1 };
-	// 同一趟：原样返回（连对象都不换，让调用方能用引用相等判「这一帧没变」）
-	if (state.pass === pass) return state;
-
-	const summary = summarizeThinking(text, options);
+	const summary = typeof text === "string" ? summarizeThinking(text, { maxScan: options.maxScan }) : null;
+	const changed = summary !== null && summary.text !== state.summary?.text;
+	if (summary !== null && changed) {
+		const delay = randomSwitchDelayMs({
+			minSwitchMs: options.minSwitchMs,
+			maxSwitchMs: options.maxSwitchMs,
+			rng: options.rng,
+		});
+		return {
+			summary,
+			switchedAtMs: elapsed,
+			nextSwitchAtMs: elapsed + delay,
+			evaluatedLength: length,
+		};
+	}
+	// 抽不到新句 / 抽到同一句：保持原摘要；不改 nextSwitchAtMs（最短切换时间已满足时，
+	// 后续出现的新句子会在下一次文本更新时立刻切换）
 	return {
-		summary: summary ?? state.summary,
-		pass,
-		scanned: Math.min(text.length, options.maxScan ?? MAX_SCAN),
+		summary: state.summary,
+		switchedAtMs: state.switchedAtMs,
+		nextSwitchAtMs: state.nextSwitchAtMs,
+		evaluatedLength: length,
 	};
 }
 
 /**
- * 摘要行的出口：`Think: ` 前缀 + 摘要正文，**不含**任何终端转义（标签的正体/斜体切换由
- * 调用方夹，与 `window.ts` 的 `buildThinkingRowView` 同一套做法）。
+ * 摘要行的出口：`Think: ` 前缀 + 摘要正文，**不含**任何终端转义（斜体开关由调用方夹）。
  *
  * 只负责「一行、不折行」这一半：宽度裁到 `contentWidth`（已由 `rowBudget` 扣掉标签），
  * 放不下就从**尾部**截断补 `…`（摘要是一句话，重点在前半段，与滚动行的「从头部丢」相反）。

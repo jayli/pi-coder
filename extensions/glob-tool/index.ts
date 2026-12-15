@@ -55,6 +55,7 @@ import {
 } from "../explored-group/render.ts";
 import {
 	ensureRegistered,
+	isArgsStreaming,
 	isLeader,
 	markReadyIfSettled,
 	setLeaderInvalidate,
@@ -270,11 +271,15 @@ export function createGlobToolDefinition(cwd: string): ToolDefinition<typeof glo
 		renderCall(args, theme, context) {
 			// 参数还在流：一行都不画。不遮的话这一帧会先冒出一个 _Glob ..._ 的标题，
 			// args 齐了再跳成 `• Explored / └ Glob …` —— 用户报过的闪烁就是这个。
-			if (shouldHideWhilePending(TOOL_NAME, args, context.isPartial === true)) return EMPTY_COMPONENT as any;
+			if (shouldHideWhilePending(TOOL_NAME, args, context.isPartial === true, context.argsComplete === true)) return EMPTY_COMPONENT as any;
 			// 渲染时开闸兜底（主信号是 `message_end` / `tool_execution_end`）。
 			markReadyIfSettled(context.toolCallId, context.argsComplete === true, context.isPartial === true);
 			// 「只读探查」分组：glob 是可折叠成员，连续探查会合并成一行 `└ Glob …`。
-			const group = ensureRegistered(context.toolCallId, TOOL_NAME, args);
+			// 必须传 `isArgsStreaming(argsComplete, isPartial)`（与 bash 侧同口径）：`pattern` 是
+			// 逐片增长的字符串，流式期不得据此定归属（见 `classify.ts` 的 `argsIncomplete` 一节）；
+			// 历史重建（/reload、/resume）的块 argsComplete 恒 false、只能靠 `isPartial=false`
+			//（结果已回）认出终态。
+			const group = ensureRegistered(context.toolCallId, TOOL_NAME, args, isArgsStreaming(context.argsComplete, context.isPartial));
 			if (group) {
 				if (!isLeader(context.toolCallId)) return EMPTY_COMPONENT as any;
 				setLeaderInvalidate(context.toolCallId, () => context.invalidate());

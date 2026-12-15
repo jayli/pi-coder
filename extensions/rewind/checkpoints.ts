@@ -448,16 +448,115 @@ export async function createCheckpoint(
  * rules `git add -A` uses — the project's `.gitignore` files plus the shadow
  * repo's `info/exclude` (copied from the real repo).
  */
-export function isWorktreeCovered(store: RewindStore, path: string): boolean {
-  const rel = relative(store.root, path);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return false;
+export type CheckIgnoreRunner = (store: RewindStore, rel: string) => number | null;
+
+/** Run `git check-ignore -q` against the shadow repo; returns the exit status (null = spawn failed). */
+export const runCheckIgnore: CheckIgnoreRunner = (store, rel) => {
   const result = spawnSync("git", ["check-ignore", "-q", "--", rel], {
     cwd: store.root,
     env: shadowEnv(store),
     stdio: ["ignore", "ignore", "ignore"],
   });
+  return result.status;
+};
+
+interface CoverageCacheEntry {
+  /** Fingerprint of the ignore-rule files that applied when `covered` was computed. */
+  fingerprint: string;
+  covered: boolean;
+}
+
+/**
+ * Per-runner, per-store `rel → answer` cache for `isWorktreeCovered`.
+ *
+ * Every edit/write tool call asks whether the target is covered by the worktree
+ * snapshot; that spawns `git check-ignore` (~15ms) every time even when the
+ * same files are edited again and again. The answer only changes when an
+ * ancestor `.gitignore` or the shadow repo's `info/exclude` changes, so each
+ * entry carries a fingerprint of those files and is re-validated on lookup.
+ * Only definite answers (exit 0 / 1) are cached: spawn errors keep returning
+ * "covered" without being cached, so a transient failure is retried next time.
+ */
+const coverageCache = new WeakMap<
+  CheckIgnoreRunner,
+  WeakMap<RewindStore, Map<string, CoverageCacheEntry>>
+>();
+
+/** Max cached paths per store; the oldest entry is dropped when full. */
+const COVERAGE_CACHE_LIMIT = 256;
+
+function coverageCacheFor(
+  runCheckIgnoreFn: CheckIgnoreRunner,
+  store: RewindStore,
+): Map<string, CoverageCacheEntry> {
+  let byStore = coverageCache.get(runCheckIgnoreFn);
+  if (byStore === undefined) {
+    byStore = new WeakMap();
+    coverageCache.set(runCheckIgnoreFn, byStore);
+  }
+  let map = byStore.get(store);
+  if (map === undefined) {
+    map = new Map();
+    byStore.set(store, map);
+  }
+  return map;
+}
+
+/** Cheap content stamp for one ignore-rule file (missing file is a valid stamp). */
+function fileStamp(file: string): string {
+  try {
+    const stat = statSync(file);
+    return `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.ino}`;
+  } catch {
+    return "-";
+  }
+}
+
+/**
+ * Fingerprint of every file `git check-ignore` consults for `rel`: the shadow
+ * repo's `info/exclude` plus the `.gitignore` in each ancestor directory from
+ * the project root down to the file's own directory. Ambient global git config
+ * (core.excludesFile) is assumed stable within one session, matching the rest
+ * of the shadow-repo design (which also copies the real repo's exclude only at
+ * openStore time).
+ */
+function ignoreRulesFingerprint(store: RewindStore, rel: string): string {
+  const parts: string[] = [fileStamp(join(store.gitDir, "info", "exclude"))];
+  let dir = dirname(rel);
+  for (;;) {
+    parts.push(fileStamp(join(store.root, dir, ".gitignore")));
+    if (dir === "." || dir === "" || dir === "/") break;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return parts.join("|");
+}
+
+export function isWorktreeCovered(
+  store: RewindStore,
+  path: string,
+  runCheckIgnoreFn: CheckIgnoreRunner = runCheckIgnore,
+): boolean {
+  const rel = relative(store.root, path);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return false;
+  const cache = coverageCacheFor(runCheckIgnoreFn, store);
+  const fingerprint = ignoreRulesFingerprint(store, rel);
+  const hit = cache.get(rel);
+  if (hit !== undefined && hit.fingerprint === fingerprint) return hit.covered;
+
+  const status = runCheckIgnoreFn(store, rel);
   // 0 = ignored, 1 = not ignored, anything else = no answer -> treat as covered.
-  return result.status !== 0;
+  const covered = status !== 0;
+  if (status === 0 || status === 1) {
+    cache.delete(rel);
+    cache.set(rel, { fingerprint, covered });
+    if (cache.size > COVERAGE_CACHE_LIMIT) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+  }
+  return covered;
 }
 
 /** Absolute form of a tool's `path` argument (relative resolves to the cwd). */

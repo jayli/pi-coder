@@ -192,6 +192,24 @@ describe("paintRenderedLine", () => {
 		assert.equal(out.includes("\u001b[38;2;"), true, "替换后的文本也要被灯光照亮");
 	});
 
+	it("keeps the original line padding when onLightPass replaces the body", () => {
+		// 替换字符串来自扩展出口（不带 Markdown 的 paddingX 内边距）；不补回就会顶格。
+		const padX = 1;
+		const width = 30;
+		const original = `${" ".repeat(padX)}Think: old${" ".repeat(width - padX - 10 - padX)}`;
+		const out = paintRenderedLine(`${original}${encodeLightMark(20)}`, {
+			measure: widthOf,
+			timing: {},
+			elapsedMs: 0,
+			paint: null,
+			onLightPass: () => "Think: new",
+			leftPad: padX,
+			lineWidth: width,
+		});
+		assert.equal(visible(out).startsWith(" Think: new"), true, `行首内边距必须保留：${JSON.stringify(visible(out))}`);
+		assert.equal(widthOf(out), width, "补足到原行宽");
+	});
+
 	it("keeps the original line when onLightPass returns null", () => {
 		const body = "Think: keep me";
 		const out = paintRenderedLine(`${body}${encodeLightMark(20)}`, {

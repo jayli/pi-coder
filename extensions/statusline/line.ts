@@ -13,6 +13,8 @@ import { STATUS_KEY as BACKGROUND_DOCK_STATUS_KEY } from "../background-tasks/st
 // 口播流程的保留 status key 住在 voice 那边：主行末段的 `reporting`（用户 2026-10-04 加）
 // 由 voice 发布、这里渲染；同一个键也要从第二行的扩展 status 列表里跳过。
 import { REPORTING_LABEL, REPORTING_STATUS_KEY } from "../voice/status.ts";
+// rewind 的保留 status key：有后台任务在跑时，这条（`◆ N checkpoints`）从第二行让位（用户 2026-12-05 定）。
+import { STATUS_KEY as REWIND_STATUS_KEY } from "../rewind/status.ts";
 
 /** pi 的 Theme.fg 子集（方法声明双变，真实 Theme 可直接赋值）。 */
 export interface StatuslineTheme {
@@ -61,6 +63,15 @@ export interface StatuslineState {
 }
 
 export const SEPARATOR = " | ";
+/**
+ * 后台任务 dock 接在第二行尾部时用的分隔符（用户 2026-12-05 定；2026-12-13 改为竖线）。
+ *
+ * 原先用 `·`（U+00B7），理由是「dock 是每秒在变的进度，左边那半是定位信息」。用户 2026-12-13
+ * 改成与段间同一个 ` | `：两个相邻的分隔符都是 `·` 时（`📁 ~/x · ⚙ bg_5 running … · cd …`）
+ * 读起来像三个平级列表项，而 dock 的 id / 状态 / 时长 / 命令是一个整体。竖线把「定位信息」
+ * 与「后台任务」分得开，dock 内部仍用 `·`。
+ */
+export const DOCK_SEPARATOR = " | ";
 export const ELLIPSIS = "…";
 /**
  * 模型段前缀图标（取代早期的 `Model:` 文字标签，省 4 列；再早一版是 `⚡️`）。
@@ -145,9 +156,15 @@ export function formatMainLine(
  * 超长只截断省略、绝不折行。`truncate` / `measure` 由 index.ts 注入 pi-tui 的
  * `truncateToWidth` / `visibleWidth`（ANSI / 宽字符安全），这样这条关键约定也能在单测里直接断言。
  *
- * dock 行（background-tasks 的保留键）从拼接的第二行里**抽出来**单独渲染成最后一行：
- * 它既不占 5 条 status 的预算，也不会与长 cwd 同行被截断 —— 用户要的就是「最底部
- * 永远看得见的后台任务状态」。
+ * dock 行（background-tasks 的保留键）**不再独占最后一行**（用户 2026-12-05 定）：它接在第二行
+ * 尾巴上（`<状态区> | ⚙ bg_1 running 12s · <命令>`）一直顶到行尾，超宽部分由行尾的 `…` 折叠。
+ * 所以 footer 恒两行，不再占第三行区域。段间用 ` | `（与主行同一套，用户 2026-12-13 定的）。
+ *
+ * **有 dock 时 `rewind` 的 `◆ N checkpoints` 让位**（用户 2026-12-05 定的规则：有任务就隐藏）：
+ * 它是最能掉的那段信息（数值随时可看 `/rewind`），位置直接给 dock。
+ *
+ * `home` 非空时把扩展 status 里的 home 前缀缩成 `~`（`/Users/example/ttt/a` → `~/ttt/a`）：
+ * 这条只作用于**没自带 ANSI** 的值 —— 发布侧自己着过色的文案属于它的版式，不动。
  *
  * 主行装不下时 **`(+a -b)` 优先**：分支名太长会把计数挤掉，而计数是用户 2026-11-23 点名
  * 必须看得见的信息，所以它被钉到最右列、让其余部分让位（详见 `renderMainLine`）。
@@ -160,27 +177,34 @@ export function composeFooterLines(
 	width: number,
 	truncate: (text: string, width: number, ellipsis: string) => string,
 	measure: (text: string) => number,
+	home?: string,
 ): string[] {
 	if (width <= 0) return [];
 	const lines = [renderMainLine(theme, source, git, state, width, truncate, measure)];
-	const dock = git.getExtensionStatuses().get(BACKGROUND_DOCK_STATUS_KEY);
-	const statuses = formatExtensionStatuses(theme, git);
-	if (statuses) lines.push(`${LEADING_INDENT}${statuses}`);
-	// dock 文案由 background-tasks 侧逐段着过色（恒带 ANSI），原样渲染；
-	// 终端宽度收口在下面的 truncate，所以 id / 状态 / 时长永不被截，只截行尾的命令。
-	// 值可能含**一个换行**（结轮提示的第二行，见 background-tasks/status.ts 文件头）：
-	// 按行拆成多个 footer 行，每行照样缩进一格、照样各自参与截断。
-	// 不做 `trim()`：第二行的缩进（`└` 悬在任务 id 下方）就靠前导空格表达，
-	// trim 会把它吃掉，而行内缩进是发布侧的事。只跳过纯空行。
-	// 发布侧从不给自己加前导空格，所以缩进仍恒为 `LEADING_INDENT` 那一格。
-	if (dock && dock.trim().length > 0) {
-		for (const row of dock.split(/\r?\n/)) {
-			if (row.trim().length > 0) lines.push(`${LEADING_INDENT}${row}`);
-		}
-	}
+	const dockRows = readDockRows(git.getExtensionStatuses().get(BACKGROUND_DOCK_STATUS_KEY));
+	const dock = dockRows[0];
+	const statuses = formatExtensionStatuses(theme, git, { home, hideRewind: dock !== undefined });
+	// 两半都空就不出第二行（与改这条之前一致：没有 status 也没有 dock 时只剩主行）。
+	const head = [statuses, dock].filter((part): part is string => Boolean(part)).join(DOCK_SEPARATOR);
+	if (head) lines.push(`${LEADING_INDENT}${head}`);
+	// dock 值剩下的行各自成行：footer 行里不能有换行，否则 pi 的
+	// 行宽计算会当成超宽行报错。行内缩进是发布侧的，这里只补 LEADING_INDENT。
+	//（background-tasks 的 dock 现在恒为单行，这条分支保留给带多行的发布值。）
+	for (const row of dockRows.slice(1)) lines.push(`${LEADING_INDENT}${row}`);
 	// 主行已经由 `renderMainLine` 收到宽度内（且已按需把计数钉到右边界），不能再截一道 ——
 	// 截两道会把 `…` 盖在计数上，正好是本轮要消灭的行为。
 	return lines.map((line, index) => (index === 0 ? line : truncate(line, width, ELLIPSIS)));
+}
+
+/**
+ * 把 dock 值拆成 footer 行：空值 / 全空白 → 空数组（发布侧停表前的最后一帧），否则去掉纯空行。
+ *
+ * 值可以带**一个换行**（发布侧多行的兼容；background-tasks 的 dock 现在恒为单行）。
+ * inline 之后第一行并进第二行、剩下的行各自成行；其余时候 footer 恒两行。
+ */
+function readDockRows(value: string | undefined): string[] {
+	if (value === undefined) return [];
+	return value.split(/\r?\n/).filter((row) => row.trim().length > 0);
 }
 
 /**
@@ -243,16 +267,24 @@ function pinDiffStat(
  *
  * 顺序：先按 `STATUS_PRIORITY`（模式指示排行首），其余按注册顺序。
  *
- * 两个保留键在这里被**跳过**：后台任务 dock 由 `composeFooterLines` 单独渲染成最后一行
- * （所以既不占下面的 5 条预算，也不与长 cwd 同行被截断），口播的 `reporting` 则由主行
+ * 三个保留键在这里被**跳过**：后台任务 dock 由 `composeFooterLines` 接在第二行尾部
+ * （所以不占 5 条预算、也不在自己那行里被 cwd 挤掉），口播的 `reporting` 由主行
  * 末段渲染（`formatStateSegment`）—— 不跳过它们就会同一件事显示两遍。
+ *
+ * 第三个条件是动态的：**有 dock 时 `rewind` 的 `◆ N checkpoints` 也跳过**（`hideRewind`，
+ * 用户 2026-12-05 定：有任务就隐藏），把位置腾给 dock。
  */
-export function formatExtensionStatuses(theme: StatuslineTheme, git: StatuslineGitSource): string {
+export function formatExtensionStatuses(
+	theme: StatuslineTheme,
+	git: StatuslineGitSource,
+	options: ExtensionStatusOptions = {},
+): string {
 	const entries = [...git.getExtensionStatuses().entries()].filter(
 		([key, value]) =>
 			key !== STATUSLINE_KEY &&
 			key !== BACKGROUND_DOCK_STATUS_KEY &&
 			key !== REPORTING_STATUS_KEY &&
+			!(options.hideRewind && key === REWIND_STATUS_KEY) &&
 			value.trim().length > 0,
 	);
 
@@ -266,10 +298,51 @@ export function formatExtensionStatuses(theme: StatuslineTheme, git: StatuslineG
 		.sort((a, b) => rank(a.entry[0]) - rank(b.entry[0]) || a.index - b.index)
 		.map((wrapped) => wrapped.entry);
 
-	const visible = ordered
-		.slice(0, MAX_STATUS_ITEMS)
-		.map(([, value]) => (hasAnsi(value) ? value : theme.fg("muted", value.trim())));
+	const visible = ordered.slice(0, MAX_STATUS_ITEMS).map(([, value]) => {
+		// 预着色的文案不碰（它自己定了版式）；纯文本先缩 home 再上色。
+		if (hasAnsi(value)) return value;
+		const text = abbreviateHome(value.trim(), options.home);
+		return theme.fg("muted", text);
+	});
 	return visible.join(dim(theme, SEPARATOR));
+}
+
+/** `formatExtensionStatuses` 的可选项（两个都是用户 2026-12-05 要的行为）。 */
+export interface ExtensionStatusOptions {
+	/** home 目录（`""` / 缺省 = 不做 `~` 缩写）。 */
+	home?: string;
+	/** 跳过 rewind 的 `◆ N checkpoints`（有后台任务 dock 时用）。 */
+	hideRewind?: boolean;
+}
+
+/**
+ * 把字符串里的 home 目录前缀缩成 `~`：`/Users/example/ttt/a` → `~/ttt/a`（用户 2026-12-05 定）。
+ *
+ * 只在**路径边界**处缩写 —— 后缀是空或 `/` 才算命中，与 `tool-diff/title-row.ts` 的
+ * `shortenPath` 同一个判据（`/Users/example2/x` 不能缩成 `~2/x`，`fake/Users/example/x` 里那段
+ * 也不是前缀，前者由边界拦下、后者由 `startsWith` 天然拦下）。
+ *
+ * 一处与 `shortenPath` 不同：一个 status 值里可能出现**多个**路径（`A | B` 拼接、或者一句
+ * 带两个路径的话），所以这里扫全文、按分隔符切分后逐段试；只有整段就是那个前缀时才缩。
+ * 宁可少缩也不误缩：错了会让一个
+ * 实际上在 home 外的路径看起来在 home 里。
+ */
+export function abbreviateHome(text: string, home: string | undefined): string {
+	if (!home || home === "" || home === "/" || !text.includes(home)) return text;
+	// 分隔符：空白（空格 / tab）与 `|` / `·` —— status 值可能是别人拼过的多段文本。
+	// 切开的碎片逐个试，分隔符原样拼回去。
+	return text
+		.split(/(\s+|\||\u00b7)/)
+		.map((token) => shortenHomeToken(token, home))
+		.join("");
+}
+
+/** 单个 token 的 home 缩写：只有它是 `home` 本身或 `home/...` 才改，其余原样。 */
+function shortenHomeToken(token: string, home: string): string {
+	if (!token.startsWith(home)) return token;
+	const rest = token.slice(home.length);
+	if (rest !== "" && !rest.startsWith("/")) return token;
+	return `~${rest}`;
 }
 
 /**

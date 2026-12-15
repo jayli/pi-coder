@@ -1,14 +1,24 @@
 /**
  * explored-group / render —— `Explored` 分组块的画法。
  *
- * 目标形态（用户 2026-10-06 定，第四轮修订后）：
+ * 目标形态（用户 2026-10-06 定，2026-12-14 加组头计数与底部追加排序）：
  *
- *     • Explored
+ *     • Explored (5 actions • 4 success • 1 running)
  *       └ **Search** "bashOutput" in clients/pi              ← 加粗 = 原生 grep / find / ls
  *         **Read** …/ttt/CLAUDE.md, …/ttt/package.json      ← 加粗 = 原生 read 工具
  *         Read …/bg-tasks/bg_3.log                          ← 不加粗 = bash（cat/tail）
  *         Search "…" in …                                   ← 不加粗 = bash（grep / rg）
  *         List …                                            ← 不加粗 = bash（ls / fd）
+ *
+ * ## 组头信息：`• Explored (N actions • …)`（用户 2026-12-14 定）
+ *
+ * 与 `Bash` 组括号里的计数文字同一套逻辑（共享实现在 `title.ts`，只是名词用 `action(s)`）：
+ * 总数、成功绿、失败黄、还在跑的 `running`。组头圆点仍按全组状态变色（见下）。
+ *
+ * ## 行上限：新行在底部、`… +N` 在最上面（用户 2026-12-14 定）
+ *
+ * 与 Bash 组同向：成员超过 `GROUP_MAX_ROWS` 时保留**最新**的 N 行，最早的行向上滚出、
+ * 在最上面折成一行 `  └ … +N`；新加入组的行永远显示在最下面。
  *
  * ## 加粗 = 原生 **pi 工具**（用户 2026-10-06 定 `Read`，2026-10-07 扩到 grep / find / ls）
  *
@@ -121,10 +131,11 @@
  */
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { phrasePiecesForToolCall } from "./phrases.ts";
-import { groupOf, type Group, type GroupMember } from "./registry.ts";
+import { countsFor, groupOf, resultLinesFor, type Group, type GroupMember } from "./registry.ts";
 import { joinPieces, shrinkPieces, type PhrasePiece } from "./shrink.ts";
+import { exploredHeaderSegments, exploredResultsSegment } from "./title.ts";
 
-/** 分组最多画几行成员（超出的折成一行 `… +N`）；展开态不折。 */
+/** 分组最多画几行成员（超出的折成最上面一行 `… +N`，保留最新的 N 行）；展开态不折。 */
 export const GROUP_MAX_ROWS = 5;
 /** 成员行的前缀：`└ `（树拐角 + 空格 = 2 列）。**整块只出现一次**，挂在第一行上。 */
 const ROW_PREFIX = "└ ";
@@ -601,19 +612,28 @@ export function createGroupTree(options: {
 			if (!group.members.some((m) => m.ready)) return [];
 			const theme = options.theme;
 			const dot = `${theme.getFgAnsi(groupDotSlot(group))}\u2022\u001b[39m`;
-			const lines: string[] = [`${dot} ${theme.fg("toolTitle", theme.bold(TITLE))}`];
+			const title = theme.fg("toolTitle", theme.bold(TITLE));
+			const segments = exploredHeaderSegments(countsFor(group));
+			const resultLines = resultLinesFor(group);
+			if (resultLines !== undefined) segments.push(exploredResultsSegment(resultLines));
+			const rest = segments
+				.map((segment) => theme.fg(segment.slot, segment.text))
+				.join("");
+			const lines: string[] = [`${dot} ${title}${rest}`];
 
 			const rowBudget = Math.max(1, width - 4); // 左边距 2 + `└ ` 2
 			const rows = layoutRows(buildEntries(group, options.cwd), rowBudget);
-			const shown = options.expanded ? rows : rows.slice(0, GROUP_MAX_ROWS);
+			// 新行追加在底部：超限时藏最早的、保留最新的 N 行（与 Bash 组同向）。
+			const shown = options.expanded ? rows : rows.slice(Math.max(0, rows.length - GROUP_MAX_ROWS));
 			const hidden = rows.length - shown.length;
 
-			for (const [index, row] of shown.entries()) {
-				const prefix = index === 0 ? ROW_PREFIX : ROW_INDENT;
-				lines.push(`  ${theme.fg("dim", prefix)}${paintRow(row, theme)}`);
-			}
+			// `… +N` 占住树角的那个位置，所以它之后的正文行一律用缩进（不再有第二个 `└ `）。
 			if (hidden > 0) {
-				lines.push(`  ${ROW_INDENT}${theme.fg("muted", `… +${hidden}`)}`);
+				lines.push(`  ${theme.fg("dim", ROW_PREFIX)}${theme.fg("muted", `… +${hidden}`)}`);
+			}
+			for (const [index, row] of shown.entries()) {
+				const prefix = hidden === 0 && index === 0 ? ROW_PREFIX : ROW_INDENT;
+				lines.push(`  ${theme.fg("dim", prefix)}${paintRow(row, theme)}`);
 			}
 			return lines;
 		},

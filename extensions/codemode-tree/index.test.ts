@@ -217,6 +217,7 @@ interface RenderOptions {
 	/** 只给了 partial 结果（流式中）——此时 `resultSeen` 已经置位、续行该换成 `│`。 */
 	onlyPartial?: boolean;
 	isError?: boolean;
+	result?: unknown;
 }
 
 /** 渲染一个真实的 codemode 块，调用顺序与 pi 的 interactive-mode 一致。 */
@@ -235,10 +236,10 @@ function renderBlock(options: RenderOptions = {}): string[] {
 	component.markExecutionStarted();
 	component.setExpanded(options.expanded === true);
 	if (!options.noResult) {
-		const payload = options.isError
+		const payload = options.result ?? (options.isError
 			? { content: result.content, details: { calls: CALLS.slice(0, 1).map((c) => ({ ...c, status: "error" })) } }
-			: result;
-		component.updateResult({ ...payload, ...(options.isError ? { isError: true } : {}) }, options.partial === true);
+			: result);
+		component.updateResult({ ...(payload as object), ...(options.isError ? { isError: true } : {}) }, options.partial === true);
 	}
 	return component.render(options.width ?? 100);
 }
@@ -323,6 +324,19 @@ test("codemode 块：圆点列 0、正文列 2，命令行带状态圆点", { sk
 	assert.equal(firstColumn(codeLine!), 2, `代码正文该在列 2：${JSON.stringify(codeLine)}`);
 });
 
+test("codemode 块：标题右侧状态 —— 执行中 (doing)、结束 (done)", { skip }, () => {
+	const pending = trimmed(text({ noResult: true }));
+	assert.ok(pending[1]!.includes("codemode (doing)"), `未出结果时标题带 (doing)：${JSON.stringify(pending[1])}`);
+	assert.equal(pending[1]!.includes("(done)"), false);
+	const partial = trimmed(text({ partial: true }));
+	assert.ok(partial[1]!.includes("codemode (doing)"), `流式中标题带 (doing)：${JSON.stringify(partial[1])}`);
+	const done = trimmed(text());
+	assert.ok(done[1]!.includes("codemode (done)"), `结束后标题带 (done)：${JSON.stringify(done[1])}`);
+	assert.equal(done[1]!.includes("(doing)"), false);
+	const expanded = trimmed(text({ expanded: true }));
+	assert.ok(expanded[1]!.includes("codemode (done)"), `展开态标题也带 (done)：${JSON.stringify(expanded[1])}`);
+});
+
 test("codemode 块：整块没有底色（三种状态底都不画）", { skip }, () => {
 	// pi 的默认壳是 `Box(1, 1, bgFn)`，bgFn 按状态选 toolPendingBg / toolSuccessBg / toolErrorBg。
 	// 真彩色背景的 SGR 是 `\x1b[48;2;…m`，256 色是 `\x1b[48;5;…m`，16 色是 `\x1b[4Xm`。
@@ -382,14 +396,81 @@ test("codemode 块：结果到达前用两格缩进、到达后换成 `│ `", {
 	assert.ok(after.some((l) => l.includes(PIPE)), "结果到达后命令行续行必须接上 `│ `");
 });
 
-test("codemode 块：截断提示行挂 `│ ` 而不是吃掉 `└ `", { skip }, () => {
+test("codemode 块：代码折叠提示行挂 `│ ` 而不是吃掉 `└ `", { skip }, () => {
 	const lines = trimmed(text());
-	const hint = lines.find((l) => /…|\.\.\./.test(l) && /lines?/.test(l));
-	assert.ok(hint, `40 行输出必须出现截断提示：${JSON.stringify(lines)}`);
+	const hint = lines.find((l) => l.includes("... (2 more lines, ctrl+o to expand)"));
+	assert.ok(hint, `6 行代码超过 4 行预算必须出现折叠提示：${JSON.stringify(lines)}`);
 	assert.equal(hint!.includes(CORNER), false, "提示行不该占拐角符");
+	assert.equal(firstColumn(hint!), 2, `提示行挂 \`│ \` 在列 2：${JSON.stringify(hint)}`);
 	const cornerLine = lines.find((l) => l.includes(CORNER))!;
-	const cornerIndex = lines.indexOf(cornerLine);
-	assert.ok(lines.indexOf(hint!) > cornerIndex, "提示行出现在嵌套调用之后（输出的预览提示）");
+	assert.ok(lines.indexOf(hint!) < lines.indexOf(cornerLine), "代码折叠提示在结果树之前");
+});
+
+test("codemode 块：折叠态代码只显示 4 行，超长行单行缩略不折行", { skip }, () => {
+	const lines = trimmed(text());
+	const titleIndex = lines.findIndex((l) => l.slice(2, 10) === "codemode");
+	const hintIndex = lines.findIndex((l) => l.includes("... (2 more lines, ctrl+o to expand)"));
+	const codeLines = lines.slice(titleIndex + 1, hintIndex);
+	assert.equal(codeLines.length, 4, `只该显示 4 行代码：${JSON.stringify(codeLines)}`);
+	for (const line of codeLines) {
+		assert.equal(firstColumn(line), 2, `每条代码行都挂 \`│ \`（没有折行续行）：${JSON.stringify(line)}`);
+		assert.ok(widthOf(line) <= 100, `代码行不能超宽：${JSON.stringify(line)}`);
+	}
+	const longLine = codeLines.find((l) => l.includes("can explain its own features"))!;
+	assert.ok(longLine.trimEnd().endsWith("…"), `超长代码行以省略号结束：${JSON.stringify(longLine)}`);
+	assert.ok(!lines.some((l) => l.includes("for (const cmd of cmds)")), "折叠态不显示第 5 行之后的内容");
+});
+
+test("codemode 块：折叠态调用清单不折行，超长调用缩略为单行", { skip }, () => {
+	const longArgs = JSON.stringify({ pattern: "theme\\.fg\\(", path: "clients/pi/extensions/bash-group/group.ts", offset: 360, limit: 120 });
+	const calls = Array.from({ length: 3 }, (_, i) => ({
+		id: `call-long-${i}`,
+		name: "read",
+		args: longArgs,
+		status: "ok",
+		durationMs: 4 + i,
+	}));
+	const custom = { ...result, details: { calls } };
+	const lines = trimmed(text({ result: custom, width: 60 }));
+	const cornerIndex = lines.findIndex((l) => l.includes(CORNER));
+	const summaryIndex = lines.findIndex((l) => l.includes("Result: 40 lines"));
+	const callLines = lines.slice(cornerIndex, summaryIndex).filter((l) => l.includes("read"));
+	assert.equal(callLines.length, 3, `3 条调用各占一行（不折行）：${JSON.stringify(lines)}`);
+	for (const line of callLines) {
+		assert.ok(widthOf(line) <= 60, `调用行不能超宽：${JSON.stringify(line)}`);
+		assert.ok(line.includes("…"), `超长调用行缩略：${JSON.stringify(line)}`);
+	}
+});
+
+test("codemode 块：折叠态输出只显示 Result 摘要，耗时并入同行", { skip }, () => {
+	const timed = { ...result, durationMs: 120 };
+	const lines = trimmed(text({ result: timed }));
+	const summary = lines.find((l) => l.includes("Result: 40 lines, Took 0.1s, ctrl+o to expand"));
+	assert.ok(summary, `输出区该是带耗时的 40 行摘要：${JSON.stringify(lines)}`);
+	assert.equal(firstColumn(summary!), 4, `摘要跟调用清单一同在列 4：${JSON.stringify(summary)}`);
+	assert.equal(lines.some((l) => l.includes("line 0 of output")), false, "折叠态不再铺输出预览");
+	assert.equal(lines.some((l) => l.includes("line 39 of output")), false, "折叠态不铺输出正文");
+	assert.equal(lines.some((l) => l.trimStart().startsWith("Took ")), false, "Took 不再单独占一行");
+});
+
+test("codemode 块：没有输出时显示 No result，耗时并入同行", { skip }, () => {
+	const empty = {
+		content: [{ type: "text", text: "Script completed\nWall time 0.0 seconds\nOutput:\n" }],
+		details: { calls: CALLS.slice(0, 1) },
+		durationMs: 120,
+	};
+	const lines = trimmed(text({ result: empty }));
+	assert.ok(lines.some((l) => l.includes("No result, Took 0.1s")), `空输出该显示 No result 并带耗时：${JSON.stringify(lines)}`);
+	assert.equal(lines.some((l) => l.includes("Result:")), false, "空输出不显示 Result 摘要");
+	assert.equal(lines.some((l) => l.trimStart().startsWith("Took ")), false, "Took 不再单独占一行");
+});
+
+test("codemode 块：展开态（ctrl+o）保留完整代码与输出", { skip }, () => {
+	const lines = text({ expanded: true });
+	assert.ok(lines.some((l) => l.includes("for (const cmd of cmds)")), "展开态显示全部代码");
+	assert.ok(lines.some((l) => l.includes("line 0 of output")), "展开态显示输出正文");
+	assert.ok(lines.some((l) => l.includes("line 39 of output")), "展开态不裁输出行");
+	assert.equal(lines.some((l) => l.includes("Result: 40 lines") || l.includes("No result")), false, "展开态不下发折叠摘要");
 });
 
 test("codemode 块：不动 pi 的语义（工具名、描述、参数、执行逻辑都继承下来）", { skip }, () => {

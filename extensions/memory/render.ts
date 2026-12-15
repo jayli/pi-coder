@@ -38,17 +38,29 @@
  * 列出几十条记忆时会平铺满屏。展开态（ctrl+o，`expanded`）不裁，与 bash / 后台任务块一致。
  * 截断按**折行之后**的视觉行数算（与树前缀同口径）。
  *
- * ## `memory_read` 读一条：折叠态只到 `description`（用户 2026-10-17 定）
+ * ## `memory_read` / `memory_write` 的简化形态（用户 2026-12-14 定）
  *
- * 读一条记忆的结果文本是「`name` / `type` / `modified` / `description` 四行 + 空行 + 正文」，
- * 4 行元信息本身在窄终端上还要折行，于是 10 行预算里正文只剩三五行 —— 屏幕上既看不到
- * 多少正文，又挤掉了本该紧凑的块。所以折叠态改成**只画元信息头**（到 `description` 为止），
- * 正文整段收起，末尾照旧挂一条 `… (N more lines, ctrl+o to expand)` 说明还有多少行。
- * 展开态（ctrl+o）仍画全部：那里是唯一能看到正文的地方，一个字不裁。
+ * `memory_read` 读一条时，`type` 与 `modified` 不再占正文头两行，而是挪进标题右侧括号：
  *
- * 只对「读一条」生效（`details.action === "read"`）。`memory_read` 不带 name 时的列表、
- * `memory_search` 的多条命中块也各含空行，按第一条空行切头会把后面的命中整片藏起来，
- * 所以它们维持老的 10 行平铺截断。
+ * ```
+ * • memory_read (feedback · 2026-10-28 13:40:21)
+ *   │ name: sync-to-pi-means-repo-to-install
+ *   │ description: 用户两次纠正「同步到 pi」的方向与范围：repo→install，但只…
+ *   └ … (28 more lines, ctrl+o to expand)
+ * ```
+ *
+ * 正文头只留 `name:` 与 `description:`；`description` 在折叠态**固定占一行**，超宽在可见
+ * 宽度处截断并补 `…`（`truncateSingleLine`），正文整段收起，末尾照旧挂
+ * `… (N more lines, ctrl+o to expand)`。展开态（ctrl+o）显示完整 `description`（可折行）
+ * 与正文，类型 / 时间仍只在标题里（不重复画）。
+ *
+ * `memory_write`（`created` / `updated`）同形：标题右侧括号同样写 `(type · 时间)`，正文头
+ * 显示 `name:` + 单行 `description:`，写入的正文（以及结果状态句）收起在折叠态的提示行后，
+ * 展开态显示完整内容；回压 lints 折叠态也照旧可见（它们是警告，不能藏在 ctrl+o 里）。
+ *
+ * 只对「读一条」与成功的写入生效。`memory_search` 的多条命中块（用户 2026-12-15 定）折叠态
+ * 只留 **3 行**（`SEARCH_PREVIEW_MAX_LINES`），其余收起在 `ctrl+o` 后；`memory_read` 不带 name
+ * 时的列表与失败 / declined 结果仍维持老的 10 行平铺截断。
  *
  * ## 元信息头的字段名走语法关键字色（用户 2026-10-17 定）
  *
@@ -56,6 +68,23 @@
  * 渲染，冒号后的值仍是正文的 `text` 槽 —— 与 bash 命令行里选项的着色、`/theme` 预览里的
  * 关键字同一支笔。判定在 `memoryMetaKeyLength`：只对头部的**源行首行**上色，因此折行出来
  * 的续行不会被误认，正文里恰好以 `name:` 开头的行（比如讲 frontmatter 的记忆）也不受影响。
+ *
+ * ## 列表 / 检索命中行的字段着色（用户 2026-12-14 定）
+ *
+ * `memory_read` 列表行与 `memory_search` 命中标题行里，**名字走 `syntaxKeyword`**（与
+ * `name:` 字段名、tool_search 正文工具名同一支笔），**括号里的类型 / 日期走 `muted`**
+ * （与工具标题右侧括号同槽），描述与摘要留在 `text`：
+ *
+ * ```
+ * - alilang-interception-detectable-by-tls-issuer (project, 2026-10-21) — 判断…
+ *   ^^^^^^^^^ syntaxKeyword                         ^^^^^^^^^^^^^^^^^^^^^ muted
+ * ## hit-1 (user)
+ *    ^^^^^^^ syntaxKeyword      ^^^^^^ muted
+ * ```
+ *
+ * 分段由 `memoryListEntrySegments` / `memorySearchHeadingSegments` 决定，接线模块按分段拼
+ * 好 SGR **再**交给 `wrapTextWithAnsi`（它会在折行续行上重开活动色，窄终端折在字段中间也
+ * 不会丢色）。只认列表行与命中标题行的形状，单句结果 / 描述 / 摘要原样返回单个 `text` 段。
  */
 
 /** 树前缀：`│ ` = 还有下文，`└ ` = 末行。各自 2 列（box-drawing 字符 + 空格）。 */
@@ -74,6 +103,12 @@ export const GUTTER_WIDTH = 2;
  * 保持从默认壳换到 self 壳后截断行为不回归）。展开态（ctrl+o）不受此限。
  */
 export const PREVIEW_MAX_LINES = 10;
+
+/**
+ * `memory_search` 命中块折叠态最多渲染的视觉行数（用户 2026-12-15 定：正文只留三行，多的就折叠）。
+ * 命中块第一条一般是 `## name (type)` + description + snippet 首行；展开态（ctrl+o）不受此限。
+ */
+export const SEARCH_PREVIEW_MAX_LINES = 3;
 
 /**
  * 一次工具调用的**展示结局**。
@@ -177,6 +212,13 @@ export function memoryResultTreePrefixes(lineCount: number): string[] {
  */
 export const MEMORY_META_KEYS = ["name", "type", "modified", "description"] as const;
 
+export interface MemoryReadHeader {
+	name?: string;
+	type?: string;
+	modified?: string;
+	description?: string;
+}
+
 const MEMORY_META_PREFIX = new RegExp(`^(${MEMORY_META_KEYS.join("|")}):`);
 
 /**
@@ -195,6 +237,132 @@ export function memoryReadHeaderLineCount(lines: readonly string[]): number {
 	const blank = lines.findIndex((line) => line.trim() === "");
 	if (blank <= 0) return 0;
 	return blank;
+}
+
+/** 从 `memory_read` 的元信息头解析四个字段（值去掉首尾空白；不认识的键忽略）。 */
+export function parseMemoryReadHeader(lines: readonly string[]): MemoryReadHeader {
+	const header: MemoryReadHeader = {};
+	const end = memoryReadHeaderLineCount(lines);
+	for (let index = 0; index < end; index += 1) {
+		const line = lines[index] ?? "";
+		const keyLength = memoryMetaKeyLength(line);
+		if (keyLength === 0) continue;
+		const key = line.slice(0, keyLength - 1) as keyof MemoryReadHeader;
+		header[key] = line.slice(keyLength).trim();
+	}
+	return header;
+}
+
+/** 行内一个着色段：`slot` 是主题语义槽，`text` 是原样文字（含空格 / 括号等标点）。 */
+export type MemoryRowSlot = "syntaxKeyword" | "muted" | "text";
+
+export interface MemoryRowSegment {
+	slot: MemoryRowSlot;
+	text: string;
+}
+
+/**
+ * `memory_read` 列表行（`- <name> (<type>[, <YYYY-MM-DD>]) — <description>`）的着色分段。
+ *
+ * - `- <name>` → `syntaxKeyword`
+ * - ` (<type>[, <date>])`（含括号前的空格）→ `muted`
+ * - ` — <description>` → `text`
+ *
+ * 不匹配列表行形状（单句结果等）时原样返回单个 `text` 段。判形状时要求行首是 `- ` 且
+ * 跟着一对括号（`memory_read` 列表由扩展自己生成，描述里的同形片段不会被误认成列表行）。
+ */
+export function memoryListEntrySegments(line: string): MemoryRowSegment[] {
+	const match = /^(- .+?) (\([^)]*\))(.*)$/.exec(line);
+	if (!match) return [{ slot: "text", text: line }];
+	const segments: MemoryRowSegment[] = [
+		{ slot: "syntaxKeyword", text: match[1]! },
+		{ slot: "muted", text: ` ${match[2]!}` },
+	];
+	if (match[3]) segments.push({ slot: "text", text: match[3]! });
+	return segments;
+}
+
+/**
+ * `memory_search` 命中块标题行（`## <name> (<type>)`）的着色分段：
+ * `## <name>` → `syntaxKeyword`，` (<type>)`（含前导空格）→ `muted`。
+ * 其余行（description / snippet / 空行 / 不带括号类型的文字）原样返回单个 `text` 段。
+ */
+export function memorySearchHeadingSegments(line: string): MemoryRowSegment[] {
+	const match = /^(## .+?) (\([^)]*\))$/.exec(line);
+	if (!match) return [{ slot: "text", text: line }];
+	return [
+		{ slot: "syntaxKeyword", text: match[1]! },
+		{ slot: "muted", text: ` ${match[2]!}` },
+	];
+}
+
+/** `memory_read` 读一条时，元信息头之后（第一个空行之后）的正文源行。 */
+export function memoryReadBodyLines(lines: readonly string[]): string[] {
+	const blank = lines.findIndex((line) => line.trim() === "");
+	if (blank <= 0) return [];
+	return lines.slice(blank + 1);
+}
+
+/** `modified` 时间显示成 `YYYY-MM-DD HH:MM:SS`（不转时区，直接取 ISO 的前 19 字符）。 */
+export function formatMemoryTime(value: string): string {
+	const trimmed = value.trim();
+	const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(trimmed);
+	return match ? `${match[1]} ${match[2]}` : trimmed;
+}
+
+/** 标题右侧括号里的元信息：`feedback · 2026-10-28 13:40:21`，缺一项就只留另一项。 */
+export function memoryTitleMetaText(meta: { type?: string; modified?: string }): string {
+	const parts: string[] = [];
+	const type = meta.type?.trim() ?? "";
+	if (type !== "") parts.push(type);
+	const modified = meta.modified?.trim() ?? "";
+	if (modified !== "") parts.push(formatMemoryTime(modified));
+	return parts.join(" · ");
+}
+
+/** 单个字符的可见列宽近似（CJK / 全角 2 列，与 pi-tui 折行口径对齐；本模块不 import pi-tui）。 */
+function charWidth(ch: string): number {
+	const code = ch.codePointAt(0) ?? 0;
+	const wide =
+		code >= 0x1100 &&
+		(code <= 0x115f ||
+			code === 0x2329 ||
+			code === 0x232a ||
+			(code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+			(code >= 0xac00 && code <= 0xd7a3) ||
+			(code >= 0xf900 && code <= 0xfaff) ||
+			(code >= 0xfe30 && code <= 0xfe6f) ||
+			(code >= 0xff00 && code <= 0xff60) ||
+			(code >= 0xffe0 && code <= 0xffe6) ||
+			(code >= 0x20000 && code <= 0x3fffd));
+	return wide ? 2 : 1;
+}
+
+/** 一段纯文本的可见宽度。 */
+export function visibleWidth(text: string): number {
+	let width = 0;
+	for (const ch of Array.from(text)) width += charWidth(ch);
+	return width;
+}
+
+/**
+ * 压成**单行**并按可见宽度截断，超宽时以 `…` 收尾（`…` 算在 `maxWidth` 里）。
+ *
+ * 供 `description:` 行使用：折叠态固定占一行，不交给 `wrapTextWithAnsi` 折行。
+ */
+export function truncateSingleLine(text: string, maxWidth: number): string {
+	const single = text.replace(/\s+/g, " ").trim();
+	if (maxWidth <= 0) return "";
+	if (visibleWidth(single) <= maxWidth) return single;
+	let out = "";
+	let used = 0;
+	for (const ch of Array.from(single)) {
+		const width = charWidth(ch);
+		if (used + width > maxWidth - 1) break;
+		out += ch;
+		used += width;
+	}
+	return `${out}…`;
 }
 
 /**

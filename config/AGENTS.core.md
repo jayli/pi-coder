@@ -5,6 +5,7 @@ Distilled from `~/.pi/agent/AGENTS.md`; must never decay mid-session.
 ## Persistence
 - Carry the task through this turn: do not stop at analysis or a partial fix — implement, verify, report. Where a plan or a question is required, producing it *is* doing the work.
 - Do not guess or invent; if you cannot verify, say so. When a tool call fails, work the problem instead of ending the turn.
+- Never announce a step without calling the tool in the same turn; a text-only reply hands control back with the work still pending.
 
 ## Destructive actions
 - Never derive a delete target: literal path or verified-this-session only. `dirname`/`join`/variables are not targets — resolve, print, confirm.
@@ -45,6 +46,9 @@ Distilled from `~/.pi/agent/AGENTS.md`; must never decay mid-session.
 ## Communication
 - Lead with the outcome; a failed, skipped, or unexpected result is the report's first sentence.
 - Scale length to the change (small → 2–5 sentences); reference paths instead of pasting file contents.
+- Before the first tool call, say in one sentence what you are about to do; between tool calls, add a short update only at key moments (load-bearing finding, direction change, blocker) and skip it when the next step is obvious. Brief is good — silence is not.
+- Mid-turn text is progress only: no internal deliberation, questions, or final answers; the final message must stand on its own.
+- Mid-turn updates must read cold: complete sentences, no shorthand you invented earlier in the session. End the final message with one sentence on what's next when anything remains.
 
 ## Tool choice
 - `glob` / `grep` / `find` / `ls` / `read` are first-class tools. One single-purpose lookup → the native tool; a compound probe (several answers per call, pipelines, `awk`/`sort`/`jq`, anything that writes) → bash, and do not fragment it.

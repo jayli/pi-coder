@@ -103,6 +103,13 @@ export interface FoldVerdict {
 	 * 把它当成后者就会在参数到达之前就断组 —— 那正是用户看到的「连续调用没合并」。
 	 */
 	pending?: boolean;
+	/**
+	 * **参数还在流式到达、但已经能读出非空的命令文本**（见 `isStreamingAmbiguous`）。
+	 *
+	 * 与 `pending` 分开：`pending` 是「一个字都还没有」，`ambiguous` 是「有字了，但不是最终
+	 * 形态」。两者共同点是**都不能据此下「只读」这个结论**，区别是调用方要不要把块藏起来。
+	 */
+	ambiguous?: boolean;
 	/** 不可折叠的原因（只用于日志/调试，不参与判定）。 */
 	reason?: string;
 }
@@ -215,6 +222,70 @@ function isInPlaceEdit(segment: string): boolean {
 }
 
 /**
+ * **只读结论会不会被后续字符推翻** —— 是的话这一帧就不能把它当作归属依据。
+ *
+ * `argsIncomplete` = 工具参数**还没收齐**（pi 的 `context.argsComplete === false`）。
+ * 注意**不要**用 `isPartial`：那个在整个执行期间都是 true（`updateResult(result, false)`
+ * 才置 false，而那时命令早就跑完了），拿它当「命令还没写完」会把每条已完成的命令都拦住
+ * —— 实测把 `explored-group` 的 20 多个形态用例全打红了。
+ *
+ * ## 这是什么问题（用户 2026-12-13 报告，实测复现）
+ *
+ * `classifyBash` 只看**当前已有的文本**。而流式期间命令是一片片长出来的，于是两条命令会
+ * 掉进同一个坑：
+ *
+ * ```text
+ * cd X && cat             → 只读（cat 在白名单）      ← 归属就在这里定了
+ * cd X && cat > /tmp/f    → 写重定向 ⇒ 不可折叠      ← 但归属已经拿不回来
+ * ```
+ *
+ * 实测窗口就在第 38～第 41 个字符之间（`… && cat` → `… && cat > /`）。而 `Explored` 的登记
+ * **幂等且从不反注册**，所以一旦在窗口内被它认领，这条命令就永远归 `Explored`：`bash-group`
+ * 的让位规则会让路，而 `Explored` 用沉默圆点、一条命令自成一组 —— 屏幕上就是一个完全没
+ * 折叠的 `• Run cd … && cat > … <<'EOF'` 块（加多行续行）。
+ *
+ * 这不是特例：`cd X && cat > f <<EOF` 算极常见的开头，所以看起来像「某一类命令漏折」。
+ *
+ * ## 判定口径
+ *
+ * 一条命令的只读性**只可能在后面继续加东西时被推翻**，推不翻的情形有界限：
+ *
+ *   - 命令以写重定向结尾（`cat > /tmp/`）—— 再多字符也还是写重定向
+ *   - 命令末尾是一个**完整引号串**（`cat 'a b'`）—— 引号已闭合，后面再加词不改变动词的池子
+ *   - 命令末尾落在**注释**里（`cat # done`）—— 后面都被 `#` 吃了
+ *
+ * 其余情况（末尾是裸动词 `cat`、正在写长选项、引号未闭合、末尾是重定向目标的一部分）
+ * 都可能被下一个字符推翻，一律当 ambiguous。宁可多等一帧，也不错误定归属 —— 代价只是
+ * 那个块晚一帧入组（与 `pending` 同等代价），而错定归属的代价是**这条命令永远不再被折叠**。
+ *
+ * @param argsIncomplete 参数是否**尚未收齐**（pi 的 `context.argsComplete !== true`）
+ */
+export function isStreamingAmbiguous(command: string, argsIncomplete: boolean): boolean {
+	if (!argsIncomplete) return false;
+	const trimmed = command.trimEnd();
+	if (trimmed === "") return true;
+	// 已以写重定向收尾：后面再长也还是写重定向，结论稳定
+	// —— 但 `>` 后面**空着**（`cat >`）不算收尾：目标路径还没来，下一片字符就会接着写，
+	// 那一帧必须继续当 ambiguous（实测 `cat >` 在第 40 个字符处漏网，就是这条写得太宽）。
+	if (/>\s*\S+$/.test(trimmed)) return false;
+	// 末尾在注释里：# 之前得是分隔符（否则 `a#b` 只是个普通词）
+	const hash = trimmed.lastIndexOf("#");
+	if (hash > 0 && /\s/.test(trimmed[hash - 1] ?? "")) return false;
+	// 末尾是完整引号串：`cat 'a b'` / `grep "x"`
+	const last = trimmed[trimmed.length - 1];
+	if (last === "'" || last === '"') {
+		// 引号未闭合时最后一个字符**也是**引号（开引号），所以要数奇偶
+		const quote = last;
+		let count = 0;
+		for (let i = 0; i < trimmed.length; i++) {
+			if (trimmed[i] === quote && trimmed[i - 1] !== "\\") count += 1;
+		}
+		if (count % 2 === 0) return false;
+	}
+	return true;
+}
+
+/**
  * 把一段归类；返回 `null` 表示这一段不可折叠（于是整条命令不可折叠）。
  *
  * 一条命令里可以有多个类别（`grep … | head`），由 `classifyBash` 做优先级归并。
@@ -307,10 +378,26 @@ export function isPendingArgs(toolName: string, args: unknown): boolean {
 	}
 }
 
-/** 一次工具调用是不是「只读探查」；是的话给出类别。 */
-export function classifyToolCall(toolName: string, args: unknown): FoldVerdict {
+/**
+ * 一次工具调用是不是「只读探查」；是的话给出类别。
+ *
+ * `argsIncomplete` 传 true = 参数**还没收齐**（pi 的 `context.argsComplete !== true`）。此时一个
+ * 只读结论可能被后续字符推翻，返回 `ambiguous` 而不是 `kind`，调用方不要据此定归属
+ *（见 `isStreamingAmbiguous`；这是一条实测出来的真实回归，用户 2026-12-13 报）。
+ *
+ * `read` / `grep` / `find` / `glob` 同样受它管（2026-12-14 补）：它们的参数是**字符串值**，
+ * 流式期逐片增长，结论也会被后续字符推翻 —— `read` 的 `path` 决定 `isSkillRead`
+ * （`/x/skills/foo/S` 还不叫 SKILL.md，下一片就变了），`grep` / `find` 的 `pattern`
+ * 则决定短语行。这些都是渲染层 `renderCall` 传 `argsComplete` 的路径上真正踩到的坑
+ * （实测：一条读 SKILL.md 的 read 在流式期有 75/98 帧被判成可折叠并登记）。
+ */
+export function classifyToolCall(toolName: string, args: unknown, argsIncomplete = false): FoldVerdict {
 	// 参数没到齐就**不下结论** —— 交给调用方等下一帧，别用猜测去断组
 	if (isPendingArgs(toolName, args)) return { kind: null, pending: true, reason: "args pending" };
+	// 参数还在流：字符串值逐片增长，结论两个方向都可能翻（与 bash 同理），一律 ambiguous。
+	if (argsIncomplete && (toolName === "read" || toolName === "grep" || toolName === "find" || toolName === "glob")) {
+		return { kind: null, ambiguous: true, reason: "streaming string argument could still change the verdict" };
+	}
 	// 读 SKILL.md 不折叠：pi 对它有专门的 `[skill] <目录名>` 紧凑形态（用户 2026-10-06 定），
 	// 理由与实测规模见 `isSkillRead`。放在 `read` 分支**之前**，且**不是** pending ——
 	// 它是个确定的「不可折叠」，会照常触发断组（读 skill 前后的探查不该被并成一组）。
@@ -325,7 +412,13 @@ export function classifyToolCall(toolName: string, args: unknown): FoldVerdict {
 		const command = typeof (args as { command?: unknown } | null | undefined)?.command === "string"
 			? (args as { command: string }).command
 			: "";
-		return classifyBash(command);
+		const verdict = classifyBash(command);
+		// 流式期间一个「只读」结论可能被下一片字符推翻（见 `isStreamingAmbiguous`）。
+		// 不能据此定归属，交给调用方等最后一帧。
+		if (verdict.kind !== null && isStreamingAmbiguous(command, argsIncomplete)) {
+			return { kind: null, ambiguous: true, reason: "streaming prefix could still become non-readonly" };
+		}
+		return verdict;
 	}
 	return { kind: null, reason: `tool ${toolName}` };
 }

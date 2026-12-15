@@ -85,11 +85,11 @@ export interface InstallLightSweepOptions {
 	 */
 	resolveTheme?: () => LightTheme | undefined;
 	/**
-	 * **每一趟灯光**的回调：`/thinkflow off` 的摘要切换挂在这里。
+	 * **每条带标记的行渲染时**的回调：`/thinkflow off` 的摘要内容替换挂在这里。
 	 *
-	 * 为什么必须在这里而不是 transformer 里：灯的位置只由时间决定（`lightCenterAt`），
-	 * 而 transformer 拿不到逐帧时钟。用户 2026-12-08 定「灯每扫过一趟就推进一次摘要」，
-	 * 所以切换点只能在渲染这一层。
+	 * 为什么还需要这一层：pi-tui 的 `Markdown` 对同文本相同宽度走渲染缓存，灯光推帧时
+	 * 不会重新跑 transformer；旧帧的内容只能在这一层替换（摘要切换节拍由状态自己的随机
+	 * 冷却决定，与灯光趟号解耦 —— 见 `summary.ts`）。
 	 *
 	 * 回调在**剥掉标记之后、上色之前**执行：返回非空字符串就用它替换本帧的这一行
 	 * （替换后的行照样被灯光照亮，光斑位置与文本无关 ⇒ 换内容那一帧灯不跳）；
@@ -246,13 +246,17 @@ export function paintRenderedLine(
 			pass: number;
 			key: string;
 		}) => string | null;
+		/** 原行左侧内边距列数（pi-tui Markdown 的 `paddingX`）；替换整行时补回，行首位置不变。 */
+		leftPad?: number;
+		/** 原行可见总宽（终端宽度）；替换整行后补足行尾，保持与其它行等宽。 */
+		lineWidth?: number;
 	},
 ): string {
 	const decoded = decodeLightMark(line);
 	if (decoded === null) return line;
 	const { line: clean, sweepCols, key } = decoded;
 
-	// 摘要切换（`/thinkflow off`）：在**剥标记之后、上色之前**换内容。
+	// 摘要内容替换（`/thinkflow off`）：在**剥标记之后、上色之前**换内容。
 	// 这样新文本同样会被下面的 `lightSegments` 照亮，而光斑位置只由 `elapsedMs` 决定 ⇒ 不跳。
 	let body = clean;
 	if (options.onLightPass !== undefined) {
@@ -260,7 +264,17 @@ export function paintRenderedLine(
 		const pass = Math.floor(Math.max(0, options.elapsedMs) / timing.periodMs);
 		try {
 			const replaced = options.onLightPass({ line: clean, sweepCols, elapsedMs: options.elapsedMs, pass, key });
-			if (typeof replaced === "string" && replaced !== "") body = replaced;
+			if (typeof replaced === "string" && replaced !== "") {
+				// 替换字符串是扩展出口（`Think: …`），不带 pi-tui 给整行加的 paddingX 内边距。
+				// 不补回去行就左移顶格（2026-12-15 实测），所以按原行左侧内边距与总宽恢复版式。
+				const left = " ".repeat(Math.max(0, Math.floor(options.leftPad ?? 0)));
+				let fitted = left + replaced;
+				if (options.lineWidth !== undefined && Number.isFinite(options.lineWidth)) {
+					const room = options.lineWidth - options.measure(fitted);
+					if (room > 0) fitted += " ".repeat(room);
+				}
+				body = fitted;
+			}
 		} catch {
 			// 回调抛异常绝不能穿过 `Markdown.render()` 把整帧带崩：这一帧就当没换内容。
 			body = clean;
@@ -276,6 +290,8 @@ export function paintRenderedLine(
 /** `Markdown` 实例上我们要用到的那一丁点形状（类的"私有"字段在运行时就是普通属性）。 */
 interface MarkdownLike {
 	theme?: unknown;
+	/** pi-tui Markdown 的左右内边距（默认 1）。 */
+	paddingX?: number;
 }
 type RenderFn = (this: MarkdownLike, width: number) => readonly string[];
 
@@ -300,6 +316,8 @@ export function installLightSweep(options: InstallLightSweepOptions): boolean {
 	const patched: RenderFn = function (this: MarkdownLike, width) {
 		const lines = original.call(this, width);
 		if (!lines.some((line) => line.includes("\u001b_pi:thinklight="))) return lines;
+		const rawPad = this.paddingX;
+		const leftPad = typeof rawPad === "number" && Number.isFinite(rawPad) ? Math.max(0, Math.floor(rawPad)) : 0;
 		// 关灯：不上色，但**仍然**走 `onLightPass` —— 用户 2026-12-08 定「摘要照常刷新，
 		// 关灯只是为了关动画」。上色传 `paint: null`（`paintRenderedLine` 会跳过光斑计算）。
 		if (!ENABLED) {
@@ -310,6 +328,8 @@ export function installLightSweep(options: InstallLightSweepOptions): boolean {
 					elapsedMs: clock(),
 					paint: null,
 					onLightPass: options.onLightPass,
+					leftPad,
+					lineWidth: width,
 				}),
 			);
 		}
@@ -330,6 +350,8 @@ export function installLightSweep(options: InstallLightSweepOptions): boolean {
 				elapsedMs,
 				paint,
 				onLightPass: options.onLightPass,
+				leftPad,
+				lineWidth: width,
 			}),
 		);
 	};

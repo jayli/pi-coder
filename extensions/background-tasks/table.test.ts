@@ -12,9 +12,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+	MAX_GROUP_TABLE_ROWS,
 	MAX_TABLE_ROWS,
 	MAX_TABLE_WIDTH,
 	MIN_COMMAND_WIDTH,
+	groupMoreTasksHint,
 	moreTasksHint,
 	renderTaskTable,
 	selectTableTasks,
@@ -512,5 +514,69 @@ describe("renderTaskTable：焦点标记 →", () => {
 		// 无焦点（旧快照）时不需要退：表头仍顶格
 		const plain_ = render([running("bg_1", NOW - 9_000)], 60);
 		assert.equal(plain_.find((line) => line.includes(" id "))!.indexOf(" id ") + 1, plain_.find((line) => line.includes("bg_1"))!.indexOf("bg_"));
+	});
+});
+
+describe("本组成员表（终态通知折叠块用）", () => {
+	const member = (id: string, status: "running" | "exited" = "exited") =>
+		taskOf({
+			id,
+			status,
+			startedAt: NOW - 1000,
+			endedAt: status === "exited" ? NOW : undefined,
+			exitCode: status === "exited" ? 0 : undefined,
+		});
+
+	it("只列 memberIds 给的任务，按给定顺序（含仍在跑的）", () => {
+		const tasks = [member("bg_1"), member("bg_2", "running"), member("bg_9")];
+		const lines = renderTaskTable(tasks, { width: 60, now: NOW, widthOf, memberIds: ["bg_1", "bg_2"], focusId: "bg_2" }).map(plainRow);
+		const joined = lines.join("\n");
+		assert.ok(joined.includes("bg_1") && joined.includes("bg_2"), `本组成员都在：${joined}`);
+		assert.ok(!joined.includes("bg_9"), `非成员不进表：${joined}`);
+		assert.match(joined, /running/, "仍在跑的成员显示 running");
+	});
+
+	it("恰好 7 个不折叠", () => {
+		const tasks = Array.from({ length: 7 }, (_u, i) => member(`bg_${i + 1}`));
+		const ids = tasks.map((t) => t.id);
+		const lines = renderTaskTable(tasks, { width: 60, now: NOW, widthOf, memberIds: ids, maxRows: MAX_GROUP_TABLE_ROWS }).map(plainRow);
+		assert.ok(!lines.join("\n").includes("tasks"), `7 个不该折叠：${JSON.stringify(lines)}`);
+	});
+
+	it("11 个 → 折叠行 …+4 tasks，三格占位是 …，可见 7 行", () => {
+		const tasks = Array.from({ length: 11 }, (_u, i) => member(`bg_${i + 1}`));
+		const ids = tasks.map((t) => t.id);
+		const lines = renderTaskTable(tasks, {
+			width: 60,
+			now: NOW,
+			widthOf,
+			memberIds: ids,
+			maxRows: MAX_GROUP_TABLE_ROWS,
+			moreHint: groupMoreTasksHint,
+			hintPlaceholder: "…",
+		}).map(plainRow);
+		const hint = lines.find((l) => l.includes("+4 tasks"))!;
+		assert.ok(hint, `要有折叠行：${JSON.stringify(lines)}`);
+		const cells = hint.split("│").slice(1, -1).map((c) => c.trim());
+		assert.deepEqual(cells, ["…", "…+4 tasks", "…", "…"], `折叠行四格：${JSON.stringify(cells)}`);
+		assert.equal(lines.filter((l) => /bg_\d/.test(l)).length, 7, "可见 7 行任务");
+	});
+
+	it("焦点行不画分隔线（focusSeparator: false）", () => {
+		const tasks = [member("bg_1"), member("bg_2")];
+		const lines = renderTaskTable(tasks, {
+			width: 60,
+			now: NOW,
+			widthOf,
+			memberIds: ["bg_1", "bg_2"],
+			focusId: "bg_2",
+			focusSeparator: false,
+		}).map(plainRow);
+		assert.equal(lines.filter((l) => l.startsWith("├")).length, 1, `只剩表头分隔线：${JSON.stringify(lines)}`);
+	});
+
+	it("缺省行为不变：不传 memberIds 时仍走 running+焦点 过滤与 - 占位", () => {
+		assert.equal(groupMoreTasksHint(4), "…+4 tasks");
+		assert.equal(moreTasksHint(3), "…3 bg tasks earlier", "旧文案不动");
 	});
 });

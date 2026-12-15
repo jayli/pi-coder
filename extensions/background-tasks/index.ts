@@ -56,20 +56,11 @@
  * statusline 扩展把 `STATUS_KEY` 从拼接的第二行里摘出来单独渲染成最后一行，
  * 所以它既不占 5 条 status 的预算，也不会与长 cwd 同行被截断。
  *
- * ## 结轮提示：本轮结束了，任务还在跑
+ * ## 恒为一行
  *
- * 本轮结束（`agent_settled`）后仍在跑、且已跑满 5s 的任务，dock 行下面多一句：
- *
- *   ⚙ bg_2 running 5m10s · <cmd>
- *     └ Task is still running
- *
- * 这是**事实陈述**（回合状态由事件判定），不是「任务没用了」的推断 —— 扩展分不出
- * 「孤儿残留」与「本来就该长跑」（一个 8 分钟的 `npm test` 在主任务收工后继续跑完全
- * 正常），所以只说能确认的那半句，并且只在 `agent_start` 清除回合状态之前说。
- * 阈值 `PI_BACKGROUND_TASKS_TURN_NOTE_MS`（默认 5s）挡掉刚起几秒的正常长任务。
- *
- * `agent_settled` 在自动压缩 / verify-loop 的 `/goal` 评估之后才发（两者都跑在 app 级
- * `agent_end` 之后、`agent_settled` 之前），所以「本轮结束」的时点取的是真正的收尾。
+ * 曾经在本轮结束后给还在跑的任务补一句 `└ Task is still running`。**用户 2026-12-13 去掉**：
+ * dock 行自己就写着 `running` 与实时时长，那句是复述 —— 所以不再订阅 `agent_settled`，
+ * dock 文案也不再随轮次状态变化。
  *
  * ## 最简版明确不做
  *
@@ -78,8 +69,40 @@
  *
  * 开关：`PI_BACKGROUND_TASKS=off` 整体关闭；`PI_BACKGROUND_TASKS_DIR` 覆盖日志根目录
  * （测试隔离用）；`PI_BACKGROUND_TASKS_DOCK=off` 只关 statusline 那一行（工具与通知照旧）；
- * `PI_BACKGROUND_TASKS_DOCK_LINGER_MS` 改终态行的驻留时长；
- * `PI_BACKGROUND_TASKS_TURN_NOTE_MS` 改结轮提示的运行时长阈值（默认 5s）。
+ * `PI_BACKGROUND_TASKS_DOCK_LINGER_MS` 改终态行的驻留时长。
+ *
+ * ## 连续 `run_in_background` 折叠成一整块（用户 2026-12-13 定）
+ *
+ * 一次起 5 个后台任务时，屏幕上原来是 5 个几乎一样的块：每个都带自己的三行正文，而且
+ * **每块都把整张总览表再贴一遍**（第 N 块里前 N-1 行是重复的）。现在连续的调用折成一块：
+ *
+ * ```
+ * • run_in_background (5 tasks)
+ *   │ Started bg_5 in the background (pid 21615).
+ *   │ Command: sleep 2; echo "task5: …"
+ *   │ Log:…/bg-tasks/<session>/bg_5.log
+ *   └ ┌──────┬──────────────────────────┬─────────┬──────┐
+ *     │ bg_1 │ sleep 2; echo "task1: …   │ running │    0s │
+ *     …
+ *     │ → bg_5 │ sleep 2; echo "task5: … │ running │    0s │
+ *     └──────┴──────────────────────────┴─────────┴──────┘
+ * ```
+ *
+ * 三条决定，全部在 `group.ts`（状态与断组规则）与这里的 `config.grouped`（渲染）里：
+ *
+ *   1. **只留一块画**：其余返回 0 行。画的是**最新已有结果**的那一块（不是最后一块 ——
+ *      那样要等全部工具都返回才显示正文，中间整段只剩一行标题，用户 2026-12-13 实测报回
+ *      过）。那一块的结果本来就带着**完整快照**（`details.tasks` 是整张注册表），所以折叠
+ *      不丢任何信息 —— 本扩展只搬顺序与「谁有结果了」，不搬内容。
+ *   2. **标题带 ` (N tasks)`**，正文压成一行 `All N tasks in the background.`：只在多成员
+ *      分组里出现；单块时标题与正文都与改这条之前逐字节相同。
+ *   3. **展开态（ctrl+o）不折叠、也不压正文**：每块各画自己的三行，要「看全部」按那个键。
+ *
+ * 断组规则与 `explored-group` 同源：非空 thinking、非空旁白文本、user 消息、任何**其它**
+ * 工具调用都会封口；换 assistant 消息不断（模型常分两条消息起任务）。
+ *
+ * 只有 `run_in_background` 传 `grouped: true` —— `background_output` / `background_kill` /
+ * `bg_wait` 每次讲的都是不同的东西，合并会把增量读的输出藏起来。
  *
  * ## 第四个块：`bg_wait`（别人注册的工具，只换渲染）
  *
@@ -134,14 +157,81 @@ import {
 	bgNotificationTitleParts,
 	bgResultTreePrefixes,
 	bgToolTitleParts,
+	batchSummaryLine,
 	classifyBgNotificationOutcome,
 	classifyBgToolOutcome,
 	classifyBgWaitOutcome,
+	collapsedOutputHeaderLines,
 	fitLogLine,
+	groupSummaryLine,
+	outputBodySummaryLine,
 	previewMoreLinesHint,
+	splitOutputHeaderBody,
+	taskCountSuffix,
 	type BgToolOutcome,
 } from "./render.ts";
-import { renderTaskTable, TABLE_RIGHT_MARGIN, type TaskTableRole, type TaskTableRow } from "./table.ts";
+import {
+	arm as armGrouping,
+	groupMemberCount,
+	hydrateFromHistory,
+	markResultArrived,
+	noteToolCall,
+	noteUserMessage,
+	registerWithInvalidate as registerGroupedBlockWithInvalidate,
+	replayMessage,
+	resetGroups,
+	shouldCollapseGroupedBlock,
+} from "./group.ts";
+import {
+	MAX_GROUP_TABLE_ROWS,
+	renderTaskTable,
+	TABLE_RIGHT_MARGIN,
+	groupMoreTasksHint,
+	type TaskTableRole,
+	type TaskTableRow,
+} from "./table.ts";
+import {
+	NOTICE_ENTRY_TYPE,
+	arm as armNoticeGrouping,
+	currentGroupId,
+	groupMembers,
+	hydrateFromHistory as hydrateNoticesFromHistory,
+	noteUserMessage as noteNoticeUserMessage,
+	registerNotice,
+	resetNotices,
+	type NoticeEntryData,
+} from "./notice-group.ts";
+import {
+	BACKGROUND_RPC_REPLY_PREFIX,
+	BACKGROUND_RPC_REQUEST,
+	BACKGROUND_RPC_VERSION,
+} from "./probe.ts";
+
+/**
+ * 应答 working-indicator 的探测请求：`isPending()` 为真表示「还有会触发后续回合的后台工作」，
+ * 回合结束符应先不写。纯查询，不碰任务状态。
+ */
+function registerProbe(pi: ExtensionAPI, isPending: () => boolean): void {
+	pi.events.on(BACKGROUND_RPC_REQUEST, (data) => {
+		if (typeof data !== "object" || data === null) return;
+		const request = data as { requestId?: unknown; method?: unknown };
+		if (request.method !== "status" || typeof request.requestId !== "string") return;
+		let pending = false;
+		try {
+			pending = isPending();
+		} catch {
+			// 探测失败按「没有」回（fail-open）：结束符只是装饰，不能因探测卡住回合收尾。
+			pending = false;
+		}
+		pi.events.emit(`${BACKGROUND_RPC_REPLY_PREFIX}${request.requestId}`, {
+			version: BACKGROUND_RPC_VERSION,
+			requestId: request.requestId,
+			method: "status",
+			success: true,
+			data: { pending },
+		});
+	});
+}
 
 const CUSTOM_TYPE = "background-task";
 /** pi-subagents 注册的后台等待工具名（本扩展只接管它的**渲染**，不注册工具）。 */
@@ -272,6 +362,22 @@ function notificationTitle(taskId: unknown, batch: unknown): string {
 }
 
 /**
+ * 通知正文的第一行（`Background task bg_1 finished successfully (exit 0), ran 5s.`）。
+ *
+ * 抽出来是因为**两个地方要它**：`buildNotification`（模型看到的全文）与 entry data 的
+ * `statusLine`（折叠态唯一画的那一行）。两处各写一遍就会漂移。
+ */
+function statusLineOf(task: BackgroundTask, now: number): string {
+	const outcome =
+		task.status === "killed"
+			? `was killed (${task.signal ?? "SIGTERM"})`
+			: task.exitCode === 0
+				? "finished successfully (exit 0)"
+				: `failed (exit=${task.exitCode ?? "?"}${task.signal ? ` signal=${task.signal}` : ""})`;
+	return `Background task ${task.id} ${outcome}, ran ${formatElapsed((task.endedAt ?? now) - task.startedAt)}.`;
+}
+
+/**
  * 终态通知正文（模型看到的就是这段）。`extraLines` 放 worktree 的处置结果。
  *
  * **没有「这是终态事实，不需要再调 background_output 确认状态」那句**（用户 2026-10-18 定）：
@@ -282,15 +388,9 @@ function notificationTitle(taskId: unknown, batch: unknown): string {
  * 模型拿不到任何结果信号，于是默认动作变成「先 background_output 拿正文」—— 实测 144 次。
  */
 function buildNotification(task: BackgroundTask, now: number, extraLines: readonly string[] = []): string {
-	const outcome =
-		task.status === "killed"
-			? `was killed (${task.signal ?? "SIGTERM"})`
-			: task.exitCode === 0
-				? "finished successfully (exit 0)"
-				: `failed (exit=${task.exitCode ?? "?"}${task.signal ? ` signal=${task.signal}` : ""})`;
 	return [
 		"<background-task-notification>",
-		`Background task ${task.id} ${outcome}, ran ${formatElapsed((task.endedAt ?? now) - task.startedAt)}.`,
+		statusLineOf(task, now),
 		`Command: ${truncateCommand(task.command, 120)}`,
 		...failureConflictLines(task),
 		...extraLines,
@@ -363,7 +463,6 @@ interface BgToolResultLike {
 
 /**
  * 正文用哪个色：**先看皮肤 `vars.bashOutput`，没有则用主题的 `toolOutput` 槽**。
- *
  * 用户 2026-10-06 定：后台任务（工具块与终态通知）的正文要**与 bash 工具调用后显示的
  * 输出结果同色**，而不是 `text` 槽的 fg。
  *
@@ -580,6 +679,23 @@ function bgToolRenderers(
 	toolName: string,
 	config: {
 		taskTable?: boolean;
+		/**
+		 * 参与「连续调用折叠成一整块」（用户 2026-12-13 定，见 `group.ts`）。
+		 *
+		 * 只有 `run_in_background` 打开：它连起几个时每块都会重贴一遍总览表，而最后一块
+		 * 的快照本来就已经是完整注册表 ⇒ 折叠掉前几块不丢信息。其余工具（
+		 * `background_output` / `background_kill` / `bg_wait`）每次讲的都是不同的东西，
+		 * 合并会把增量读的输出藏起来。
+		 */
+		grouped?: boolean;
+		/**
+		 * 折叠态把正文压成一行摘要（用户 2026-12-13 定）。
+		 *
+		 * 只有 `background_output` 打开：header 留 status + WARNING + `Log:`，正文换成
+		 * `… (N lines, ctrl+o to expand)` / `(no new output)`。找不到空行分隔时退回今天的
+		 * 10 行预览（不拿整段正文当 header 丢掉）。展开态不压。
+		 */
+		summarizeBody?: boolean;
 		/** 结局分类；默认读 `details.ok`（本扩展三个工具），`bg_wait` 传自己的（details 形状不同）。 */
 		classify?: (isError: boolean, details: unknown) => BgToolOutcome;
 	} = {},
@@ -591,14 +707,26 @@ function bgToolRenderers(
 			// 兜底（state 里还没有 outcome）只发生在「结果没到过」的行：执行中按 isPartial
 			// 判 pending，其余按 isError 判 error / declined。
 			const state = context.state;
+			// 分组登记（用户 2026-12-13 定，见 `group.ts`）：把「登记 + 叫醒入口」放在 renderCall 里，
+			// 因为那块的身份（toolCallId）与重渲入口只在这里拿得到。`register` 幂等。
+			if (config.grouped === true) registerGroupedBlockWithInvalidate(context.toolCallId, context.invalidate);
 			return {
 				render(width: number): string[] {
+					// 被顶替的块**一行都不画**（标题也不要）：整组只留一块标题 + 正文 + 表。
+					if (config.grouped === true && shouldCollapseGroupedBlock(context.toolCallId, context.expanded === true)) {
+						return [];
+					}
 					const outcome: BgToolOutcome =
 						state?.outcome ?? (context.isPartial ? "pending" : context.isError ? "error" : "declined");
 					// 工具块只有圆点、不打任何标记（用户 2026-09-30 定）：点的颜色就是结局灯
 					//（绿=成功、灰=执行中/没办成、红=真错误），标记只属于终态通知。
 					const parts = bgToolTitleParts(outcome);
-					const title = `${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(toolName))}`;
+					// 折叠组的数量后缀（用户 2026-12-13 定）：只在多成员分组里出现，单块时为空串，
+					// 标题与改这条之前逐字节相同。数量挂**当前画区的这一块**（组里任何时刻只有它画）。
+					const suffix = config.grouped === true ? taskCountSuffix(groupMemberCount(context.toolCallId)) : "";
+					const title =
+						`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(toolName))}` +
+						(suffix === "" ? "" : theme.fg("muted", suffix));
 					// 标题行顶格（不挂 BODY_INDENT），所以折行预算就是整个宽度
 					return wrapTextWithAnsi(title, Math.max(1, width || 80));
 				},
@@ -611,11 +739,37 @@ function bgToolRenderers(
 			if (context.state) {
 				context.state.outcome = (config.classify ?? classifyBgToolOutcome)(context.isError === true, result?.details);
 			}
-			const sourceLines = bgResultText(result ?? {}).split("\n");
 			const expanded = options?.expanded === true;
+			// 分组登记也在这里做一次：结果比 `renderCall` 先到的路径（历史重建时有）否则会
+			// 漏登记，那块就不参与折叠了。`register` 幂等，多调无副作用。
+			if (config.grouped === true) registerGroupedBlockWithInvalidate(context.toolCallId, context.invalidate);
+			// 结果到了 ⇒ 本块抢到「画正文」的位置（只留**最新已有结果**的那块画），
+			// 并把原来那块叫醒重判。必须在折叠判断之前做，否则本块会先把自己折叠掉。
+			if (config.grouped === true) markResultArrived(context.toolCallId);
+			if (config.grouped === true && shouldCollapseGroupedBlock(context.toolCallId, expanded)) {
+				return { render: () => [], invalidate() {} };
+			}
+			const sourceLines = bgResultText(result ?? {}).split("\n");
 			// 快照在这里取一次：它是**冻结的**内容（用户 2026-10-16 选快照而非实时视图），
 			// 所以按 width 缓存排版仍然安全。
 			const snapshot = config.taskTable === true ? taskSnapshot(result?.details) : undefined;
+			// 多任务分组只留一行汇总（用户 2026-12-13 定，第二轮）：`All 5 tasks in the background.`
+			// 最新那块的三行「已启动 / 命令 / 日志」连着起时几乎一模一样（命令一长还折成三四行），
+			// 而下面那张表已经把每个任务写全了。单块时为 `undefined`，照旧画完整三行。
+			// **展开态不压**（ctrl+o 是「看全部」的出口）；**没表时不压**（表格画不出来 / 旧快照
+			// 时，汇总行说的事就没有依据了，宁可留着那三行）。
+			const summary =
+				config.grouped === true && !expanded && (snapshot?.tasks.length ?? 0) > 0
+					? groupSummaryLine(groupMemberCount(context.toolCallId))
+					: undefined;
+			const bodyLines = summary === undefined ? sourceLines : [summary];
+			// `background_output` 折叠态的正文摘要化（用户 2026-12-13 定）：header 只留 status +
+			// WARNING + `Log:`，正文压成一行 `… (N lines, ctrl+o to expand)` / `(no new output)`。
+			// 找不到空行分隔（手写夹具 / 异常形状）就退回今天的 10 行预览 —— 不拿整段正文当
+			// header 丢掉。展开态不压。
+			const split = config.summarizeBody === true && !expanded ? splitOutputHeaderBody(bgResultText(result ?? {})) : undefined;
+			const summarized = split !== undefined;
+			const finalBodyLines = summarized ? [...collapsedOutputHeaderLines(split.header), "", outputBodySummaryLine(split.body)] : bodyLines;
 			const tableTasks = snapshot?.tasks ?? [];
 			const tableNow = snapshot?.now ?? 0;
 			const tableFocus = snapshot?.focusId;
@@ -627,7 +781,7 @@ function bgToolRenderers(
 					if (hit !== undefined) return hit;
 					const bodyWidth = Math.max(1, (width || 80) - BODY_INDENT.length - GUTTER_WIDTH);
 					const rows: string[] = [];
-					for (const line of sourceLines) {
+					for (const line of finalBodyLines) {
 						// 空行也占一行（wrapTextWithAnsi("") → [""]）：段落间距是可读性的一部分
 						// 日志路径行**不折行**：放不下就把路径前段换成 `…`（尾部即文件名），
 						// 否则树会被切出一个孤零零的 `og`（用户 2026-10-28 定）。
@@ -639,9 +793,10 @@ function bgToolRenderers(
 					}
 					// 预览截断：非展开态裁到 PREVIEW_MAX_LINES 行，提示行挂在被裁正文的末尾。
 					// 展开态（ctrl+o）不裁。截断按折行后的视觉行数算（与树前缀同口径）。
+					// 摘要化之后不再裁（`hidden` 恒 0）—— 正文已经压成一行。
 					let visible = rows;
 					let hidden = 0;
-					if (!expanded && rows.length > PREVIEW_MAX_LINES) {
+					if (!expanded && !summarized && rows.length > PREVIEW_MAX_LINES) {
 						visible = rows.slice(0, PREVIEW_MAX_LINES);
 						hidden = rows.length - visible.length;
 					}
@@ -695,7 +850,11 @@ function bgToolRenderers(
 }
 
 export default function backgroundTasks(pi: ExtensionAPI): void {
-	if (process.env.PI_BACKGROUND_TASKS === "off") return;
+	if (process.env.PI_BACKGROUND_TASKS === "off") {
+		// 即使关掉也应答探测（恒 false）：否则 working-indicator 每次回合结束都要白等满一次超时。
+		registerProbe(pi, () => false);
+		return;
+	}
 
 	let registry: Registry | undefined;
 	/** 最近一次见到的 ctx：终态回调发生在子进程事件里，那时手上没有 ctx。 */
@@ -717,6 +876,16 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	/** 待注入的终态（同一窗口内累积，flush 时合成一条）。 */
 	let pendingNotices: Array<{ task: BackgroundTask; notice: string | undefined }> = [];
 	let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+	/** 已进终态、但 finishTask（worktree 清理 → 入队通知）还没跑完的任务数。 */
+	let finishingTasks = 0;
+
+	// 回合结束符探测：任务在跑 / 通知待投递 / finishTask 未收尾都算「还有后台工作」。
+	// `disposed` 之后不会再有通知注入，回 false 免得跨会话卡住。
+	registerProbe(pi, () => {
+		if (disposed) return false;
+		if (finishingTasks > 0 || pendingNotices.length > 0) return true;
+		return (registry?.runningCount() ?? 0) > 0;
+	});
 
 	/**
 	 * 排一次 flush。
@@ -770,7 +939,9 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 			{
 				customType: CUSTOM_TYPE,
 				content,
-				display: true,
+				// 屏幕侧交给 custom entry（`finishTask` 里 appendEntry）；这条只喂模型，
+				// 所以不上屏。旧会话里的 `display: true` 消息照旧由 message renderer 画。
+				display: false,
 				details: {
 					kind: "terminal",
 					task: taskDetails(last.task, now),
@@ -790,16 +961,9 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	const DOCK_DISABLED =
 		(process.env.PI_BACKGROUND_TASKS_DOCK ?? "").trim().toLowerCase() === "off";
 	const dockLingerMs = Number(process.env.PI_BACKGROUND_TASKS_DOCK_LINGER_MS) || undefined;
-	//	结轮提示的阈值：工厂期读一次（与另两个旋钮同口径）。
-	const turnNoteMs = Number(process.env.PI_BACKGROUND_TASKS_TURN_NOTE_MS) || undefined;
 	let dockTimer: ReturnType<typeof setInterval> | undefined;
 	/** 弹窗期间不发布：一次重绘同样会把用户手动上翻的 scrollback 拽回底部。 */
 	let dockFrozen = false;
-	/**
-	 * 本轮结束的时刻；`undefined` = 本轮进行中（或还没跑过轮次）。
-	 * 只看它就能决定要不要补「本轮已结束」那一行，所以不需要额外的布尔量。
-	 */
-	let turnSettledAt: number | undefined;
 
 	/**
 	 * 重算 dock 行并发布，返回「是否还有东西在显示」。
@@ -816,7 +980,6 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 				registry?.listTasks() ?? [],
 				Date.now(),
 				dockLingerMs,
-				{ settledAt: turnSettledAt, noteMs: turnNoteMs },
 			);
 			ctx.ui.setStatus(DOCK_STATUS_KEY, text);
 		} catch {
@@ -859,28 +1022,53 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	// 新会话的 session_start 一到就把 disposed 复位，否则新会话里的后台任务
 	// 完成时永远注入不了通知。reload 是另一回事 —— 那里旧 runtime 整个被换掉，
 	// 新工厂重新跑，这里的复位不会漏。
-	pi.on("session_start", () => {
+	pi.on("session_start", (_event, ctx) => {
 		disposed = false;
 		// 新会话不继承上一会话的「已报告」名单与待注入队列。
 		reportedTerminals.clear();
 		pendingNotices = [];
-		// 新会话还没有「本轮」：不让上一轮的回合状态漏进来（否则第一轮刚起的长任务
-		// 会立刻被标成「本轮已结束」）。
-		turnSettledAt = undefined;
+		// 折叠分组也重开：清掉上一会话的成员表，再用已有的会话记录重放一遍
+		//（历史重建时 pi 不发 `message_*`，见 group.ts 的 `hydrateFromHistory`）。
+		resetGroups();
+		armGrouping();
+		try {
+			hydrateFromHistory(ctx?.sessionManager?.buildContextEntries?.());
+		} catch {
+			// 拿不到会话记录就当作空历史：不折叠不影响正确性，只是历史块的画法旧一点。
+		}
+		// 通知分组同理：清掉上一会话的成员表，再从会话记录重放一遍。
+		resetNotices();
+		armNoticeGrouping();
+		try {
+			hydrateNoticesFromHistory(ctx?.sessionManager?.buildContextEntries?.());
+		} catch {
+			// 拿不到会话记录就当作空历史：历史里的通知块各画各的（不折叠）。
+		}
 	});
 
-	// 本轮开始：回合状态复位，结轮提示随之消失（新一轮进行中时那句话就是假的）。
-	pi.on("agent_start", () => {
-		turnSettledAt = undefined;
-		bumpDock();
+	// ── 连续 `run_in_background` 折叠成一整块（用户 2026-12-13 定，见 group.ts）───
+	//
+	// 断组依据是**内容顺序**，而只有 assistant 消息的 content 数组能提供它 ⇒ 权威来源是
+	// 这三个事件（`message_update` 流式反复触发，group.ts 内部按内容指纹去重）。
+	// `tool_call` 只做兜底：保证「其它工具调了一下」也会断组。
+	pi.on("message_start", (event) => {
+		replayMessage((event as { message?: unknown }).message);
 	});
-
-	// 本轮结束：开表；下一帧（含秒级 tick）就会给还在跑的任务补上那句提示。
-	// 代价明确：任务必须真的跑满阈值（默认 5s），且 dock 得有一帧重绘。
-	pi.on("agent_settled", () => {
-		if (turnSettledAt !== undefined) return;
-		turnSettledAt = Date.now();
-		bumpDock();
+	pi.on("message_update", (event) => {
+		replayMessage((event as { message?: unknown }).message);
+	});
+	pi.on("message_end", (event) => {
+		const message = (event as { message?: unknown }).message as { role?: string } | undefined;
+		if (message?.role === "user") noteUserMessage();
+		else replayMessage(message);
+		// 通知分组的**唯一**封口点（用户 2026-12-13 定）：只有 user 消息断。thinking /
+		// 旁白 / 任何工具调用都不断 —— 通知是异步到达的，两条之间隔着几十个工具块，
+		// 按内容顺序断组的话一条都折不起来（见 notice-group.ts 文件头）。
+		if (message?.role === "user") noteNoticeUserMessage();
+	});
+	pi.on("tool_call", (event) => {
+		const typed = event as { toolName?: string; toolCallId?: string };
+		noteToolCall(String(typed.toolName ?? ""), String(typed.toolCallId ?? ""));
 	});
 
 	// 弹窗期间冻结 dock 的一切发布（与 working-indicator 同一套取舍）。
@@ -930,6 +1118,35 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 			// 去重（2026-11-25）：模型已经通过 `background_output` 读到终态了，
 			// 再发一条通知是纯噪音 —— 实测一次边界上堆了 32 条已读过的通知。
 			if (reportedTerminals.has(task.id)) return;
+			// **屏幕侧立即上屏**（用户 2026-12-13 定）：`appendEntry` 走 `entry_appended`
+			// → `addCustomEntryToChat` + `requestRender`，不进队列、不看流式状态。组内非 head
+			// 的 member 渲染器返回 `undefined`（0 行），只有 head 画整块。
+			//
+			// **无 UI 模式（`pi -p` / json / rpc）不写**：entry 是屏幕装饰，那些模式里没人画它，
+			// 写进去只会让会话日志多出无意义的条目（与 working-indicator 的 `writeTurnMarker`
+			// 同一道 `ctx.hasUI` 闸）。模型侧那条 `sendMessage` 照发。
+			//
+			// 包 try/catch：stale runtime（会话被替换 / `/reload`）时 `appendEntry` 会抛，而
+			// 通知不能因此丢掉 —— 模型侧那条 `sendMessage` 还得发。
+			try {
+				if (ctx.hasUI) {
+					const now = Date.now();
+					const group = currentGroupId();
+					const data: NoticeEntryData = {
+						group,
+						head: groupMembers(group).length === 0,
+						notice: {
+							task: taskDetails(task, now),
+							statusLine: statusLineOf(task, now),
+							body: buildNotification(task, now, notice ? [notice] : []),
+						},
+					};
+					pi.appendEntry(NOTICE_ENTRY_TYPE, data);
+					registerNotice(data);
+				}
+			} catch {
+				// stale runtime：只丢屏幕上的那一块，模型侧通知照发。
+			}
 			pendingNotices.push({ task, notice });
 			armNoticeFlush();
 			// dock 立刻换成终态文案（驻留窗口过后由秒级 tick 自己清掉）。
@@ -947,7 +1164,11 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 			onTerminal: (task) => {
 				// 清理要无条件启动：`disposed` / registry 换了之后不再注入通知，
 				// 但该删的 worktree 仍然得删（shutdown 里 killAll 的任务也走这条路）。
-				void finishTask(task);
+				// 计数覆盖「已终态但通知还没入队」的窗口（worktree 清理是异步的）。
+				finishingTasks += 1;
+				void finishTask(task).finally(() => {
+					finishingTasks -= 1;
+				});
 			},
 		});
 		registry = reg;
@@ -959,7 +1180,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "run_in_background",
 		label: "Run In Background",
-		...bgToolRenderers("run_in_background", { taskTable: true }),
+		...bgToolRenderers("run_in_background", { taskTable: true, grouped: true }),
 		description: [
 			"Start a shell command in the background and return immediately with a task id and log path.",
 			"Use it instead of bash for anything expected to outlive one tool call: test suites, builds, dev servers, watchers, long downloads.",
@@ -1045,7 +1266,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "background_output",
 		label: "Background Output",
-		...bgToolRenderers("background_output"),
+		...bgToolRenderers("background_output", { summarizeBody: true }),
 		description: [
 			"Read the output of a background task started with run_in_background.",
 			"Incremental by default: each call returns only what was produced since the previous read. Pass offset to re-read from an absolute character position.",
@@ -1252,8 +1473,16 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 		const title = notificationTitle(task?.id, details?.batch);
 		// 正文里的 <background-task-notification> 包裹标签是写给模型的，界面上不重复显示
 		const sourceLines = body.replace(/<\/?background-task-notification>/g, "").trim().split("\n");
-		// 总览表快照（与 `run_in_background` 的块同一份形状）。旧消息 / 没快照 → 不画表。
+		// 批量通知只留一行汇总（用户 2026-12-13 定）：`3 background tasks finished.`。
+		// 同一次碰撞里结束三个任务时，三段「已成功结束 / 命令 / 日志 / 输出尾部」叠起来十几行，
+		// 而结局与耗时下面那张表已经全写了。单任务时为 `undefined`，正文与旧形态逐字节一致
+		// （那时它是会话里唯一一条结局陈述）。
+		// **只在有表时才压**：表是这条汇总的信息来源，旧消息 / 没快照时压掉正文就什么都没了。
+		const batchIds = Array.isArray(details?.batch) ? (details?.batch as unknown[]) : [];
 		const snapshot = taskSnapshot(details);
+		const batchSummary = snapshot === undefined ? undefined : batchSummaryLine(batchIds.length);
+		const bodyLines = batchSummary === undefined ? sourceLines : [batchSummary];
+		// 总览表快照（与 `run_in_background` 的块同一份形状）。旧消息 / 没快照 → 不画表。
 		const tableTasks = snapshot?.tasks ?? [];
 		const tableNow = snapshot?.now ?? 0;
 		const tableFocus = snapshot?.focusId;
@@ -1271,7 +1500,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 				const lines = wrapTextWithAnsi(titleText, total);
 				const bodyWidth = Math.max(1, total - BODY_INDENT.length - GUTTER_WIDTH);
 				const rows: string[] = [];
-				for (const line of sourceLines) {
+				for (const line of bodyLines) {
 					// `Full log: <路径>` 同样不折行（与工具块里的 `Log:` 同一套处理）。
 					rows.push(...wrapTextWithAnsi(fitLogLine(line, bodyWidth, piTui.visibleWidth), bodyWidth));
 				}
@@ -1314,7 +1543,82 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 		};
 	});
 
-	// ── bg_wait：pi-subagents 的后台等待工具，同一棵树 ─────────────────
+	// ── 终态通知折叠块的渲染（custom entry，用户 2026-12-13 定）─────────────
+	//
+	// 屏幕侧走 custom entry 而不是 custom message：实测 `CustomMessageComponent` 的构造器硬
+	// 编码了 `Spacer(1)`，渲染器返回 0 行仍占 1 行；而 `CustomEntryComponent` 的渲染器返回
+	// `undefined` ⇒ `hasContent() === false` ⇒ `addCustomEntryToChat` 整块跳过（真 0 行）。
+	// 而 `appendEntry` 走 `entry_appended` → 立即上屏，不进队列 —— 这才是「通知一到就上屏」。
+	//
+	// **无状态纯函数**：pi 在加载时注册它、回放历史与实时追加时都调它，所以只读 `entry.data`
+	// 与分组单例，不碰本扩展的闭包状态。member（`head: false`）返回 `undefined`；head 每帧
+	// 读组状态，成员 append 本身就触发 `requestRender`，所以块是原地长行的。
+	pi.registerEntryRenderer<NoticeEntryData>(NOTICE_ENTRY_TYPE, (entry, options, theme) => {
+		const data = entry?.data;
+		if (!data || typeof data.group !== "string" || !data.notice) return undefined;
+		if (data.head !== true) return undefined;
+		const members = groupMembers(data.group);
+		// 历史里没登记上（重放失败 / 旧条目）就不画 —— 不画比画一个只有自己的块诚实。
+		if (members.length === 0) return undefined;
+		const latest = members[members.length - 1]!;
+		const latestTask = latest.notice.task as { id?: unknown };
+		const outcome = classifyBgNotificationOutcome(latestTask);
+		const parts = bgNotificationTitleParts(outcome);
+		// 标题恒用单任务形态（用户 2026-12-13 定）：`Background task bg_7 finished`。
+		const title = notificationTitle(latestTask?.id, undefined);
+		const expanded = options?.expanded === true;
+		// 折叠态只留最新那条的一行 status；展开态画本组每个成员的完整正文
+		// （member 不在 chatContainer 里，ctrl+o 够不着它们，只能由 head 一块画）。
+		const bodyLines = expanded
+			? members
+					.flatMap((member) => member.notice.body.replace(/<\/?background-task-notification>/g, "").trim().split("\n"))
+			: [latest.notice.statusLine];
+		const tableTasks = members.map((member) => member.notice.task);
+		const memberIds = members.map((member) => String((member.notice.task as { id?: unknown }).id ?? ""));
+		const focusId = String(latestTask?.id ?? "");
+		// head 每帧读组状态，所以不缓存排版：缓存会把新成员卡在旧帧里。
+		return {
+			render(width: number): string[] {
+				const total = Math.max(1, width || 80);
+				const titleText =
+					`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(title))} ${theme.fg(parts.markSlot, parts.mark)}`;
+				const lines = wrapTextWithAnsi(titleText, total);
+				const bodyWidth = Math.max(1, total - BODY_INDENT.length - GUTTER_WIDTH);
+				const rows: string[] = [];
+				for (const line of bodyLines) {
+					rows.push(...wrapTextWithAnsi(fitLogLine(line, bodyWidth, piTui.visibleWidth), bodyWidth));
+				}
+				const bodySlot = pickBodySlot(theme);
+				const tableLines =
+					tableTasks.length > 0
+						? paintTableRows(
+								renderTaskTable(tableTasks as unknown as Parameters<typeof renderTaskTable>[0], {
+									width: tableWidthFor(bodyWidth),
+									now: Date.now(),
+									widthOf: (text: string) => piTui.visibleWidth(text),
+									// 本组成员模式：只列本组、按到达顺序，含仍在跑的；
+									// 上限 7、折叠行 `…+N tasks` + `…` 占位、不画焦点分隔线。
+									memberIds,
+									focusId,
+									maxRows: MAX_GROUP_TABLE_ROWS,
+									moreHint: groupMoreTasksHint,
+									hintPlaceholder: "…",
+									focusSeparator: false,
+								}),
+								theme,
+								bodySlot,
+							)
+						: [];
+				const prefixes = bgResultTreePrefixes(rows.length, tableLines.length === 0);
+				for (let index = 0; index < rows.length; index += 1) {
+					lines.push(BODY_INDENT + theme.fg("dim", prefixes[index] ?? TREE_PIPE) + paintBodyRow(theme, rows[index]!, bodySlot));
+				}
+				lines.push(...tableLines);
+				return lines;
+			},
+			invalidate() {},
+		};
+	});
 	//
 	// `bg_wait` 不在本扩展的工具表里（pi-subagents 注册），所以不能像上面三个工具那样
 	// 直接在定义里带 `renderShell`。`pi.registerToolRenderer` 是 pi 1.3.0 提供的

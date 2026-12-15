@@ -1,9 +1,10 @@
 /**
- * cwd-statusline — 在 statusline 底部单独一行显示当前工作目录（完整绝对路径）
+ * cwd-statusline — 在 statusline 第二行显示当前工作目录
  *
  * 走 ctx.ui.setStatus() 输出一条 extension status，由本地 statusline 扩展
- * （`extensions/statusline/`）渲染在主行下面的第二行：那条路径不被任何路径压缩规则处理，
- * 所以看得到完整 pwd。超长只按终端宽度截断加省略号，不折行。
+ * （`extensions/statusline/`）渲染在主行下面的第二行。**这里发的是完整绝对路径**，缩写是显示侧
+ * 的事：statusline 的 `abbreviateHome` 会把 home 前缀缩成 `~`（`/Users/example/ttt/a` → `~/ttt/a`，
+ * 用户 2026-12-05 定），所以本文件不需要自己算相对路径。超长只按终端宽度截断加省略号，不折行。
  *
  * 历史备注：这一行原来由第三方包 `npm:@narumitw/pi-statusline` 渲染。它会先 trim() status 文本、
  * 再按 emoji 拆出图标，配置里的 `extensionStatusIcons.cwd = " 📁"` 是唯一能控制行首缩进的地方；

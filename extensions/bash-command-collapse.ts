@@ -428,8 +428,20 @@ function sessionFileOf(ctx: unknown): string | undefined {
 	const file = manager?.getSessionFile?.();
 	return typeof file === "string" ? file : undefined;
 }
-import { ensureRegistered, isLeader, markReadyIfSettled, setLeaderInvalidate } from "./explored-group/registry.ts";
+import { ensureRegistered, isArgsStreaming, isLeader, markReadyIfSettled, setLeaderInvalidate } from "./explored-group/registry.ts";
 import { EMPTY_COMPONENT, createGroupTree } from "./explored-group/render.ts";
+// 「连续非只读 bash 折叠成一个 `Bash` 块」（用户 2026-12-13 定，见 `bash-group/`）。
+// 与 `explored-group` 同一张列位表与同一套断组语言；两块互斥 —— 只读 bash 归 Explored，
+// 其余归 Bash。登记顺序是确定的：explored 先认领，bash-group 后让位（见 group.ts 的归属仲裁）。
+import {
+	ensureRegistered as ensureBashRegistered,
+	isLeader as isBashLeader,
+	markReadyIfSettled as markBashReadyIfSettled,
+	groupOfBash,
+	setLeaderInvalidate as setBashLeaderInvalidate,
+} from "./bash-group/group.ts";
+import { EMPTY_COMPONENT as BASH_GROUP_EMPTY, createBashGroupTree } from "./bash-group/render.ts";
+import { registerBashLineRenderer } from "./bash-group/line.ts";
 
 /**
  * 命令行**折叠态**保留的**视觉行**数（硬折行后一条超长单行命令也最多占这么多行）。
@@ -746,8 +758,10 @@ function tokenizeShellLine(line: string, openQuote: string | null): { tokens: Sh
 
 /**
  * 命令行前缀的上色。三类前缀三种待遇：
- *   - `Run ` —— **只把 `Run` 这个词加粗**（`toolTitle` 正常色 + bold），后面那个空格与
- *     命令正文一律不加粗（用户 2026-09-21 定的：只有 `Run` 这一个单词是标题）；
+ *   - `Run ` —— `toolTitle` 正常色；**默认把 `Run` 这个词加粗**。`boldPrompt` 为 false 时
+ *     只上色不加粗 —— 给 `bash-group` 分组块的正文行用（用户 2026-12-13 定：「第二行开头的
+ *     Run 不要加粗」；那里是分组标题下方的一行摘要，与普通 bash 块里「这一行的标题」不是
+ *     同一个角色）；
  *   - `│ ` —— **结构符**，与结果侧的 `└ ` 同一个 `dim`（`COMMAND_CHAIN_COLOR`），
  *     不加粗；
  *   - 两格缩进（命令还在跑、树还没接上）—— 原样空格、不染色；空串原样返回（同一条
@@ -756,11 +770,12 @@ function tokenizeShellLine(line: string, openQuote: string | null): { tokens: Sh
  * 加粗必须**紧贴这个词**（`bold("Run")` 而不是 `bold(prefix)`）：粗体是 SGR `\x1b[1m…\x1b[22m`，
  * 包住前缀会把行尾那个空格也变粗 —— 与正文的间距看着会变宽。
  */
-function styleCommandPrefix(prefix: string, theme: any): string {
+function styleCommandPrefix(prefix: string, theme: any, boldPrompt = true): string {
 	if (prefix === "" || prefix === COMMAND_INDENT) return prefix;
 	if (prefix === COMMAND_CHAIN) return theme.fg(COMMAND_CHAIN_COLOR, prefix);
-	// `Run ` → `Run`（bold）+ ` `（普通）
-	return theme.fg("toolTitle", theme.bold(prefix.slice(0, -1)) + prefix.slice(-1));
+	// `Run ` → `Run`（默认 bold）+ ` `（普通）；`boldPrompt=false` 时整段只上色
+	const word = prefix.slice(0, -1);
+	return theme.fg("toolTitle", (boldPrompt ? theme.bold(word) : word) + prefix.slice(-1));
 }
 
 /**
@@ -775,11 +790,18 @@ function styleCommandPrefix(prefix: string, theme: any): string {
  * `sourceStart` 是 `body` 起点在**源行**里的字符偏移 —— token 的偏移也是源行坐标，折行
  * 碎片从源行任意位置开始，所以必须带着走，否则续行的语法高亮会整体错位。
  */
-function styleCommandLine(prefix: string, body: string, tokens: ShellToken[] | null, sourceStart: number, theme: any): string {
-	const head = styleCommandPrefix(prefix, theme);
+function styleCommandLine(
+	prefix: string,
+	body: string,
+	tokens: ShellToken[] | null,
+	sourceStart: number,
+	theme: any,
+	boldPrompt = true,
+): string {
+	const head = styleCommandPrefix(prefix, theme, boldPrompt);
 	if (!tokens) return head + theme.fg("toolTitle", body);
 
-	// 正文一律不加粗（只有 `Run` 那个词是粗体，见 styleCommandPrefix）
+	// 正文一律不加粗（粗体只属于前缀里的 `Run`，见 styleCommandPrefix）
 	const style = (kind: ShellTokenKind, chunk: string) => {
 		const color = SHELL_TOKEN_COLORS[kind];
 		return color === null ? chunk : theme.fg(color, chunk);
@@ -848,6 +870,8 @@ function renderCommandLines(
 	highlight: boolean,
 	limit: number,
 	theme: any,
+	/** `Run` 这个前缀词是否加粗（默认 true；`bash-group` 分组正文传 false）。 */
+	boldPrompt = true,
 ): CommandRender {
 	// 先全部按**纯文本**摆好（前缀 + 折行 + 行尾 `…`），最后一步再上色 —— 行尾 `…`
 	// 必须在纯文本上放，否则会把 SGR 序列从中间切断
@@ -894,7 +918,7 @@ function renderCommandLines(
 		last.text = ellipsizeTail(last.prefix, last.text, last.budget);
 	}
 
-	return { lines: pending.map((row) => styleCommandLine(row.prefix, row.text, row.tokens, row.sourceStart, theme)) };
+	return { lines: pending.map((row) => styleCommandLine(row.prefix, row.text, row.tokens, row.sourceStart, theme, boldPrompt)) };
 }
 
 type ShellTokenKind = "space" | "comment" | "operator" | "command" | "flag" | "string" | "path" | "variable" | "word";
@@ -906,17 +930,30 @@ interface ShellToken {
 	end: number;
 }
 
-/** token → 主题色槽。`null` = 不上色（空白原样输出）。 */
+/**
+ * token → 主题色槽。`null` = 不上色（空白原样输出）。
+ *
+ * **路径与字符串都用正文前景色 `fg`**（用户 2026-12-13 定：「避免颜色过于五颜六色太花」）——
+ * 它们本来就不需要额外的辨析度：一条命令行里真正要一眼认出来的是**命令名**（`syntaxFunction`）
+ * 与**参数开关**（`syntaxKeyword`），路径和引号里的内容只是它的宾语。之前它们走 `syntaxString`，
+ * 与命令名、开关一共四种颜色，凑在一起很花。
+ *
+ * `word` 也跟 `text`：它落在未归类的普通词上（多半是路径或文件名），与路径同类。
+ *
+ * 注意参数是**主题槽**而不是变量：`fg` 是主题 JSON 的 `vars` 里的变量名，`theme.fg("fg", …)`
+ * 会在真主题上抛 `Unknown theme color: fg`（实测）。正文色的槽名是 **`text`**，它的值
+ * 正好指向 `fg`（`#f8f8f2`），所以两者观感一致。
+ */
 const SHELL_TOKEN_COLORS: Record<ShellTokenKind, ThemeColor | null> = {
 	space: null,
 	comment: "syntaxComment",
 	operator: "syntaxOperator",
 	command: "syntaxFunction",
 	flag: "syntaxKeyword",
-	string: "syntaxString",
-	path: "syntaxString",
+	string: "text",
+	path: "text",
 	variable: "syntaxVariable",
-	word: "syntaxString",
+	word: "text",
 };
 
 /** `$VAR` / `${VAR}`。 */
@@ -1645,6 +1682,52 @@ export default function (pi: ExtensionAPI) {
 	// 沙箱内用哪个 shell 跑原命令。跟 readShellOptions() 保持一致：用户配了 shellPath 就用它，
 	// 否则 /bin/bash。注意这是**沙箱内**的 shell，与 pi 自己 spawn 的外层 shell 无关。
 	const sandboxShellPath = readShellOptions().shellPath || "/bin/bash";
+
+	// ## 把「命令行怎么画」交给 `bash-group`（用户 2026-12-13 定）
+	//
+	// `bash-group/` 把连续的非只读 bash 折成一个 `Bash` 块，正文只有一行 = 最新那条命令的
+	// 首个视觉行。那一行必须与今天**逐字节同源**（用户明确要求着色逻辑保持原样），所以由
+	// 本文件注册一个回调，而不是让 `bash-group` 自己拼：
+	//
+	//   - 复用折叠态那一支 `renderCommandLines(…, limit = 1, …)` —— `limit=1` 就是
+	//     「一行 + 行尾 `…`」，而 `styleCommandLine` 顺带做了 `Run` 上色与 shell 分词上色。
+	//   - 复用 `abbreviateCommandPaths` / `pathAbbrevThreshold`（长地址缩略）与
+	//     `highlightEnabled`（`PI_BASH_HIGHLIGHT` 开关），与折叠态同一个口径。
+	//   - **唯一的不同点**：`Run` 这个词**不加粗**（最后一个 `true` 参数，用户 2026-12-13 定）。
+	//     分组正文是组头下方的一行摘要，与普通 bash 块里「这一行的标题」不是同一个角色；
+	//     颜色仍是 `toolTitle`，只是去掉粗体。普通 bash 块的 `Run` 保持加粗、不受影响。
+	//
+	// 回调挂在 `globalThis` 的 symbol 上（见 `bash-group/line.ts` 的文件头），所以扩展加载顺序
+	// 不影响结果；读不到时那边退化成纯文本兜底。
+	registerBashLineRenderer((args, width, theme) => {
+		const command = typeof (args as { command?: unknown } | null | undefined)?.command === "string"
+			? (args as { command: string }).command
+			: "";
+		if (command.trim() === "") return undefined;
+		// `width` 已经是**正文可用列**（bash-group 扣掉了 2 列缩进 + `└ `）。
+		const wrapWidth = Math.max(1, width);
+		// timeout 后缀：与折叠态首行同一套（宽度先从首行预算里预扣）。
+		const timeout = (args as { timeout?: unknown } | null | undefined)?.timeout;
+		const timeoutSuffix = timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
+		const suffixWidth = visibleWidth(timeoutSuffix);
+		const shownCommand = abbreviateCommandPaths(command, pathAbbrevThreshold(wrapWidth), visibleWidth);
+		const { lines } = renderCommandLines(
+			(shownCommand || "...").split("\n"),
+			COMMAND_PROMPT,
+			COMMAND_CHAIN,
+			Math.max(4, wrapWidth - suffixWidth),
+			wrapWidth,
+			null,
+			highlightEnabled,
+			1,
+			theme,
+			// `Run` 不加粗 —— 分组正文行不是「标题」（用户 2026-12-13 定）。
+			false,
+		);
+		const first = lines[0];
+		if (first === undefined) return undefined;
+		return first + timeoutSuffix;
+	});
 	// 持久白名单（`~/.pi/agent/sandbox-allowlist.json`，`PI_SANDBOX_ALLOWLIST` 可改位置）。
 	// 与 sandbox-boundary 扩展共用同一个 globalThis 单例，所以一边记住另一边立刻生效。
 	const allowlistPath = process.env.PI_SANDBOX_ALLOWLIST?.trim() || join(getAgentDir(), "sandbox-allowlist.json");
@@ -1784,6 +1867,11 @@ export default function (pi: ExtensionAPI) {
 			// 幂等：未参与分组的块 ensureRegistered 返回 null，照旧走原有渲染。
 			if (!context.expanded && ensureRegistered(context.toolCallId, "bash", context.args)) {
 				return EMPTY_COMPONENT;
+			}
+			// 同理给 `Bash` 分组：折叠态下输出一律不画（组头那一行已经把该说的说完了）。
+			// 展开态放行，让每个成员各自按原有渲染器展开。
+			if (!context.expanded && groupOfBash(context.toolCallId) !== undefined) {
+				return BASH_GROUP_EMPTY;
 			}
 			const state = context.state;
 			// renderCall 靠这个标记决定要不要自己补下边界空行（结果还没到时才补）。
@@ -2118,7 +2206,14 @@ export default function (pi: ExtensionAPI) {
 			// （`updateArgs` → `updateDisplay`），早于 `tool_call` / `tool_execution_start`；
 			// 登记放这儿才不会「先按普通块渲染一帧再跳成分组」。`register` 是幂等的，
 			// 事件侧重放同一条消息时不会重复加成员。
-			const group = ensureRegistered(context.toolCallId, "bash", args);
+			const group = ensureRegistered(
+				context.toolCallId,
+				"bash",
+				args,
+				// 参数还在流 = 未到 message_end 且结果未回（`isArgsStreaming`）：只判
+				// argsComplete 会把 /reload 重建的历史块全当成半截参数（argsComplete 恒 false）。
+				isArgsStreaming(context.argsComplete, context.isPartial),
+			);
 			if (group) {
 				// 渲染时开闸兜底（主信号是 `message_end` / `tool_execution_end`，见 `markReadyIfSettled`）。
 				// 与下面那段隐藏逻辑同源：`argsComplete` 或结果已回。
@@ -2137,6 +2232,24 @@ export default function (pi: ExtensionAPI) {
 					cwd: context.cwd,
 					expanded: context.expanded === true,
 				});
+			}
+
+			// 「连续非只读 bash」分组（bash-group，用户 2026-12-13 定，见 `bash-group/`）。
+			//
+			// 顺序是刻意的：**先** `Explored` 认领（上一段），**后** `Bash` —— `bash-group`
+			// 的 `register` 会对已被 Explored 认领的 id 让位，于是两个扩展永远不会争同一个块。
+			//
+			// 折叠态下整块只有组长画（组头 + 一行正文），其余成员投 0 行；**展开态（ctrl+o）
+			// 一律放行** —— 那是唯一能看到完整命令与输出的地方，也是组头消失的时刻。
+			if (context.expanded !== true) {
+				const bashGroup = ensureBashRegistered(context.toolCallId, args, isArgsStreaming(context.argsComplete, context.isPartial));
+				if (bashGroup) {
+					// 渲染时开闸兜底（主信号是 `message_end` / `tool_execution_end`）。
+					markBashReadyIfSettled(context.toolCallId, context.argsComplete === true, context.isPartial === true);
+					if (!isBashLeader(context.toolCallId)) return BASH_GROUP_EMPTY;
+					setBashLeaderInvalidate(context.toolCallId, () => context.invalidate());
+					return createBashGroupTree({ groupId: context.toolCallId, theme, expanded: false });
+				}
 			}
 
 			// 内置 renderCall 靠这里记时（"Took 1.2s"），覆盖后需要自己维护

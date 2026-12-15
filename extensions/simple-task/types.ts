@@ -47,6 +47,74 @@ export function countByStatus(state: State): { done: number; inProgress: number;
 	return { done, inProgress, pending };
 }
 
+/**
+ * task_set 容错：从对象项里取任务文案的字段优先级。
+ * 模型偶尔会把 todo 对象直接塞进 tasks（{description,status} / {label,status} /
+ * {title,status} / {item:[...]}，甚至把文案当唯一键的 {"任务": ""}）；
+ * 这里只提取文本，忽略 status / id 等元数据。
+ */
+const TASK_TEXT_FIELDS = [
+	"label",
+	"title",
+	"task",
+	"tasks",
+	"description",
+	"content",
+	"text",
+	"name",
+	"subject",
+	"summary",
+	"item",
+	"items",
+] as const;
+const TASK_NON_TEXT_FIELDS = new Set(["status", "id", "state", "done", "completed", "priority", "activeForm"]);
+
+/** 把 task_set 的 tasks 归一化成纯字符串列表；只去空白与空串，不校验字数，无法提取文案的项跳过。 */
+export function normalizeTaskTexts(raw: readonly unknown[]): string[] {
+	const texts: string[] = [];
+	const collect = (value: unknown): void => {
+		if (typeof value === "string") {
+			const text = value.trim();
+			if (text.length > 0) texts.push(text);
+			return;
+		}
+		if (Array.isArray(value)) {
+			for (const child of value) collect(child);
+			return;
+		}
+		if (value === null || typeof value !== "object") return;
+		const record = value as Record<string, unknown>;
+		for (const field of TASK_TEXT_FIELDS) {
+			const candidate = record[field];
+			if (typeof candidate === "string") {
+				const text = candidate.trim();
+				if (text.length > 0) {
+					texts.push(text);
+					return;
+				}
+			}
+		}
+		for (const field of ["item", "items", "tasks"]) {
+			const nested = record[field];
+			if (Array.isArray(nested)) {
+				collect(nested);
+				return;
+			}
+		}
+		const keys = Object.keys(record);
+		if (keys.length === 1) {
+			const key = keys[0]!;
+			const isKnownField = (TASK_TEXT_FIELDS as readonly string[]).includes(key);
+			if (!isKnownField && !TASK_NON_TEXT_FIELDS.has(key) && typeof record[key] === "string") {
+				const text = key.trim();
+				if (text.length > 0) texts.push(text);
+			}
+		}
+	};
+	for (const item of raw) collect(item);
+	return texts;
+}
+
 /** 渲染用的纯文本列表（不含 ANSI），给命令与调试用。 */
 export function describeTasks(state: State): string[] {
 	return state.tasks.map((task) => `${task.status === "done" ? "[x]" : task.status === "in_progress" ? "[~]" : "[ ]"} #${task.id} ${task.text}`);

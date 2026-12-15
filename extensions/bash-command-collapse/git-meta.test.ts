@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { gitMetaWriteRoots } from "./git-meta.ts";
+import { gitMetaWriteRoots, type RunGit } from "./git-meta.ts";
 
 const cleanup: Array<() => void> = [];
 test.after(() => {
@@ -74,4 +74,43 @@ test("子目录作 cwd（在主仓里）：仍不返回根", () => {
 	const sub = path.join(repo, "sub");
 	fs.mkdirSync(sub);
 	assert.deepEqual(gitMetaWriteRoots(sub), []);
+});
+
+test("同一 cwd 只跑一次 git：结果按 cwd 缓存", () => {
+	const { repo, worktree } = makeRepo();
+	const realGit: RunGit = (args, cwd) => {
+		const r = spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8" });
+		return { code: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+	};
+	let calls = 0;
+	const counting: RunGit = (args, cwd) => {
+		calls += 1;
+		return realGit(args, cwd);
+	};
+
+	const expected = [fs.realpathSync(path.join(repo, ".git"))];
+	assert.deepEqual(gitMetaWriteRoots(worktree, counting), expected);
+	assert.equal(calls, 2, "首次判断跑两条 rev-parse");
+	assert.deepEqual(gitMetaWriteRoots(worktree, counting), expected);
+	assert.equal(calls, 2, "同一 cwd 第二次应命中缓存");
+	assert.deepEqual(gitMetaWriteRoots(repo, counting), []);
+	assert.equal(calls, 4, "不同 cwd 各自判断一次");
+	assert.deepEqual(gitMetaWriteRoots(repo, counting), []);
+	assert.equal(calls, 4, "主仓根的 [] 结论也缓存");
+});
+
+test("失败结论不落缓存：下一次仍会重试", () => {
+	const { repo, worktree } = makeRepo();
+	const realGit: RunGit = (args, cwd) => {
+		const r = spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8" });
+		return { code: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+	};
+	let attempts = 0;
+	const flaky: RunGit = (args, cwd) => {
+		attempts += 1;
+		if (attempts === 1) throw new Error("git 暂时失败");
+		return realGit(args, cwd);
+	};
+	assert.deepEqual(gitMetaWriteRoots(worktree, flaky), []);
+	assert.deepEqual(gitMetaWriteRoots(worktree, flaky), [fs.realpathSync(path.join(repo, ".git"))]);
 });

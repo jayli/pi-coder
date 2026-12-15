@@ -14,18 +14,11 @@
  * 最终按终端宽度收口的是 statusline 扩展的 `truncateToWidth` —— 所以 id / 状态 / 时长
  * 永远看得见，超宽只截命令。
  *
- * ## 可选第二行：本轮已结束时仍挂着的任务
+ * ## 恒为一行（没有第二行）
  *
- * 本轮结束（`agent_settled`）后还在跑的任务，在下面再加一行说明：
- *
- *   ⚙ bg_2 running 5m10s · <cmd>
- *     └ Task is still running
- *
- * 三个条件同时满足才出现：任务**还在跑**（终态不需要这句话）、**本轮已结束**
- * （`agent_start` 一到就清掉，所以新一轮进行中时不会说假话）、且任务**已跑满阈值**
- * （`TURN_NOTE_THRESHOLD_MS`，默认 5s）—— 阈值挡掉「本轮刚结束、长任务才起 1 秒」
- * 这种完全正常的情况。这是**事实陈述**（回合状态可由事件判定），不是「任务没用了」
- * 的推断：扩展无从区分「孤儿残留」与「本来就该长跑」，所以只报前者能确认的那半句。
+ * 曾经在「本轮已结束（`agent_settled`）而任务还在跑」时补第二行 `└ Task is still running`。
+ * **用户 2026-12-13 去掉**：dock 行本身已经写着 `running` 与实时时长，那句提示是复述。
+ * 现在状态文案与轮次状态无关，`formatBackgroundStatus` 只吐一行、不含换行。
  *
  * ## 显示哪个任务
  *
@@ -36,15 +29,17 @@
  * ## 与 statusline 扩展的关系
  *
  * `STATUS_KEY` 是保留键：`index.ts` 用 `ctx.ui.setStatus(STATUS_KEY, …)` 发布，
- * `statusline/line.ts` 的 `composeFooterLines` 把这个键从拼接的第二行里**抽出来**、
- * 单独渲染成 footer 的**最后一行**（既不占 5 条 status 的预算，也不与长 cwd 同行被
- * 截断）。line.ts 直接 import 这里的常量，两份字面量永不漂移（与 plan-mode 的
+ * `statusline/line.ts` 的 `composeFooterLines` 把这个键从**第二行**里摘出来、接在第二行尾巴上
+ * （`<状态区> | ⚙ bg_1 running 12s · <命令>`，用户 2026-12-05 定；段间分隔符
+ * 2026-12-13 从 `·` 改成竖线）—— 既不占 5 条 status 的
+ * 预算，也不再自己占一行。有它的时候 `rewind` 的 `◆ N checkpoints` 让位（同一个键在 line.ts
+ * 那边 import）。line.ts 直接 import 这里的常量，两份字面量永不漂移（与 plan-mode 的
  * `STATUS_KEY` 同一套跨目录 import 取舍）。
  */
 
 import { formatElapsed, truncateCommand, type TaskStatus } from "./registry.ts";
 
-/** statusline 侧的保留 status key（`index.ts` 发布、`statusline/line.ts` 摘出）。 */
+/** statusline 侧的保留 status key（`index.ts` 发布、`statusline/line.ts` 接在第二行尾）。 */
 export const STATUS_KEY = "background-tasks";
 
 /** 终态任务的行在消失前驻留多久。`PI_BACKGROUND_TASKS_DOCK_LINGER_MS` 可覆盖（测试加速用）。 */
@@ -62,30 +57,6 @@ export const DOCK_TICK_MS = 1_000;
  */
 export const DOCK_ICON = "\u2699";
 
-/**
- * 结轮提示第二行的文案。**事实**：这条任务还在跑，而本轮已经结束。
- *
- * 英文（用户 2026-10-01 定）：前半句「本轮已结束」不写 —— dock 的位置本身就说明了
- * 这件事，复述一遍只会占宽；「running」这类状态词也是英文，句子里外同一种语言。
- * 文案不写结论，只陈述能证明的那半句。
- */
-export const TURN_ENDED_NOTE = "Task is still running";
-
-/**
- * 结轮提示的阈值：任务运行满这么久、且本轮已结束，才补第二行。
- * `PI_BACKGROUND_TASKS_TURN_NOTE_MS` 可覆盖。
- */
-export const TURN_NOTE_THRESHOLD_MS = 5_000;
-
-/**
- * └ U+2514 BOX DRAWINGS LIGHT UP AND RIGHT。与 bash 块同一套树形约定
- * （`└` 落在正文列、取 dim 槽；用户 2026-10-25 从 muted 改的），源码里写转义、测试按码位钉死。
- */
-export const NOTE_GLYPH = "\u2514";
-
-/** `└` 的缩进：落在正文列（id 首字符那一列），后面再接一个空格放文案。 */
-const NOTE_INDENT = "  ";
-
 /** 渲染 dock 行需要的任务最小面（registry 的 `BackgroundTask` 结构兼容）。 */
 export interface BackgroundStatusTask {
 	id: string;
@@ -99,14 +70,6 @@ export interface BackgroundStatusTask {
 
 export interface BackgroundStatusTheme {
 	fg(color: string, text: string): string;
-}
-
-/** 回合状态：本轮是否已经结束（决定要不要补第二行）。 */
-export interface TurnSettledInput {
-	/** 本轮结束的时刻；`undefined` = 本轮仍在进行（或还没跑过轮次）→ 不补第二行。 */
-	settledAt: number | undefined;
-	/** 阈值覆盖（index.ts 读 `PI_BACKGROUND_TASKS_TURN_NOTE_MS`）；默认 `TURN_NOTE_THRESHOLD_MS`。 */
-	noteMs?: number;
 }
 
 /**
@@ -134,15 +97,13 @@ export function statusWord(task: {
  * 终端宽度截掉，计数放前面才能永远看得见。`lingerMs` 由调用方注入（index.ts 读 env），
  * 默认 10s。
  *
- * 返回值可能含**一个换行**（结轮提示的第二行，见文件头）；statusline 侧按行拆成
- * 多个 footer 行渲染。`turn` 省略 = 本轮状态未知 → 永远单行。
+ * 恒为**单行**、不含换行（第二行的结轮提示 2026-12-13 已去掉）。
  */
 export function formatBackgroundStatus(
 	theme: BackgroundStatusTheme,
 	tasks: readonly BackgroundStatusTask[],
 	now: number,
 	lingerMs: number = TERMINAL_LINGER_MS,
-	turn?: TurnSettledInput,
 ): string | undefined {
 	const running = tasks.filter((task) => task.status === "running");
 	const lingering = tasks.filter(
@@ -170,23 +131,5 @@ export function formatBackgroundStatus(
 	if (extra > 0) parts.push(theme.fg("muted", `(+${extra})`));
 	parts.push(theme.fg("dim", "\u00b7"));
 	parts.push(theme.fg("dim", truncateCommand(pick.command, STATUS_COMMAND_MAX)));
-	const line = parts.join(" ");
-	if (!needsTurnEndedNote(pick, now, turn)) return line;
-	// `└` 单独取 dim：结构字符不吃后面文案的颜色（bash 块的同一条约定）。
-	const sub = `${NOTE_INDENT}${theme.fg("dim", NOTE_GLYPH)} ${theme.fg("warning", TURN_ENDED_NOTE)}`;
-	return `${line}\n${sub}`;
-}
-
-/**
- * 该不该给这一行补「本轮已结束」：还在跑 + 本轮已结束 + 已跑满阈值，三者缺一不可。
- * 终态任务不补（驻留窗口里那几秒不需要这句话），阈值挡掉刚起几秒的正常长任务。
- */
-function needsTurnEndedNote(
-	task: BackgroundStatusTask,
-	now: number,
-	turn: TurnSettledInput | undefined,
-): boolean {
-	if (task.status !== "running") return false;
-	if (turn?.settledAt === undefined) return false;
-	return now - task.startedAt >= (turn.noteMs ?? TURN_NOTE_THRESHOLD_MS);
+	return parts.join(" ");
 }

@@ -198,11 +198,12 @@
  *     结束时长不会与 spinner 最后一帧对不上。
  *   - 只认正常完成：结局在 `agent_before_settle` 记下（`agent_settled` 不带载荷），`aborted` /
  *     `error` 不写 —— ESC 打断保持现状，spinner 直接消失。
- *   - **还有子代理在跑就不写**（用户 2026-10-08 要求，见下）。
+ *   - **还有子代理或后台任务在跑就不写**（子代理：用户 2026-10-08 要求；后台任务：
+ *     2026-12-15 修复，见下）。
  *   - 不做任何清理：条目一旦写进会话就是历史，`agent_start` 不再碰它（这正是这次改动的目的）。
  *   - 开关 `PI_TURN_MARKER=off`。
  *
- * ## 为什么有子代理在跑时不画结束符（`subagentsBusy`）
+ * ## 为什么还有子代理 / 后台任务在跑时不写结束符（`workStillPending`）
  *
  * 病根：异步子代理是**脱离回合**的 —— `subagent({ async: true })` 发出去主回合就结束，
  * 子代理还在后台跑几分钟，结果由被唤醒的**后续回合**带回。而 `agent_settled` 只看
@@ -227,7 +228,14 @@
  * **没有 listenerCount**，无法在「没对端」时零成本短路，所以超时值是这里唯一的成本旋钮
  * （`PI_TURN_MARKER_PROBE_TIMEOUT_MS`，默认 300ms）。探测放在 completed 判断**之后**，
  * 被打断 / 报错的回合一次都不问。
- * 范围只算子代理：`run_in_background` 的后台 shell 仍照常出结束符（用户 2026-10-08 定）。
+ *
+ * 2026-12-15 起**后台任务同样算在内**（`background-tasks/probe.ts` 的
+ * `hasActiveBackgroundWork`，与子代理探测并行）：`run_in_background` 的任务终态会发
+ * `<background-task-notification>` 并 `triggerTurn`。如果它落在 `agent_settled` 之后到达，
+ * 就会在已写的结束符下面再起一轮，把「· done HH:MM」顶进内容流中间（实测 5 任务用例：
+ * 结束符写于 12:07:57.335，bg_5 在 12:07:57.390 才结束，通知随即起下一轮）。判据由
+ * background-tasks 扩展回：有 running 任务、有 pendingNotices 待投递、或有终态任务
+ * 正在 `finishTask`（worktree 清理 → 入队通知）里，都算还有后台工作；探不到同样 fail-open。
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -264,6 +272,7 @@ import {
 	type ShadowTiming,
 } from "./label-shadow.ts";
 import { hasActiveSubagentWork } from "../recap/subagents.ts";
+import { hasActiveBackgroundWork } from "../background-tasks/probe.ts";
 import {
 	TURN_MARKER_ENTRY_TYPE,
 	formatEndClock,
@@ -468,9 +477,9 @@ const TURN_MARKER_COLOR = "dim";
  */
 const TURN_MARKER_INDENT = " ";
 /**
- * 结束符前那次「还有子代理在跑吗」探测的超时（`PI_TURN_MARKER_PROBE_TIMEOUT_MS`）。
+ * 结束符前那两路探测（子代理 / 后台任务，并行）的超时（`PI_TURN_MARKER_PROBE_TIMEOUT_MS`）。
  *
- * 装了 pi-subagents 时对端回的是内存快照、毫秒级就到，这个值只在**没装**的时候起作用：
+ * 装了对应扩展时对端回的是内存快照、毫秒级就到，这个值只在**没装**的时候起作用：
  * pi 的事件总线没有 listenerCount（见文件头），探不到对端时只能等满一次超时。300ms 够
  * 拿到快照、又不至于让「多数回合」在这一格上有可感觉的停顿。测试用它把用例压快。
  */
@@ -1203,6 +1212,21 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	/** 现在还有会触发后续回合的后台工作吗（running / 通知待投递 / finishTask 未收尾）。 */
+	async function backgroundTasksBusy(): Promise<boolean> {
+		try {
+			return await hasActiveBackgroundWork(pi.events, { timeoutMs: TURN_MARKER_PROBE_TIMEOUT_MS });
+		} catch {
+			return false;
+		}
+	}
+
+	/** 两路探测并行，任一为真就说明这一轮还没真正做完。 */
+	async function workStillPending(): Promise<boolean> {
+		const [subagents, background] = await Promise.all([subagentsBusy(), backgroundTasksBusy()]);
+		return subagents || background;
+	}
+
 	/** 旧 ctx（会话被替换 / `/reload`）：停掉所有定时器、清掉账本，别再拿它去碰 UI。 */
 	function stopActivity(): void {
 		stopTimer();
@@ -1516,12 +1540,11 @@ export default function (pi: ExtensionAPI) {
 		// 结束符：写一条会话条目，历史里留一行「跑了多久 · 几点结束」。
 		// 只认正常完成；`startedAt === null`（没见到 agent_start，比如中途重载）不写。
 		if (!TURN_MARKER_ENABLED || !completed || startedAt === null) return;
-		// 还有子代理在后台跑就不写（见文件头）：那行「done」此刻是假的，它正贴在
-		// pi-subagents 的 `async subagent` 块下面。探测放在上面两道判断之后，被
-		// 打断 / 报错的回合一次都不问。
-		if (await subagentsBusy()) return;
-		// 探测是异步的（最多一个超时），这段窗口里可能已经起了**新回合**（子代理完成会
-		// `triggerTurn` 唤醒一轮、用户也可能直接发了下一句）。旧 widget 方案在这里要让位；
+		// 还有子代理 / 后台任务在跑、或后台终态通知还没投递就不写（见文件头）：那行
+		// 「done」此刻是假的。探测放在上面两道判断之后，被打断 / 报错的回合一次都不问。
+		if (await workStillPending()) return;
+		// 探测是异步的（最多一个超时），这段窗口里可能已经起了**新回合**（子代理 / 后台任务
+		// 完成会 `triggerTurn` 唤醒一轮、用户也可能直接发了下一句）。旧 widget 方案在这里要让位；
 		// 现在写的是会话条目 —— 它就属于刚结束的那一轮，新回合开不开都不该被吞掉。
 		writeTurnMarker(
 			ctx,

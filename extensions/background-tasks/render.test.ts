@@ -25,8 +25,12 @@ import {
 	classifyBgNotificationOutcome,
 	classifyBgToolOutcome,
 	classifyBgWaitOutcome,
+	collapsedOutputHeaderLines,
 	fitLogLine,
+	linesCollapsedHint,
+	outputBodySummaryLine,
 	previewMoreLinesHint,
+	splitOutputHeaderBody,
 } from "./render.ts";
 
 describe("工具块：结局分类（读 details.ok）", () => {
@@ -180,6 +184,38 @@ describe("预览截断提示", () => {
 	it("单数 / 复数分别拼 line / lines", () => {
 		assert.equal(previewMoreLinesHint(1), "… (1 more line, ctrl+o to expand)");
 		assert.equal(previewMoreLinesHint(12), "… (12 more lines, ctrl+o to expand)");
+	});
+});
+
+describe("正文摘要行（background_output 折叠态）", () => {
+	it("linesCollapsedHint：按正文行数，不带 more（与预览截断提示是两套措辞）", () => {
+		assert.equal(linesCollapsedHint(12), "… (12 lines, ctrl+o to expand)");
+		assert.equal(linesCollapsedHint(1), "… (1 line, ctrl+o to expand)");
+		assert.equal(linesCollapsedHint(0), "… (0 lines, ctrl+o to expand)");
+		// 不动 previewMoreLinesHint：它仍被工具块的 10 行预览用
+		assert.equal(previewMoreLinesHint(12), "… (12 more lines, ctrl+o to expand)");
+	});
+
+	it("splitOutputHeaderBody：第一个空行切分；没有空行返回 undefined", () => {
+		assert.deepEqual(splitOutputHeaderBody("a\nb\n\nc\nd"), { header: ["a", "b"], body: ["c", "d"] });
+		assert.equal(splitOutputHeaderBody("a\nb"), undefined);
+	});
+
+	it("collapsedOutputHeaderLines：丢掉 offset 行，带备注时保留", () => {
+		assert.deepEqual(
+			collapsedOutputHeaderLines(["bg_1  exited  exit=0", "offset 0 → 325", "Log: /x/bg_1.log"]),
+			["bg_1  exited  exit=0", "Log: /x/bg_1.log"],
+		);
+		assert.deepEqual(
+			collapsedOutputHeaderLines(["bg_1  running", "offset 0 → 9  (3 characters before … dropped)", "Log: /x"]),
+			["bg_1  running", "offset 0 → 9  (3 characters before … dropped)", "Log: /x"],
+		);
+	});
+
+	it("outputBodySummaryLine：无新输出与有正文", () => {
+		assert.equal(outputBodySummaryLine(["", ""]), "(no new output)");
+		assert.equal(outputBodySummaryLine(["(no new output)"]), "(no new output)");
+		assert.equal(outputBodySummaryLine(["a", "b", "c"]), "… (3 lines, ctrl+o to expand)");
 	});
 });
 

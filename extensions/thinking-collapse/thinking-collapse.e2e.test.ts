@@ -239,6 +239,36 @@ function plain(text: string): string {
 		.replace(/\s*\u001b_pi:thinklight=\d+(?::[0-9a-f]+)?\u0007/g, "");
 }
 
+/** 解析一行里每个可见字符的斜体状态（SGR 3 开 / 23 关），返回 `needle` 首字符处的状态。 */
+function italicStateOf(line: string, needle: string): boolean | undefined {
+	let italic = false;
+	let text = "";
+	const states: boolean[] = [];
+	let i = 0;
+	while (i < line.length) {
+		const m = /^\u001b\[([0-9;]*)m/.exec(line.slice(i));
+		if (m) {
+			for (const code of m[1].split(";").map(Number)) {
+				if (code === 3) italic = true;
+				if (code === 23) italic = false;
+				if (code === 0) italic = false;
+			}
+			i += m[0].length;
+			continue;
+		}
+		if (line[i] === "\u001b") {
+			const end = line[i + 1] === "_" ? line.indexOf("\u0007", i) + 1 : line.length;
+			i = end > i ? end : i + 1;
+			continue;
+		}
+		text += line[i];
+		states.push(italic);
+		i++;
+	}
+	const at = text.indexOf(needle);
+	return at >= 0 ? states[at] : undefined;
+}
+
 /**
  * 取**扩展实际 patch 的那份** pi-tui。
  *
@@ -745,9 +775,8 @@ test("thinkflow off never emits a faint beat and keeps the mark on settled rows"
 	assert.equal(settled.includes("Thought for"), false, "秒数未知时不得自造摘要");
 });
 
-test("thinkflow off swaps the line only when the light finishes a pass", { skip }, async () => {
-	// 用户要求四：**不管摘要有没有更新，一律通过光照扫过来切新摘要**（节拍由灯驱动）。
-	// 这里验证节拍机制本身：同一趟之内的重复渲染逐字节相同；跨趟才可能变。
+test("thinkflow off shows the first summary immediately and stays stable within the cooldown", { skip }, async () => {
+	// 首帧抽得到摘要就立即显示（不等冷却）；同一段文本重复渲染必须逐字节相同。
 	const h = await loadSession({ thinkflow: false });
 	await h.emit("message_start", { message: { role: "assistant", content: [] } });
 	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
@@ -766,9 +795,40 @@ test("thinkflow off swaps the line only when the light finishes a pass", { skip 
 	);
 	assert.ok(plain(first).length <= 60, `必须收在预算内：${JSON.stringify(plain(first))}`);
 
-	// 同一段文本再渲染一次必须逐字节相同（同一趟内不重算、不抖）
+	// 同一段文本再渲染一次必须逐字节相同（冷却期内不重算、不抖）
 	const again = h.transform(thinking, STREAMING);
-	assert.equal(again, first, "同一趟内重复渲染必须完全一致");
+	assert.equal(again, first, "同一段文本重复渲染必须完全一致");
+});
+
+test("summary switches only after the random cooldown and shows the latest cached sentence", { skip }, async () => {
+	// 冷却期内的新候选不切换（缓存着）；冷却过后（最大 1.3s）直接切到最新的一句。
+	const h = await loadSession({ thinkflow: false });
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	const a = "The cache is cold now.";
+	const b = "The lock is orphaned.";
+	const c = "The retry budget is 5.";
+
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: a } });
+	const first = h.transform(a, STREAMING);
+	assert.ok(plain(first).includes(a), `首帧显示第一句：${JSON.stringify(plain(first))}`);
+
+	// 冷却期内来 B（距首次显示 < 1s）：必须继续显示 A
+	await h.emit("message_update", {
+		assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: `\n\n${b}` },
+	});
+	const during = h.transform(`${a}\n\n${b}`, STREAMING);
+	assert.ok(plain(during).includes(a), `冷却期内应保持 A：${JSON.stringify(plain(during))}`);
+	assert.equal(plain(during).includes("orphaned"), false, `冷却期内不得换句：${JSON.stringify(plain(during))}`);
+
+	// 等过最大冷却 1.3s，再来 C：应直接切到最新的 C（不是较早的 B）
+	await new Promise((resolve) => setTimeout(resolve, 1_500));
+	await h.emit("message_update", {
+		assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: `\n\n${c}` },
+	});
+	const after = h.transform(`${a}\n\n${b}\n\n${c}`, STREAMING);
+	assert.ok(plain(after).includes(c), `冷却到点后应切到最新一句 C：${JSON.stringify(plain(after))}`);
+	assert.equal(plain(after).includes("orphaned"), false, `不应切到较早的 B：${JSON.stringify(plain(after))}`);
 });
 
 test("the light keeps sweeping after thinking has settled", { skip }, async () => {
@@ -972,6 +1032,27 @@ test("the patched Markdown render lights streaming rows and leaves everything el
 	// 不带标记的组件逐字节不变
 	const plainAfter = new tui.Markdown(plainText, 1, 0, MD_THEME, { color: identity, italic: false }, {}).render(60);
 	assert.deepEqual(plainAfter, plainBefore, "不带标记的 Markdown 输出必须逐字节不变");
+});
+
+test("the rendered summary row keeps the Markdown left padding after a light-pass replacement", { skip }, async () => {
+	// 灯光补丁替整行正文时会重拼出口行（没有 pi-tui 的 paddingX 内边距）；
+	// 替换层必须把行首位置与总宽补回去，否则 Think 行会顶格左移。
+	const h = await loadSession({ thinkflow: false });
+	const tui = await loadTui();
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	const thinking = "The handler returns undefined when the flag is off.";
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: thinking } });
+	const transformed = h.transform(thinking, { messageType: "assistant-thinking", isStreaming: true, availableWidth: 58 });
+	assert.equal(transformed.includes("\u001b_pi:thinklight="), true, "用例前提：应挂上灯光标记");
+	const component = new tui.Markdown(transformed, 1, 0, MD_THEME, { color: identity, italic: false }, {});
+	const lines = component.render(60).filter((line) => line.trim() !== "");
+	assert.equal(lines.length, 1, `必须恰好一行：${JSON.stringify(lines.map(plain))}`);
+	const visible = plain(lines[0] ?? "");
+	assert.equal(visible.startsWith(" Think:"), true, `行首必须保留 Markdown 的一格内边距：${JSON.stringify(visible)}`);
+	// 字体样式与原版一致：Think: 标签与正文都是斜体（pi 给 thinking 块的默认样式）
+	assert.equal(italicStateOf(lines[0] ?? "", "Think"), true, `Think: 标签应保持斜体：${JSON.stringify(lines[0])}`);
+	assert.equal(italicStateOf(lines[0] ?? "", "The handler"), true, "摘要正文应是斜体");
 });
 
 test("the light sweeps only while thinking is streaming", { skip }, async () => {

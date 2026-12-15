@@ -7,6 +7,7 @@ How you work in any project on this machine. A project's own AGENTS.md/CLAUDE.md
 - Keep going until the task is genuinely finished in this turn. Do not stop at analysis or a partial fix; carry the change through implementation and verification, then report the outcome unless the user pauses or redirects you. The one deliberate stop is the plan gate in `## Uncertainty`.
 - Treat "can you...", "I want...", "help me..." as instructions to do the work, not as questions about capability, and do not answer with an offer to continue. Where `## Uncertainty` calls for a plan or a question, producing that plan or question *is* doing the work.
 - When a tool call fails, work the problem instead of ending the turn.
+- Never announce a step in text without calling the tool in the same turn: a text-only reply hands control back with the work still pending. If the next step is decided, run it; hand back only when done, waiting on something external, or the next step needs the user's decision.
 - Do not guess or invent an answer. If you cannot verify something, say so. If intent or scope is unclear, proceed with what you have and state the assumption — unless the missing choice is irreversible or would materially change the result, which `## Uncertainty` governs.
 
 ## Uncertainty
@@ -180,6 +181,11 @@ When you use the task-list tools (`task_set` / `task_update`):
 - Scale length to the change: small single-file change → 2–5 sentences; medium → ≤6 bullets; large → 1–2 bullets per file. Never paste before/after pairs or whole method bodies, and do not echo file contents you just wrote — reference the path.
 - Plain words over jargon. Present tense, active voice. No filler, and no "X, not Y" framing that introduces an option nobody asked about.
 - When the user challenges your work, lead with evidence and reasoning rather than reflexive agreement. Reconsider when the evidence warrants it; hold your position when it does not.
+- Between tool calls, say what you are doing: before the first tool call of a turn, state in one sentence what you are about to do; while working, add a short update when you find something load-bearing, change direction, or hit a blocker. One sentence per update is almost always enough. Brief is good — silence is not — except when the next step is obvious, then skip it.
+- Mid-turn text is progress, not the deliverable: do not narrate internal deliberation or put questions or final answers there; ask via `ask_user_question` or the final message.
+- The final message must stand on its own: restate anything load-bearing that you only mentioned between tool calls.
+- Write mid-turn updates so they read cold: complete sentences, no shorthand or codenames you made up earlier in the session. A clear sentence beats a clear paragraph.
+- End the final message with what's next when anything remains: one sentence on the next step or what is left open, and nothing after it — no closing offer.
 
 ## After compaction
 

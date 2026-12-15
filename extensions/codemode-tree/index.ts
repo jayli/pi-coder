@@ -62,10 +62,117 @@
  * codemode 工具会整个消失 —— 这个 env 现在只是“关掉”开关，不再是“恢复内置观感”开关。
  */
 
-import { createCodemodeExtension } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
-import { contentWidth, shapeResultLines, stateDotSlot, withCallGutter } from "./render.ts";
+import { createCodemodeExtension, highlightCode } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth } from "@earendil-works/pi-tui";
+
+import {
+	CALL_PREVIEW_COUNT,
+	CODE_PREVIEW_LINES,
+	contentWidth,
+	formatCollapsedCall,
+	formatCost,
+	formatElapsedDuration,
+	shapeResultLines,
+	stateDotSlot,
+	withCallGutter,
+} from "./render.ts";
+
+const ELLIPSIS = "…";
+const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;
+
+/**
+ * `app.tools.expand` 的键名文本（默认 `ctrl+o`）。
+ *
+ * 不能 import pi 导出的 `keyHint` / `keyText`：扩展里 import 到的 pi 是 loader alias
+ * 指向的 npm/dist 副本，与 pi 运行时的 keybindings 单例不是同一份，实测 `keyText` 返回
+ * 空串（`keyHint` 只印出 ` to expand`）。所以直接从 `~/.pi/agent/keybindings.json` 读，
+ * 读不到就用 `ctrl+o` —— 与 `read-path-collapse.ts` / `bash-command-collapse.ts` 同一套做法。
+ */
+let cachedExpandKey: string | undefined;
+function expandKeyText(): string {
+	if (cachedExpandKey !== undefined) return cachedExpandKey;
+	try {
+		const dir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = dir ? (dir.startsWith("~") ? join(homedir(), dir.slice(1)) : dir) : join(homedir(), ".pi", "agent");
+		const parsed = JSON.parse(readFileSync(join(agentDir, "keybindings.json"), "utf8")) as Record<string, unknown>;
+		const flat = parsed["app.tools.expand"];
+		if (typeof flat === "string" && flat.trim() !== "") return (cachedExpandKey = flat.trim());
+		const nested = (parsed.tools as Record<string, unknown> | undefined)?.expand;
+		if (typeof nested === "string" && nested.trim() !== "") return (cachedExpandKey = nested.trim());
+	} catch {
+		// 缺文件 / 解析失败 / 结构不对：用默认值
+	}
+	return (cachedExpandKey = "ctrl+o");
+}
+
+function expandHint(theme: any, hidden: number, noun: string): string {
+	return `${theme.fg("muted", `... (${hidden} more ${noun},`)} ${theme.fg("dim", expandKeyText())}${theme.fg("muted", " to expand)")}`;
+}
+
+function earlierCallsHint(theme: any, hidden: number): string {
+	return `${theme.fg("muted", `... (${hidden} earlier ${hidden === 1 ? "call" : "calls"},`)} ${theme.fg("dim", expandKeyText())}${theme.fg("muted", " to expand)")}`;
+}
+
+/** 标题右侧的运行状态：执行中 `(doing)`、结束后 `(done)`。 */
+function statusSuffix(theme: any, isPartial: boolean): string {
+	return theme.fg("muted", isPartial ? " (doing)" : " (done)");
+}
+
+function startToolTimer(context: any): void {
+	const state = context.state;
+	if (context.executionStarted && state.startedAt === undefined) {
+		state.startedAt = Date.now();
+		state.endedAt = undefined;
+	}
+}
+
+function toolTimerText(context: any, isPartial: boolean): string | undefined {
+	const state = context.state;
+	if (state.startedAt !== undefined && isPartial && !state.interval) {
+		state.interval = setInterval(() => context.invalidate?.(), 1000);
+		// 与 background-tasks 的 dock 定时器同款：不吊住 Node 事件循环（测试里 partial
+		// 行不会走到终态，没有 unref 就会让进程一直不退出）。
+		state.interval.unref?.();
+	}
+	if (!isPartial || context.isError) {
+		state.endedAt ??= Date.now();
+		if (state.interval) {
+			clearInterval(state.interval);
+			state.interval = undefined;
+		}
+	}
+	if (!isPartial && context.durationMs !== undefined) return `Took ${formatElapsedDuration(context.durationMs)}`;
+	if (state.startedAt === undefined) return undefined;
+	const endTime = state.endedAt ?? Date.now();
+	return `${isPartial ? "Elapsed" : "Took"} ${formatElapsedDuration(endTime - state.startedAt)}`;
+}
+
+function replaceTabs(text: string): string {
+	return text.replace(/\t/g, "   ");
+}
+
+function stripAnsiText(text: string): string {
+	return text.replace(/\u001b\][^\u0007]*\u0007/g, "").replace(/\u001b\[[0-9;:?]*[a-zA-Z]/g, "");
+}
+
+/** 与内置 `getTextOutput` 同口径：去掉 `Script completed` 文件头、把文本块接起来并 trim。 */
+function resultOutputText(result: any, isPartial: boolean): string {
+	if (isPartial) return "";
+	const content: any[] = Array.isArray(result?.content) ? result.content : [];
+	const [first, ...rest] = content;
+	const hasHeader = first?.type === "text" && typeof first.text === "string" && SCRIPT_HEADER.test(first.text);
+	const blocks = hasHeader ? rest : content;
+	return blocks
+		.filter((block) => block?.type === "text" && typeof block.text === "string")
+		.map((block) => stripAnsiText(block.text).replace(/\r/g, ""))
+		.join("\n")
+		.trim();
+}
 
 /** 只拦截 `registerTool` 的 Proxy：其余 `pi.*` 一律转发给真 API（见文件头）。 */
 function captureCodemodeDefinition(pi: ExtensionAPI): ToolDefinition<any, any, any> {
@@ -142,41 +249,127 @@ export default function (pi: ExtensionAPI) {
 		...base,
 		renderShell: "self",
 		renderCall(args, theme, context) {
-			const state = context.state as { innerCall?: any; innerResult?: any };
-			// 传给内置实现的 lastComponent 必须是**内层**组件（见文件头）
-			const inner =
-				base.renderCall?.(args, theme, { ...context, lastComponent: state.innerCall }) ??
-				({ render: () => [], invalidate() {} } as any);
-			state.innerCall = inner;
+			const state = context.state as {
+				innerCall?: any;
+				resultSeen?: boolean;
+				codePreview?: { code: string; theme: any; lines: string[] };
+			};
+			startToolTimer(context);
+			const dotSlot = stateDotSlot(context.isPartial === true, context.isError === true);
+			const isConnected = (): boolean => state.resultSeen === true;
+
+			// 展开态（ctrl+o）仍委托内置渲染器：完整代码、按宽度折行。
+			if (context.expanded) {
+				// 传给内置实现的 lastComponent 必须是**内层**组件（见文件头）
+				const inner =
+					base.renderCall?.(args, theme, { ...context, lastComponent: state.innerCall }) ??
+					({ render: () => [], invalidate() {} } as any);
+				state.innerCall = inner;
+				return createCachedComponent(
+					(width) => {
+						const rendered = [...inner.render(contentWidth(width))];
+						if (rendered.length > 0) {
+							rendered[0] = `${rendered[0]!.replace(/\s+$/, "")}${statusSuffix(theme, context.isPartial === true)}`;
+						}
+						return withCallGutter(rendered, theme.fg(dotSlot, "•"), theme.fg("dim", "│ "), isConnected());
+					},
+					() => `expanded:${isConnected() ? "connected" : "loose"}:${dotSlot}:${context.isPartial === true}`,
+					() => inner.invalidate?.(),
+				);
+			}
+
+			const title = `${theme.fg("toolTitle", theme.bold("codemode"))}${statusSuffix(theme, context.isPartial === true)}`;
+			const code = typeof args?.code === "string" ? args.code : null;
+			const lines: string[] = [];
+			if (code === null) {
+				lines.push(`${title} ${theme.fg("error", "[invalid arg]")}`);
+			} else {
+				lines.push(title);
+				if (code) {
+					const normalized = replaceTabs(code.replace(/\r/g, "").trimEnd());
+					const cached = state.codePreview;
+					const highlighted =
+						cached?.code === normalized && cached.theme === theme
+							? cached.lines
+							: highlightCode(normalized, "javascript");
+					state.codePreview = { code: normalized, theme, lines: highlighted };
+					lines.push(...highlighted.slice(0, CODE_PREVIEW_LINES));
+					if (highlighted.length > CODE_PREVIEW_LINES) {
+						const hidden = highlighted.length - CODE_PREVIEW_LINES;
+						lines.push(expandHint(theme, hidden, hidden === 1 ? "line" : "lines"));
+					}
+				}
+			}
 			return createCachedComponent(
 				(width) => {
-					// 圆点三态（用户 2026-10-01 定）：执行中白（`text`）/ 成功绿（`toolDiffAdded`，**与 bash
-					// 成功圆点同色**）/ 失败红（`toolDiffRemoved`）。槽位选择在纯逻辑里（`stateDotSlot`）。
-					const dot = theme.fg(stateDotSlot(context.isPartial === true, context.isError === true), "•");
-					const pipe = theme.fg("dim", "│ ");
-					// 「树接上了没有」看 `state.innerResult`：`updateDisplay()` 先跑 renderCall、再跑
-					// renderResult，但两个组件真正 `render()` 是在之后的容器渲染里 —— 那时本帧的
-					// innerResult 已经就位，所以命令侧与结果侧在**同一帧**切到 `│ `（没有半帧的错位，
-					// 也不需要像 bash 那样在 renderResult 里提前置位）。
-					const connected = state.innerResult !== undefined;
-					return withCallGutter(inner.render(contentWidth(width)), dot, pipe, connected);
+					const limit = contentWidth(width);
+					const fitted = lines.map((line) => truncateToWidth(line, limit, ELLIPSIS));
+					return withCallGutter(fitted, theme.fg(dotSlot, "•"), theme.fg("dim", "│ "), isConnected());
 				},
-				// 缓存键必须带上「哪个状态」：圆点的颜色与续行前缀都随状态变，只按宽度缓存会把上一帧
-				// 的颜色 / 形状钉死。
-				() => `${state.innerResult === undefined ? "loose" : "connected"}:${stateDotSlot(context.isPartial === true, context.isError === true)}`,
-				() => inner.invalidate?.(),
+				() => `collapsed:${isConnected() ? "connected" : "loose"}:${dotSlot}:${context.isPartial === true}`,
 			);
 		},
-		renderResult(result, options, theme, context) {
-			const state = context.state as { innerResult?: any };
-			const inner =
-				base.renderResult?.(result, options, theme, { ...context, lastComponent: state.innerResult }) ??
-				({ render: () => [], invalidate() {} } as any);
-			state.innerResult = inner;
+		renderResult(result: any, options: any, theme: any, context: any) {
+			const state = context.state as { innerResult?: any; resultSeen?: boolean };
+			state.resultSeen = true;
+
+			// 展开态（ctrl+o）保持内置完整渲染：全部调用、全部输出、完整耗时。
+			if (options.expanded) {
+				const inner =
+					base.renderResult?.(result, options, theme, { ...context, lastComponent: state.innerResult }) ??
+					({ render: () => [], invalidate() {} } as any);
+				state.innerResult = inner;
+				return createCachedComponent(
+					(width) => shapeResultLines(childrenLines(inner, contentWidth(width)), theme),
+					() => "expanded:result",
+					() => inner.invalidate?.(),
+				);
+			}
+
+			const timerText = toolTimerText(context, options.isPartial === true);
+			const calls: any[] = Array.isArray(result?.details?.calls) ? result.details.calls : [];
 			return createCachedComponent(
-				(width) => shapeResultLines(childrenLines(inner, contentWidth(width)), theme),
-				() => "result",
-				() => inner.invalidate?.(),
+				(width) => {
+					const limit = contentWidth(width);
+					const fit = (line: string): string => truncateToWidth(line, limit, ELLIPSIS);
+					const lines: string[] = [];
+					if (calls.length > 0) {
+						const shown = calls.slice(-CALL_PREVIEW_COUNT);
+						lines.push("");
+						if (shown.length < calls.length) {
+							lines.push(fit(earlierCallsHint(theme, calls.length - shown.length)));
+						}
+						for (const call of shown) lines.push(fit(formatCollapsedCall(call, theme)));
+						const priced = calls.filter((call) => call.cost);
+						if (priced.length > 1) {
+							const total = priced.reduce((sum, call) => sum + (call.cost ?? 0), 0);
+							lines.push(fit(theme.fg("muted", `Model calls: ${formatCost(total)}`)));
+						}
+					}
+					const output = resultOutputText(result, options.isPartial === true);
+					const timerPart = timerText ? theme.fg("muted", `, ${timerText}`) : "";
+					if (!options.isPartial) {
+						lines.push("");
+						if (output) {
+							const count = output.split("\n").length;
+							lines.push(
+								fit(
+									`${theme.fg("muted", `Result: ${count} ${count === 1 ? "line" : "lines"}`)}${timerPart}${theme.fg("muted", ",")} ${theme.fg("dim", expandKeyText())}${theme.fg("muted", " to expand")}`,
+								),
+							);
+						} else {
+							lines.push(fit(`${theme.fg("muted", "No result")}${timerPart}`));
+						}
+						const fullOutputPath = result?.details?.fullOutputPath;
+						if (fullOutputPath) lines.push(fit(theme.fg("muted", `Full output: ${fullOutputPath}`)));
+					}
+					if (timerText && options.isPartial) {
+						lines.push("");
+						lines.push(fit(theme.fg("muted", timerText)));
+					}
+					return shapeResultLines(lines, theme);
+				},
+				() => `collapsed:${options.isPartial === true}:${context.isError === true}`,
 			);
 		},
 	});

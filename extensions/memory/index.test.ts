@@ -268,6 +268,8 @@ test("memory_write 落盘 + 机械重建索引", { skip }, async () => {
 	assert.ok(fs.existsSync(memoryFile), "正文文件必须落盘");
 	const text = fs.readFileSync(memoryFile, "utf-8");
 	assert.match(text, /^---\nname: "gitlab-push-rule"/, "name 写双引号（合法 YAML，CC 也能读）");
+	// 标题括号的时间来自 details.modified（与落盘 frontmatter 同一值）
+	assert.match(text, new RegExp(`modified: ${(result.details as any).modified}`));
 	assert.match(text, /^description: "GitLab 拒绝非白名单邮箱提交"$/m);
 	assert.match(text, /type: project/);
 	assert.match(text, /modified: \d{4}-\d{2}-\d{2}T/);
@@ -577,23 +579,41 @@ const plain = (line: string): string =>
 const hasBg = (line: string): boolean => /\u001b\[(?:4[0-7]|10[0-7]|48[;:])/.test(line);
 
 /** 造一个渲染 context：state 是跨 renderCall/renderResult 共享的同一个对象（与 pi 一致）。 */
-function renderContext(overrides: { isPartial?: boolean; isError?: boolean } = {}) {
+function renderContext(
+	overrides: { isPartial?: boolean; isError?: boolean; args?: unknown } = {},
+) {
 	return {
-		state: {} as { outcome?: string },
+		state: {} as { outcome?: string; titleMeta?: string },
 		isPartial: overrides.isPartial ?? false,
 		isError: overrides.isError ?? false,
+		args: overrides.args,
 	};
 }
 
-/** memory_write 成功那条的真实形状（用户给的那两行，宽 80 下不折行）。 */
+/** memory_write 成功时的调用参数（渲染层从 args 取 description / content）。 */
+const WRITE_ARGS = {
+	name: "checkmark-means-task-finished-not-call-succeeded",
+	description: "对号断言任务跑完了，不是一次调用成功了",
+	type: "feedback",
+	content: "line one\nline two\nline three",
+};
+
+/** memory_write 成功那条的真实形状（单行结果句 + details 带 modified）。 */
 const WRITE_RESULT = {
 	content: [
 		{
 			type: "text",
-			text: 'Updated memory "checkmark-means-task-finished-not-call-succeeded"\n(feedback). Index: 4 memories.',
+			text: 'Updated memory "checkmark-means-task-finished-not-call-succeeded" (feedback). Index: 4 memories.',
 		},
 	],
-	details: { action: "updated", name: "checkmark-means-task-finished-not-call-succeeded", type: "feedback", totalCount: 4 },
+	details: {
+		action: "updated",
+		name: "checkmark-means-task-finished-not-call-succeeded",
+		type: "feedback",
+		modified: "2026-10-28T13:40:21.741Z",
+		totalCount: 4,
+		lints: [],
+	},
 };
 
 const MEMORY_TOOLS = ["memory_write", "memory_read", "memory_forget", "memory_search"];
@@ -617,14 +637,19 @@ test("标题行：成功是绿 • 工具名，顶格、无任何标记（state 
 
 	// 成功：先跑 renderResult 写 state.outcome，再 renderCall 读它（pi 的真实顺序是
 	// callRenderer 先于 resultRenderer，但屏幕绘制在两者之后，所以懒组件读到的是写好的值）。
-	const okCtx = renderContext();
+	const okCtx = renderContext({ args: WRITE_ARGS });
 	definition.renderResult(WRITE_RESULT, { expanded: false }, plainTheme, okCtx);
 	const okTitle = plain(definition.renderCall({}, plainTheme, okCtx).render(80)[0]!);
-	assert.equal(okTitle, "• memory_write", `成功标题（顶格、无标记）：${JSON.stringify(okTitle)}`);
+	assert.equal(
+		okTitle,
+		"• memory_write (feedback · 2026-10-28 13:40:21)",
+		`成功标题（顶格、无标记、type/时间在右侧括号）：${JSON.stringify(okTitle)}`,
+	);
 	assert.ok(!okTitle.includes("✔") && !okTitle.includes("✘"), "工具块不该出现任何标记");
 	// 成功与 pending / declined 的可见文本相同，区分只在圆点颜色：成功走 success（绿）。
 	const okPainted = definition.renderCall({}, paintedTheme, okCtx).render(80)[0]!;
 	assert.match(okPainted, /success\(\u2022\)/, "成功圆点走 success 槽（绿）");
+	assert.match(okPainted, /muted\( \(feedback · 2026-10-28 13:40:21\)\)/, "括号元信息走 muted 槽");
 });
 
 test("标题行：没办成（rejected / not_found）是灰点、真错误是红点，都无标记", { skip }, async () => {
@@ -665,22 +690,81 @@ test("标题行：执行中（结果未到）是灰 • 工具名", { skip }, as
 test("正文：结果全文折行挂树，除末行外 │、末行 └，正文对齐第 5 列（工具名首字母 m 正下方）", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
-	const definition = h.extension.tools.get("memory_write")!.definition as any;
-	const lines = definition.renderResult(WRITE_RESULT, { expanded: false }, plainTheme, renderContext()).render(80).map(plain);
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const result = {
+		content: [{ type: "text", text: "- one (user) — first\n- two (user) — second" }],
+		details: { action: "list", count: 2 },
+	};
+	const lines = definition.renderResult(result, { expanded: false }, plainTheme, renderContext()).render(80).map(plain);
 
 	assert.equal(lines.length, 2, `两行正文（宽 80 不折行）：${JSON.stringify(lines)}`);
 	assert.ok(lines[0]!.startsWith("  │ "), `首行挂 │（2 列缩进）：${JSON.stringify(lines[0])}`);
 	assert.ok(lines[1]!.startsWith("  └ "), `末行挂 └：${JSON.stringify(lines[1])}`);
 	assert.equal(lines.filter((line: string) => line.includes("└")).length, 1, "└ 只能出现一次");
-	// 树符在列 2（`memory_write` 首字母 m 正下方），正文从列 4 起
+	// 树符在列 2（`memory_read` 首字母 m 正下方），正文从列 4 起
 	assert.equal(lines[0]!.indexOf("│"), 2, `│ 在列 2：${JSON.stringify(lines[0])}`);
-	assert.equal(lines[0]!.indexOf("Updated memory"), 4, `正文列：${JSON.stringify(lines[0])}`);
-	assert.equal(lines[1]!.indexOf("(feedback)"), 4, `末行正文列：${JSON.stringify(lines[1])}`);
+	assert.equal(lines[0]!.indexOf("- one"), 4, `正文列：${JSON.stringify(lines[0])}`);
+	assert.equal(lines[1]!.indexOf("- two"), 4, `末行正文列：${JSON.stringify(lines[1])}`);
 
-	// 结构符走 dim 槽（用户 2026-10-25 从 muted 改的）、正文走 text 槽，且各自成一段 SGR
-	// （不让正文色透到结构符上）
-	const painted = definition.renderResult(WRITE_RESULT, { expanded: false }, paintedTheme, renderContext()).render(80);
-	assert.match(painted[0]!, /^ {2}dim\(│ \)text\(/, `结构符 dim、正文 text：${JSON.stringify(painted[0])}`);
+	// 结构符走 dim 槽（用户 2026-10-25 从 muted 改的）、字段分段走 syntaxKeyword / muted / text
+	// 且各自成一段 SGR（不让字段色透到结构符或描述上）
+	const painted = definition.renderResult(result, { expanded: false }, paintedTheme, renderContext()).render(80);
+	assert.equal(
+		painted[0],
+		"  dim(│ )syntaxKeyword(- one)muted( (user))text( — first)",
+		`结构符 dim + 名字 syntaxKeyword + 括号 muted + 描述 text：${JSON.stringify(painted[0])}`,
+	);
+	assert.equal(
+		painted[1],
+		"  dim(└ )syntaxKeyword(- two)muted( (user))text( — second)",
+		`末行同理：${JSON.stringify(painted[1])}`,
+	);
+});
+
+test("正文：memory_read 列表行的名字与括号元信息着色、描述仍 text", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const result = {
+		content: [
+			{ type: "text", text: "- alilang-interception-detectable-by-tls-issuer (project, 2026-10-21) — desc\n- one (feedback) — second" },
+		],
+		details: { action: "list", count: 2 },
+	};
+	const plainLines = definition.renderResult(result, { expanded: false }, plainTheme, renderContext()).render(200).map(plain);
+	assert.deepEqual(plainLines, [
+		"  │ - alilang-interception-detectable-by-tls-issuer (project, 2026-10-21) — desc",
+		"  └ - one (feedback) — second",
+	], "上色不改变可见文本");
+	const painted = definition.renderResult(result, { expanded: false }, paintedTheme, renderContext()).render(200);
+	assert.equal(
+		painted[0],
+		"  dim(│ )syntaxKeyword(- alilang-interception-detectable-by-tls-issuer)muted( (project, 2026-10-21))text( — desc)",
+		`名字 syntaxKeyword、括号元信息 muted：${JSON.stringify(painted[0])}`,
+	);
+	assert.equal(
+		painted[1],
+		"  dim(└ )syntaxKeyword(- one)muted( (feedback))text( — second)",
+		`第二行同理：${JSON.stringify(painted[1])}`,
+	);
+});
+
+test("正文：memory_search 命中标题行的 `## 名字 (类型)` 着色、描述与摘要仍 text", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const definition = h.extension.tools.get("memory_search")!.definition as any;
+	const result = {
+		content: [{ type: "text", text: "## hit-1 (user)\ndescription 1\nsnippet 1" }],
+		details: { action: "search", count: 1 },
+	};
+	const painted = definition.renderResult(result, { expanded: false }, paintedTheme, renderContext()).render(200);
+	assert.equal(
+		painted[0],
+		"  dim(│ )syntaxKeyword(## hit-1)muted( (user))",
+		`命中标题行：${JSON.stringify(painted[0])}`,
+	);
+	assert.equal(painted[1], "  dim(│ )text(description 1)", `描述仍 text：${JSON.stringify(painted[1])}`);
+	assert.equal(painted[2], "  dim(└ )text(snippet 1)", `摘要仍 text：${JSON.stringify(painted[2])}`);
 });
 
 test("正文：长行折行后 └ 仍只在最后一个视觉行（碎片也算独立行）", { skip }, async () => {
@@ -718,7 +802,7 @@ test("预览截断：超过 10 行只画 10 行 + 提示行，展开态（ctrl+o
 	assert.ok(!expandedLines.some((line: string) => line.includes("to expand")), "展开态不出提示行");
 });
 
-test("预览截断：读一条记忆时折叠态只到 description、正文整段收起，展开态（ctrl+o）全画", { skip }, async () => {
+test("预览截断：读一条记忆时折叠态 name + 单行 description、正文整段收起，展开态（ctrl+o）全画", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
 	const definition = h.extension.tools.get("memory_read")!.definition as any;
@@ -734,38 +818,160 @@ test("预览截断：读一条记忆时折叠态只到 description、正文整�
 		details: { action: "read", name: "one", type: "project" },
 	};
 
-	const collapsed = definition.renderResult(result, { expanded: false }, plainTheme, renderContext()).render(80).map(plain);
-	// 头 4 行 + 提示行；提示行说的是**全部**被收起的行数（空行 + 正文 6 行 = 7 行里的 3 行？不：
-	// 空行与正文都算被裁的视觉行 —— 共 1 + 6 = 7 行被收起）
-	assert.equal(collapsed.length, 5, `4 行元信息 + 1 行提示：${JSON.stringify(collapsed)}`);
+	const collapsedCtx = renderContext();
+	const collapsed = definition
+		.renderResult(result, { expanded: false }, plainTheme, collapsedCtx)
+		.render(80)
+		.map(plain);
+	// type / modified 挪到标题括号；正文只留 name + description，空行 + 6 行正文共 7 行收起
+	assert.equal(collapsed.length, 3, `2 行头 + 1 行提示：${JSON.stringify(collapsed)}`);
 	assert.ok(collapsed[0]!.includes("name: one"), `首行是 name：${JSON.stringify(collapsed[0])}`);
-	assert.ok(collapsed[3]!.includes("description: 一句话说明"), `第 4 行是 description：${JSON.stringify(collapsed[3])}`);
+	assert.ok(collapsed[1]!.includes("description: 一句话说明"), `第 2 行是 description：${JSON.stringify(collapsed[1])}`);
+	assert.ok(!collapsed.join("\n").includes("type:"), "type 不再占正文行");
+	assert.ok(!collapsed.join("\n").includes("modified:"), "modified 不再占正文行");
 	assert.ok(!collapsed.join("\n").includes("body line"), "折叠态不该画任何正文");
-	assert.match(collapsed[4]!, /7 more lines, ctrl\+o to expand/, `提示行：${JSON.stringify(collapsed[4])}`);
-	assert.ok(collapsed[4]!.includes("└"), "提示行是树的末行，挂 └");
-	assert.ok(collapsed.slice(0, 4).every((line: string) => line.includes("│")), `提示行之前都挂 │：${JSON.stringify(collapsed)}`);
+	assert.match(collapsed[2]!, /7 more lines, ctrl\+o to expand/, `提示行：${JSON.stringify(collapsed[2])}`);
+	assert.ok(collapsed[2]!.includes("└"), "提示行是树的末行，挂 └");
+	assert.ok(collapsed.slice(0, 2).every((line: string) => line.includes("│")), `提示行之前都挂 │：${JSON.stringify(collapsed)}`);
+	assert.equal(
+		plain(definition.renderCall({}, plainTheme, collapsedCtx).render(80)[0]!),
+		"• memory_read (project · 2026-10-17 06:37:32)",
+		"标题右侧括号带 type · 时间",
+	);
 
 	const expanded = definition.renderResult(result, { expanded: true }, plainTheme, renderContext()).render(80).map(plain);
-	assert.equal(expanded.length, 11, `展开态 4 行头 + 空行 + 6 行正文：${JSON.stringify(expanded)}`);
+	// 展开态：name + description + 空行 + 6 行正文（type / modified 只在标题里）
+	assert.equal(expanded.length, 9, `展开态 2 行头 + 空行 + 6 行正文：${JSON.stringify(expanded)}`);
 	assert.ok(expanded.join("\n").includes("body line 6"), "展开态含正文最后一行");
 	assert.ok(!expanded.some((line: string) => line.includes("to expand")), "展开态不出提示行");
 });
 
-test("预览截断：memory_search 的多条命中块仍按 10 行平铺（不按空行切头）", { skip }, async () => {
+test("折叠态 description 单行截断：超宽补 …，不折成多行；展开态显示完整", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const longDescription = "用户两次纠正「同步到 pi」的方向与范围：repo→install，但只清 rewind 丢弃的实验残留；覆盖前必须用 git 核对";
+	const result = {
+		content: [
+			{
+				type: "text",
+				text: `name: one\ntype: feedback\nmodified: 2026-10-28T13:40:21.741Z\ndescription: ${longDescription}\n\nbody`,
+			},
+		],
+		details: { action: "read", name: "one", type: "feedback" },
+	};
+
+	const collapsed = definition.renderResult(result, { expanded: false }, plainTheme, renderContext()).render(50).map(plain);
+	// 宽 50：正文宽 46；description 行必须正好一行，行尾 …
+	assert.equal(collapsed.length, 3, `2 行头 + 提示：${JSON.stringify(collapsed)}`);
+	assert.ok(collapsed[1]!.includes("description:"), `第二行是 description：${JSON.stringify(collapsed[1])}`);
+	assert.ok(collapsed[1]!.endsWith("…"), `超宽以 … 收尾：${JSON.stringify(collapsed[1])}`);
+	assert.ok(!collapsed[1]!.includes("git 核对"), "截断掉的部分不该出现");
+
+	const expanded = definition.renderResult(result, { expanded: true }, plainTheme, renderContext()).render(50).map(plain);
+	assert.ok(expanded.join("\n").includes("git 核对"), `展开态含完整 description：${JSON.stringify(expanded)}`);
+	assert.ok(!expanded.some((line: string) => line.includes("to expand")), "展开态不出提示行");
+});
+
+test("memory_write 简化形态：标题带 type/时间，正文 name + 单行 description，content 收起、lints 仍可见", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const definition = h.extension.tools.get("memory_write")!.definition as any;
+	const lintText = "Error: Memory file is over 4.0KB.";
+	const result = {
+		content: [
+			{
+				type: "text",
+				text: `Updated memory "${WRITE_ARGS.name}" (feedback). Index: 4 memories.\n\n${lintText}`,
+			},
+		],
+		details: { ...WRITE_RESULT.details, lints: [{ kind: "file-size", over: true, text: lintText }] },
+	};
+
+	const ctx = renderContext({ args: WRITE_ARGS });
+	const collapsed = definition.renderResult(result, { expanded: false }, plainTheme, ctx).render(80).map(plain);
+	assert.equal(collapsed[0], `  │ name: ${WRITE_ARGS.name}`, `首行 name：${JSON.stringify(collapsed)}`);
+	assert.equal(collapsed[1], `  │ description: ${WRITE_ARGS.description}`, `第二行 description：${JSON.stringify(collapsed)}`);
+	assert.ok(collapsed[2]!.includes(lintText), `lint 折叠态仍可见：${JSON.stringify(collapsed[2])}`);
+	assert.match(collapsed[3]!, /6 more lines, ctrl\+o to expand/, `状态句 2（宽 80 折两行）+ 空行 1 + content 3 = 6 行收起：${JSON.stringify(collapsed)}`);
+	assert.ok(collapsed[3]!.includes("└"), "提示行是树的末行");
+	assert.ok(!collapsed.join("\n").includes("line one"), "折叠态不画 content");
+	assert.equal(
+		plain(definition.renderCall({}, plainTheme, ctx).render(80)[0]!),
+		"• memory_write (feedback · 2026-10-28 13:40:21)",
+	);
+
+	const expanded = definition.renderResult(result, { expanded: true }, plainTheme, renderContext({ args: WRITE_ARGS })).render(80).map(plain);
+	const joined = expanded.join("\n");
+	assert.ok(joined.includes(WRITE_ARGS.description), "展开态含完整 description");
+	assert.ok(joined.includes("Index: 4 memories."), "展开态含结果状态句");
+	assert.ok(joined.includes(lintText), "展开态含 lint");
+	assert.ok(joined.includes("line three"), "展开态含 content 全文");
+	assert.ok(!expanded.some((line: string) => line.includes("to expand")), "展开态不出提示行");
+});
+
+test("预览截断：memory_search 折叠态只留 3 行，其余折叠（展开态全画）", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
 	const definition = h.extension.tools.get("memory_search")!.definition as any;
-	// 命中块 = `## name (type)` / description / snippet，块之间空行 —— 按空行切头会把后面的命中整片藏起来
+	// 命中块 = `## name (type)` / description / snippet，块之间空行
 	const hits = Array.from({ length: 4 }, (_unused, index) => `## hit-${index + 1} (user)\ndescription ${index + 1}\nsnippet ${index + 1}`).join("\n\n");
 	const result = { content: [{ type: "text", text: hits }], details: { action: "search", count: 4 } };
 	const collapsed = definition.renderResult(result, { expanded: false }, plainTheme, renderContext()).render(80).map(plain);
-	// 15 个源行 → 老的平铺口径：10 行 + 1 行提示（而不是在第一个空行处就剩下 3 行）
-	assert.equal(collapsed.length, 11, `10 行命中内容 + 提示行：${JSON.stringify(collapsed)}`);
-	assert.ok(collapsed.join("\n").includes("hit-3"), `第三个命中块应出现：${JSON.stringify(collapsed)}`);
-	assert.match(collapsed[10]!, /5 more lines, ctrl\+o to expand/, `提示行：${JSON.stringify(collapsed[10])}`);
+	// 15 个源行 → 只留前 3 行 + 1 行提示
+	assert.equal(collapsed.length, 4, `3 行命中内容 + 提示行：${JSON.stringify(collapsed)}`);
+	assert.ok(collapsed.join("\n").includes("hit-1"), `第一个命中块应出现：${JSON.stringify(collapsed)}`);
+	assert.ok(!collapsed.join("\n").includes("hit-2"), `其余命中块收起：${JSON.stringify(collapsed)}`);
+	assert.match(collapsed[3]!, /12 more lines, ctrl\+o to expand/, `提示行：${JSON.stringify(collapsed[3])}`);
+
+	const expanded = definition.renderResult(result, { expanded: true }, plainTheme, renderContext()).render(80).map(plain);
+	assert.equal(expanded.length, 15, `展开态全画：${JSON.stringify(expanded)}`);
+	assert.ok(expanded.join("\n").includes("hit-4"), "展开态含最后一个命中块");
+	assert.ok(!expanded.some((line: string) => line.includes("to expand")), "展开态不出提示行");
 });
 
-test("正文：读一条记忆时四个字段名走 syntaxKeyword、值与正文仍走 text", { skip }, async () => {
+test("memory_write 经 pi 真组件渲染：args 的 description 进正文、content 折叠", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as {
+		initTheme: (name?: string) => void;
+		ToolExecutionComponent: new (
+			toolName: string,
+			toolCallId: string,
+			args: unknown,
+			options: unknown,
+			toolDefinition: unknown,
+			ui: { requestRender(): void },
+			cwd: string,
+		) => {
+			setArgsComplete?: () => void;
+			markExecutionStarted: () => void;
+			updateResult: (result: unknown, isPartial?: boolean) => void;
+			render: (width: number) => string[];
+		};
+	};
+	pi.initTheme("dark");
+	const definition = h.extension.tools.get("memory_write")!.definition;
+	const component = new pi.ToolExecutionComponent(
+		"memory_write",
+		"call-1",
+		WRITE_ARGS,
+		{},
+		definition,
+		{ requestRender() {} },
+		h.projectDir,
+	);
+	component.setArgsComplete?.();
+	component.markExecutionStarted();
+	component.updateResult(WRITE_RESULT, false);
+	const visible = component.render(80).map(plain).filter((line) => line.trim() !== "");
+	assert.equal(visible[0], "• memory_write (feedback · 2026-10-28 13:40:21)");
+	assert.ok(visible.join("\n").includes(`name: ${WRITE_ARGS.name}`), `正文含 name：${JSON.stringify(visible)}`);
+	assert.ok(visible.join("\n").includes(`description: ${WRITE_ARGS.description}`), `正文含 args 的 description：${JSON.stringify(visible)}`);
+	assert.ok(!visible.join("\n").includes("line one"), `折叠态不画 content：${JSON.stringify(visible)}`);
+});
+
+test("正文：读一条记忆时 name/description 字段名走 syntaxKeyword、值与正文仍走 text", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
 	const definition = h.extension.tools.get("memory_read")!.definition as any;
@@ -778,22 +984,23 @@ test("正文：读一条记忆时四个字段名走 syntaxKeyword、值与正文
 		],
 		details: { action: "read", name: "one", type: "project" },
 	};
-	const painted = definition.renderResult(result, { expanded: true }, paintedTheme, renderContext()).render(80);
+	const ctx = renderContext();
+	const painted = definition.renderResult(result, { expanded: true }, paintedTheme, ctx).render(80);
 
 	// 字段名一段 syntaxKeyword、值一段 text（两段各自成 SGR，不让值色透到字段名上）
 	assert.ok(
 		painted[0]!.includes("syntaxKeyword(name:)text( one)"),
 		`name 字段名走 syntaxKeyword：${JSON.stringify(painted[0])}`,
 	);
-	assert.ok(painted[1]!.includes("syntaxKeyword(type:)text( project)"), `type：${JSON.stringify(painted[1])}`);
 	assert.ok(
-		painted[2]!.includes("syntaxKeyword(modified:)text( 2026-10-17T06:37:32.756Z)"),
-		`modified：${JSON.stringify(painted[2])}`,
+		painted[1]!.includes("syntaxKeyword(description:)text( 一句话说明)"),
+		`description：${JSON.stringify(painted[1])}`,
 	);
-	assert.ok(
-		painted[3]!.includes("syntaxKeyword(description:)text( 一句话说明)"),
-		`description：${JSON.stringify(painted[3])}`,
-	);
+	assert.ok(!painted.join("\n").includes("syntaxKeyword(type:)"), "type 不再在正文头着色");
+	assert.ok(!painted.join("\n").includes("syntaxKeyword(modified:)"), "modified 不再在正文头着色");
+	// 标题右侧括号走 muted 槽
+	const title = definition.renderCall({}, paintedTheme, ctx).render(80)[0]!;
+	assert.ok(title.includes("muted( (project · 2026-10-17 06:37:32))"), `标题元信息：${JSON.stringify(title)}`);
 
 	// 正文不受影响：仍是纯 text（无 syntaxKeyword 段）
 	const bodyLine = painted.find((line: string) => line.includes("body text"))!;
@@ -845,7 +1052,11 @@ test("整块无底色、无上下边界空行：经 pi 真实组件渲染后不�
 			assert.notEqual(raw[raw.length - 1]!.trim(), "", `${name} ${label}：最后一行不是空行（无下边界空行）`);
 
 			const visible = raw.map(plain).filter((line) => line.trim() !== "");
-			assert.equal(visible[0], `• ${name}`, `${name} ${label}：标题行顶格（圆点前无空格、无标记）：${JSON.stringify(visible[0])}`);
+			assert.ok(
+				visible[0]!.startsWith(`• ${name}`),
+				`${name} ${label}：标题行顶格（圆点前无空格、无标记）：${JSON.stringify(visible[0])}`,
+			);
+			assert.ok(!visible[0]!.includes("✔") && !visible[0]!.includes("✘"), `${name} ${label}：无标记`);
 			assert.equal(visible[0]!.indexOf(name), 2, `${name} ${label}：工具名首字母在列 2：${JSON.stringify(visible[0])}`);
 			// 树符与标题对齐：`│` / `└` 在列 2，正好是工具名首字母的正下方
 			for (const line of visible.slice(1)) {

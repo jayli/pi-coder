@@ -175,9 +175,9 @@ function replay(content: unknown[]): void {
 	registry!.markMessageReady({ role: "assistant", content });
 }
 
-/** 只重放消息（模拟 `message_update` 那一刻：已登记，但命令还没吐完）。 */
+/** 只重放消息（模拟 `message_update` 那一刻：参数还在流，尚未到齐）。 */
 function replayStreaming(content: unknown[]): void {
-	registry!.replayMessage({ role: "assistant", content });
+	registry!.replayMessage({ role: "assistant", content }, true);
 }
 
 function reset(): void {
@@ -189,6 +189,8 @@ function reset(): void {
 
 const BASH = (command: string) => ({ command });
 const READ = (p: string) => ({ path: p });
+/** 组头：N 个成员且都还在跑（测试里没调 setMemberStatus 时的默认态）。 */
+const header = (n: number) => `• Explored (${n} action${n === 1 ? "" : "s"} • ${n} running)`;
 
 /**
  * 流式帧渲染：模拟 pi 在参数**还没到齐**时的真实调用序列。
@@ -234,7 +236,7 @@ test("流式：参数未吐完不进树，吐完那一刻直接出折叠行（�
 	after.setArgsComplete?.();
 	const lines = after.render(100).map(plain);
 	if (lines[0] === "") lines.shift();
-	assert.deepEqual(lines, ["• Explored", '  └ Search "authorization" in proxy/proxy-core']);
+	assert.deepEqual(lines, [header(1), '  └ Search "authorization" in proxy/proxy-core']);
 });
 
 test("流式：被中断（args 永远不齐）的块不得永久隐身 —— 仍要能看到报错", { skip }, () => {
@@ -289,7 +291,7 @@ test("流式：原生 find / ls / read 同样不先出原生帧", { skip }, () =
 		c.setArgsComplete?.();
 		const lines = c.render(100).map(plain);
 		if (lines[0] === "") lines.shift();
-		assert.deepEqual(lines, ["• Explored", ...expected], `${name} 吐完后应直接出折叠行`);
+		assert.deepEqual(lines, [header(1), ...expected], `${name} 吐完后应直接出折叠行`);
 	}
 });
 
@@ -329,6 +331,30 @@ test("流式：异常路径不许让块永久隐身（漏了 message_end / 中�
 	assert.ok(renderOne().length > 0, "③ 吐完后即执行中，应当已可见");
 });
 
+test("历史重建（/reload）：没调 setArgsComplete、只 updateResult 的块也要折叠", { skip }, () => {
+	// pi 的 `renderSessionItems` 重建历史（/reload、/resume、/fork、压缩后重建）时走的是
+	// `new ToolExecutionComponent(...)` → `updateResult(message)`，**从不调 `setArgsComplete()`**
+	// —— 历史块的 argsComplete 恒为 false，唯一的终态信号是 updateResult 把 isPartial 置 false。
+	// 2026-12-14 前只按 argsComplete 判「参数还在流」（isArgsStreaming 之前是
+	// `context.argsComplete !== true`），于是 /reload 之后整个历史的只读块都被当成半截参数
+	// （ambiguous）→ 不入组，全部散成原生 `• Read …` / `• Run …`（用户报的「reload 后…展开」）。
+	reset();
+	const content = [
+		{ type: "toolCall", id: "h1", name: "read", arguments: READ("clients/pi/extensions/memory/lint.ts") },
+		{ type: "toolCall", id: "h2", name: "bash", arguments: BASH('grep -rn "details" a.ts | head -20') },
+	];
+	registry!.replayMessage({ role: "assistant", content });
+	const r1 = new pi!.ToolExecutionComponent("read", "h1", content[0]!.arguments, {}, definitionOf("read"), { requestRender() {} }, CWD);
+	// 构造帧（isPartial=true & argsComplete=false）：当流式帧遮住，不冒原生帧
+	assert.deepEqual(r1.render(100).map(plain).filter((l: string) => l !== ""), [], "构造帧应隐身");
+	// 历史重建：不调 setArgsComplete，直接 updateResult(message)（isPartial 默认 false）
+	r1.updateResult({ content: [{ type: "text", text: "file content" }], isError: false });
+	const r2 = new pi!.ToolExecutionComponent("bash", "h2", content[1]!.arguments, {}, definitionOf("bash"), { requestRender() {} }, CWD);
+	r2.updateResult({ content: [{ type: "text", text: "a.ts:1:details" }], isError: false });
+	const l1 = r1.render(100).map(plain).filter((l: string) => l !== "");
+	assert.deepEqual(l1, [header(2), "  └ Read …/extensions/memory/lint.ts", '    Search "details" in a.ts']);
+});
+
 test("形态：Search 与原生 Read 合在同一块（用户 2026-10-06 第二轮定）", { skip }, () => {
 	reset();
 	const content = [
@@ -341,7 +367,7 @@ test("形态：Search 与原生 Read 合在同一块（用户 2026-10-06 第二�
 
 	// 三条合为一棵：Search 一行，两个连续原生 read 合并成下一行（不再分两块）
 	assert.deepEqual(renderBlock("bash", "g1", content[1]!.arguments), [
-		"• Explored",
+		header(3),
 		'  └ Search "bashOutput" in clients/pi',
 		"    Read …/jaylli/ttt/CLAUDE.md, …/jaylli/ttt/package.json",
 	]);
@@ -360,7 +386,7 @@ test("形态：Search/List/Git 同族各占一行，连续 read 合并成一行"
 	replay(content);
 	// 非 read 三件（bash search / 原生 ls / 原生 grep）同族，共一棵树、各占一行
 	assert.deepEqual(renderBlock("bash", "m1", content[0]!.arguments), [
-		"• Explored",
+		header(3),
 		'  └ Search "x" in .',
 		"    List clients/pi/extensions",
 		'    Search "Explored" in clients/pi',
@@ -374,9 +400,9 @@ test("断组：thinking 插在中间 → 两个独立 Explored 块", { skip }, (
 		{ type: "thinking", text: "hmm" },
 		{ type: "toolCall", id: "k2", name: "bash", arguments: BASH("grep -n b f2.ts") },
 	]);
-	assert.deepEqual(renderBlock("bash", "k1", BASH("grep -n a f1.ts")), ["• Explored", '  └ Search "a" in f1.ts']);
+	assert.deepEqual(renderBlock("bash", "k1", BASH("grep -n a f1.ts")), [header(1), '  └ Search "a" in f1.ts']);
 	// k2 自己成了新组的组长 —— 两个块，各自一棵树
-	assert.deepEqual(renderBlock("bash", "k2", BASH("grep -n b f2.ts")), ["• Explored", '  └ Search "b" in f2.ts']);
+	assert.deepEqual(renderBlock("bash", "k2", BASH("grep -n b f2.ts")), [header(1), '  └ Search "b" in f2.ts']);
 });
 
 test("断组：空 thinking 块不算 Think（deepseek-flash 每轮都带一个空 thinking 块）", { skip }, () => {
@@ -392,7 +418,7 @@ test("断组：空 thinking 块不算 Think（deepseek-flash 每轮都带一个�
 	]);
 	assert.equal(registry!.groupOf("e2")?.leaderId, "e1", "空 thinking 不得断组");
 	assert.deepEqual(renderBlock("bash", "e1", BASH("grep -n a f1.ts")), [
-		"• Explored",
+		header(2),
 		'  └ Search "a" in f1.ts',
 		'    Search "b" in f2.ts',
 	]);
@@ -430,8 +456,8 @@ test("断组：旁白（非空 text）插在中间同样拆开", { skip }, () =>
 		{ type: "text", text: "先看一下 A，再去看 B。" },
 		{ type: "toolCall", id: "n2", name: "bash", arguments: BASH("grep -n b f2.ts") },
 	]);
-	assert.equal(renderBlock("bash", "n1", BASH("grep -n a f1.ts"))[0], "• Explored");
-	assert.equal(renderBlock("bash", "n2", BASH("grep -n b f2.ts"))[0], "• Explored");
+	assert.equal(renderBlock("bash", "n1", BASH("grep -n a f1.ts"))[0], header(1));
+	assert.equal(renderBlock("bash", "n2", BASH("grep -n b f2.ts"))[0], header(1));
 	// 空 text 不断组（流式里会先来一个空 text 块）
 	reset();
 	replay([
@@ -440,14 +466,14 @@ test("断组：旁白（非空 text）插在中间同样拆开", { skip }, () =>
 		{ type: "toolCall", id: "p2", name: "bash", arguments: BASH("grep -n b f2.ts") },
 	]);
 	assert.deepEqual(renderBlock("bash", "p1", BASH("grep -n a f1.ts")), [
-		"• Explored",
+		header(2),
 		'  └ Search "a" in f1.ts',
 		'    Search "b" in f2.ts',
 	]);
 	assert.equal(renderBlock("bash", "p2", BASH("grep -n b f2.ts")).length, 0, "p2 是同组成员，应隐身");
 });
 
-test("断组：不可折叠的 bash（跑测试）打断分组，且自己原样渲染", { skip }, () => {
+test("交替：不可折叠的 bash 不打断 Explored，两侧只读动作并进同一组", { skip }, () => {
 	reset();
 	const testCmd = "node --test index.test.ts 2>&1 | grep -E '^ℹ (tests|pass|fail)' | head -70";
 	replay([
@@ -455,14 +481,19 @@ test("断组：不可折叠的 bash（跑测试）打断分组，且自己原样
 		{ type: "toolCall", id: "q2", name: "bash", arguments: BASH(testCmd) },
 		{ type: "toolCall", id: "q3", name: "bash", arguments: BASH("grep -n c f3.ts") },
 	]);
-	assert.equal(renderBlock("bash", "q1", BASH("grep -n a f1.ts"))[0], "• Explored");
+	// q1 与 q3 都是只读动作 → 同一 Explored 组（中间隔着非只读 bash 不打断）
+	assert.deepEqual(renderBlock("bash", "q1", BASH("grep -n a f1.ts")), [
+		header(2),
+		'  └ Search "a" in f1.ts',
+		'    Search "c" in f3.ts',
+	]);
 	// q2 不折叠 —— 它自己渲染成原来的 bash 块（有 `Run ` 前缀，不是 Explored）
 	const q2 = renderBlock("bash", "q2", BASH(testCmd));
 	assert.ok(q2.length > 0, "跑测试的块必须可见");
 	assert.ok(q2.some((l) => l.includes("Run ")), "应走原有 bash 渲染");
 	assert.ok(!q2.some((l) => l.includes("Explored")), "不该被折进 Explored");
-	// q3 因 q2 断组而另开一组
-	assert.equal(renderBlock("bash", "q3", BASH("grep -n c f3.ts"))[0], "• Explored");
+	// q3 已并进 q1 的组 → 成员块投 0 行
+	assert.equal(renderBlock("bash", "q3", BASH("grep -n c f3.ts")).length, 0, "q3 应并进 q1 的 Explored 组");
 });
 
 test("断组：用户消息断组", { skip }, () => {
@@ -470,8 +501,8 @@ test("断组：用户消息断组", { skip }, () => {
 	replay([{ type: "toolCall", id: "u1", name: "bash", arguments: BASH("grep -n a f1.ts") }]);
 	registry!.noteUserMessage();
 	replay([{ type: "toolCall", id: "u2", name: "bash", arguments: BASH("grep -n b f2.ts") }]);
-	assert.deepEqual(renderBlock("bash", "u1", BASH("grep -n a f1.ts")), ["• Explored", '  └ Search "a" in f1.ts']);
-	assert.deepEqual(renderBlock("bash", "u2", BASH("grep -n b f2.ts")), ["• Explored", '  └ Search "b" in f2.ts']);
+	assert.deepEqual(renderBlock("bash", "u1", BASH("grep -n a f1.ts")), [header(1), '  └ Search "a" in f1.ts']);
+	assert.deepEqual(renderBlock("bash", "u2", BASH("grep -n b f2.ts")), [header(1), '  └ Search "b" in f2.ts']);
 });
 
 test("增长：成员依次到达，组长的树跟着长（不需要重新登记）", { skip }, () => {
@@ -479,12 +510,12 @@ test("增长：成员依次到达，组长的树跟着长（不需要重新登�
 	// 用**同族**的两个 bash（原生 read 会另开一组，见 `familyOf`）
 	const content: any[] = [{ type: "toolCall", id: "r1", name: "bash", arguments: BASH("grep -n a f1.ts") }];
 	replay(content);
-	assert.deepEqual(renderBlock("bash", "r1", content[0].arguments), ["• Explored", '  └ Search "a" in f1.ts']);
+	assert.deepEqual(renderBlock("bash", "r1", content[0].arguments), [header(1), '  └ Search "a" in f1.ts']);
 	// 流式追加第二个成员（`message_update` 反复触发，registry 按内容指纹去重）
 	content.push({ type: "toolCall", id: "r2", name: "bash", arguments: BASH("ls -la /tmp") });
 	replay(content);
 	assert.deepEqual(renderBlock("bash", "r1", content[0].arguments), [
-		"• Explored",
+		header(2),
 		'  └ Search "a" in f1.ts',
 		"    List /tmp",
 	]);
@@ -492,7 +523,7 @@ test("增长：成员依次到达，组长的树跟着长（不需要重新登�
 	content.push({ type: "toolCall", id: "r3", name: "read", arguments: READ("/tmp/a/b/c.ts") });
 	replay(content);
 	assert.deepEqual(renderBlock("bash", "r1", content[0].arguments), [
-		"• Explored",
+		header(3),
 		'  └ Search "a" in f1.ts',
 		"    List /tmp",
 		"    Read …/a/b/c.ts",
@@ -598,7 +629,7 @@ test("回归：参数未到齐时不得断组（曾拆出三个相邻 Explored�
 	const lines = renderBlock("bash", "B1", b1.arguments);
 	assert.equal(lines.filter((l) => l.startsWith("• Explored")).length, 1);
 	assert.deepEqual(lines, [
-		"• Explored",
+		header(3),
 		"  └ Git status",
 		"    List sessions/",
 		'    Search "version" in CHANGELOG.md',
@@ -640,9 +671,9 @@ test("回归：读 SKILL.md 既不断组也不入组，但要打断前后两个�
 		{ type: "toolCall", id: "Z3", name: "bash", arguments: BASH("grep -n c f3.ts") },
 	]);
 	assert.equal(registry!.groupOf("Z2"), undefined, "SKILL.md 不得入组");
-	assert.deepEqual(renderBlock("bash", "Z1", BASH("grep -n a f1.ts")), ["• Explored", '  └ Search "a" in f1.ts']);
+	assert.deepEqual(renderBlock("bash", "Z1", BASH("grep -n a f1.ts")), [header(1), '  └ Search "a" in f1.ts']);
 	// Z3 在 SKILL.md **之后** → 必须另开一组（说明 Z2 真的断组了，而不是被跳过）
-	assert.deepEqual(renderBlock("bash", "Z3", BASH("grep -n c f3.ts")), ["• Explored", '  └ Search "c" in f3.ts']);
+	assert.deepEqual(renderBlock("bash", "Z3", BASH("grep -n c f3.ts")), [header(1), '  └ Search "c" in f3.ts']);
 });
 
 test("标记：原生 read 的 `Read` 加粗，bash 转义的 Read 不加粗（只加粗动词，路径不加粗）", { skip }, () => {
@@ -692,7 +723,7 @@ test("标记：原生 grep / find / ls 的动词加粗，bash 转义的 Search /
 	replay(NATIVE);
 	const nativeLines = renderBlockRaw("grep", "g1", NATIVE[0]!.arguments);
 	assert.deepEqual(nativeLines.map(plain), [
-		"• Explored",
+		header(3),
 		'  └ Search "a" in f1.ts',
 		"    Find *.ts in src",
 		"    List src",
@@ -883,7 +914,7 @@ test("合并：跨 assistant 消息的连续探查合为一块（用户 2026-10-
 	assert.equal(registry!.groupOf("m2")?.leaderId, "m1", "跨消息不得断组");
 	assert.equal(registry!.groupOf("m3")?.leaderId, "m1", "跨消息不得断组");
 	assert.deepEqual(renderBlock("bash", "m1", BASH("grep -n a f1.ts")), [
-		"• Explored",
+		header(3),
 		'  └ Search "a" in f1.ts',
 		"    Read /a/x.ts",
 		'    Search "b" in f2.ts',
@@ -937,7 +968,7 @@ test("混来源：同一块里原生 Read 与 bash 转义 Read 分行，加粗�
 		assert.equal(registry!.groupOf(id)?.leaderId, "c1", `${id} 应与 c1 同组`);
 	}
 	assert.deepEqual(renderBlock("bash", "c1", content[0]!.arguments), [
-		"• Explored",
+		header(4),
 		"  └ Read /a/first.ts", // bash 转义：不加粗
 		"    Read /a/second.ts, /a/third.ts", // 两个原生 read 合并
 		"    Read /a/fourth.ts", // 又回到 bash：换行重新写动词
@@ -967,6 +998,31 @@ test("家族已取消：原生 read 与 bash 转义 Read 现在同组（旧规�
 	}
 });
 
+test("组头信息：`• Explored (N actions • 状态计数)` 与 Bash 组同一套逻辑，文案用 actions", { skip }, () => {
+	reset();
+	const content = [
+		{ type: "toolCall", id: "k1", name: "bash", arguments: BASH("grep -n a f1.ts") },
+		{ type: "toolCall", id: "k2", name: "bash", arguments: BASH("grep -n b f2.ts") },
+		{ type: "toolCall", id: "k3", name: "bash", arguments: BASH("grep -n c f3.ts") },
+	];
+	replay(content);
+	const headerLine = (): string => plain(renderBlockRaw("bash", "k1", content[0]!.arguments)[0]!);
+	assert.equal(headerLine(), "• Explored (3 actions • 3 running)");
+	registry!.setMemberStatus("k1", "ok");
+	assert.equal(headerLine(), "• Explored (3 actions • 1 success • 2 running)");
+	registry!.setMemberStatus("k2", "error");
+	assert.equal(headerLine(), "• Explored (3 actions • 1 success 1 failure • 1 running)");
+	registry!.setMemberStatus("k3", "ok");
+	assert.equal(headerLine(), "• Explored (3 actions • 2 success 1 failure)");
+	// 颜色槽与 Bash 组一致：成功绿、失败黄
+	pi!.initTheme("pi-coder-1337", false);
+	const GREEN = "\u001b[38;2;139;195;145m";
+	const WARN = "\u001b[38;2;253;176;130m";
+	const raw = renderBlockRaw("bash", "k1", content[0]!.arguments)[0]!;
+	assert.ok(raw.includes(GREEN) && raw.includes("2 success"), `成功段应为绿槽：${JSON.stringify(raw)}`);
+	assert.ok(raw.includes(WARN) && raw.includes("1 failure"), `失败段应为黄槽：${JSON.stringify(raw)}`);
+});
+
 test("状态：组头圆点按全组状态变色（跑=白，全 ok=绿，有错=红）", { skip }, () => {
 	reset();
 	replay([
@@ -994,9 +1050,16 @@ test("状态：组头圆点按全组状态变色（跑=白，全 ok=绿，有错
 	assert.ok(dotOf().startsWith(RED), `有错 → 红，实际 ${JSON.stringify(dotOf())}`);
 });
 
-test("行上限：超过 GROUP_MAX_ROWS 折成 `… +N`，展开态全出", { skip }, () => {
+test("行上限：新行在最下面、`… +N` 在最上面（与 Bash 组同向），展开态全出", { skip }, () => {
+	// 用户 2026-12-14 定的形态：新加入组的行显示在最下面，上面的依次向上滚动 ——
+	//
+	//     • Explored (7 actions • 7 running)
+	//       └ … +2
+	//         Search "needle2" in file2.ts
+	//         …
+	//         Search "needle6" in file6.ts
 	reset();
-	const content = Array.from({ length: 8 }, (_, i) => ({
+	const content = Array.from({ length: 7 }, (_, i) => ({
 		type: "toolCall",
 		id: `c${i}`,
 		name: "bash",
@@ -1005,10 +1068,20 @@ test("行上限：超过 GROUP_MAX_ROWS 折成 `… +N`，展开态全出", { sk
 	}));
 	replay(content);
 	const collapsed = renderBlock("bash", "c0", content[0]!.arguments);
-	assert.ok(collapsed.some((l) => /… \+\d+$/.test(l)), `应有折叠行：${JSON.stringify(collapsed)}`);
+	assert.deepEqual(collapsed, [
+		header(7),
+		"  └ … +2",
+		'    Search "needle2" in file2.ts',
+		'    Search "needle3" in file3.ts',
+		'    Search "needle4" in file4.ts',
+		'    Search "needle5" in file5.ts',
+		'    Search "needle6" in file6.ts',
+	]);
+	// `└ ` 仍在整块第一行（现在它属于 `… +N` 那一行），正文全部四格缩进
+	assert.equal(collapsed.filter((l) => l.includes("└ ")).length, 1);
 	const expanded = renderBlock("bash", "c0", content[0]!.arguments, true);
 	assert.ok(!expanded.some((l) => /… \+\d+$/.test(l)), "展开态不该折");
-	assert.ok(expanded.length > collapsed.length);
+	assert.deepEqual(expanded.slice(1), content.map((m) => `  ${m === content[0] ? "└ " : "  "}${m.arguments.command.replace(/^grep -n (\S+) (\S+)$/, 'Search "$1" in $2')}`));
 });
 
 test("缩略：用户 2026-10-27 报的形态 —— 超宽时缩到一行、不折行", { skip }, () => {
@@ -1106,7 +1179,7 @@ test("形态：└ 整块只出现一次，后续成员行四格缩进", { skip 
 	]);
 	const lines = renderBlock("grep", "z1", { pattern: "alpha", path: "clients/pi" });
 	assert.deepEqual(lines, [
-		"• Explored",
+		header(2),
 		'  └ Search "alpha" in clients/pi',
 		"    List clients/pi/extensions",
 	]);
@@ -1251,7 +1324,7 @@ test("重复：连续两次一样的 `Git show` 收成一行并带 `× 2`（用�
 		{ type: "toolCall", id: "r3", name: "bash", arguments: cmd },
 		{ type: "toolCall", id: "r4", name: "bash", arguments: cmd },
 	]);
-	assert.deepEqual(renderBlock("bash", "r1", cmd), ["• Explored", "  └ Git show × 4"]);
+	assert.deepEqual(renderBlock("bash", "r1", cmd), [header(4), "  └ Git show × 4"]);
 	// 成员块照样隐身（次数只出现在组长那一行里）
 	assert.deepEqual(renderBlock("bash", "r2", cmd), []);
 });
@@ -1281,7 +1354,7 @@ test("重复：只合并**连续**的同一行，隔开之后各算各的次数"
 		{ type: "toolCall", id: "x3", name: "bash", arguments: BASH("git show") },
 	]);
 	assert.deepEqual(renderBlock("bash", "x1", BASH("git show")), [
-		"• Explored",
+		header(3),
 		"  └ Git show",
 		"    Git log",
 		"    Git show",
@@ -1315,7 +1388,7 @@ test("重复：判据是渲染结果而不是 args（`git show` 与 `git show --
 		{ type: "toolCall", id: "y1", name: "bash", arguments: a },
 		{ type: "toolCall", id: "y2", name: "bash", arguments: b },
 	]);
-	assert.deepEqual(renderBlock("bash", "y1", a), ["• Explored", "  └ Git show × 2"]);
+	assert.deepEqual(renderBlock("bash", "y1", a), [header(2), "  └ Git show × 2"]);
 });
 
 test("重复：read 合并行里的重复文件名也收成一处（`Read a.ts, b.ts` 不再出现两次 b.ts）", { skip }, () => {
@@ -1329,7 +1402,7 @@ test("重复：read 合并行里的重复文件名也收成一处（`Read a.ts, 
 		{ type: "toolCall", id: "d4", name: "read", arguments: READ("/tmp/a.ts") },
 	]);
 	assert.deepEqual(renderBlock("read", "d1", READ("/tmp/a.ts")), [
-		"• Explored",
+		header(4),
 		"  └ Read /tmp/a.ts, /tmp/b.ts",
 	]);
 	// 重复的**整行** read（写成 `× N` 那种）不可达：连续的 read 总是先被合成同一个合并行，
@@ -1344,7 +1417,187 @@ test("重复：次数算的是被收掉的那些行，`… +N` 折的是收完�
 	for (let i = 0; i < 6; i++) content.push({ type: "toolCall", id: `b${i}`, name: "bash", arguments: BASH(`grep -n needle${i} file${i}.ts`) });
 	replay(content);
 	const lines = renderBlock("bash", "a0", BASH("git show"));
-	assert.equal(lines[1], "  └ Git show × 4");
-	// 4 次重复只占 1 行，加上 6 条 search 共 7 行 > GROUP_MAX_ROWS(5) ⇒ 隐藏 2 行
-	assert.ok(lines.some((l) => l === "    … +2"), `折叠计数应按收完后的行数算：${JSON.stringify(lines)}`);
+	// 4 次重复只占 1 行，加上 6 条 search 共 7 行 > GROUP_MAX_ROWS(5) ⇒ 藏最早的 2 行
+	//（`Git show × 4` 与 needle0），`… +2` 顶上、最新 5 条留在底部。
+	assert.deepEqual(lines, [
+		header(10),
+		"  └ … +2",
+		'    Search "needle1" in file1.ts',
+		'    Search "needle2" in file2.ts',
+		'    Search "needle3" in file3.ts',
+		'    Search "needle4" in file4.ts',
+		'    Search "needle5" in file5.ts',
+	]);
+});
+
+// ───────────────────────── 2026-12-14：断点必须落在内容顺序上 ─────────────────────────
+//
+// 用户报的症状：「屏幕上紧挨着的三个 Explored，中间什么也没隔」。根因是断点落错了位置：
+//   ① `tool_call` 事件**迟到**断组 —— 它在整条消息流完之后才逐个发，于是内容顺序里靠前
+//      的那个不可折叠工具的断点，落在后面已登记的块之后；
+//   ② 流式期拿**半截参数**当终态 —— 半截命令的判定两个方向都会翻，误判成「确定不可折叠」
+//      而提前封口，而分组从不反注册。
+// 口径（用户 2026-12-14 确认，2026-12-15 补充）：旁白、Thought、非 bash 且不可折叠的
+// tool call（含 edit / write）**都会打断归类**；非只读 bash 归 Bash 组，与 Explored 交替
+// 出现时互不打断。只有中间什么都没隔（或只隔着 Bash 组）时才并进上一个 Explored。
+
+test("回归：迟到的 tool_call 事件不得切开 content 里已判过的块", { skip }, () => {
+	// 真实顺序：msg = [旁白, task_set, grep]。流式期 grep 先登记；执行期 task_set 的
+	// `tool_call` 事件才到 —— 旧代码在这里 `beginBreak()`，把 grep 那个组关掉，
+	// 于是紧接着的 read 另开一组（屏幕上就是三个相邻的 Explored）。
+	reset();
+	replay([
+		{ type: "text", text: "先做两件事。" },
+		{ type: "toolCall", id: "T1", name: "task_set", arguments: { tasks: ["a"] } },
+		{ type: "toolCall", id: "G1", name: "grep", arguments: { pattern: "message_end" } },
+	]);
+	const before = registry!.groupOf("G1")?.leaderId;
+	assert.equal(before, "G1", "grep 自成一组（前面有旁白与不可折叠的 task_set）");
+	registry!.noteToolCall("T1", "task_set", { tasks: ["a"] });
+	assert.equal(registry!.groupOf("G1")?.leaderId, before, "迟到的 tool_call 不得改写已定的分组");
+	replay([{ type: "toolCall", id: "R1", name: "read", arguments: READ("/a/agent-session.js") }]);
+	assert.equal(registry!.groupOf("R1")?.leaderId, "G1", "中间无间隔 → 并进上一个 Explored");
+});
+
+test("回归：tool_call 事件仍为 content 里没有的调用断组（codemode 嵌套）", { skip }, () => {
+	// 只有事件可看、content 里没有的 id（codemode 脚本发起的嵌套调用）仍要断组。
+	reset();
+	replay([{ type: "toolCall", id: "G1", name: "grep", arguments: { pattern: "x" } }]);
+	assert.equal(registry!.noteToolCall("NESTED", "write", { path: "/tmp/x" }), false);
+	replay([{ type: "toolCall", id: "G2", name: "grep", arguments: { pattern: "y" } }]);
+	assert.equal(registry!.groupOf("G2")?.leaderId, "G2", "嵌套的 write 事件仍要断组");
+});
+
+test("回归：流式期半截命令不得当终态（不可折叠 → 只读会翻）", { skip }, () => {
+	// `cd X && echo "…"` 的每一帧都是 `no significant verb`，而完整命令是 `search`。
+	// 旧代码在流式期就 `beginBreak()`，断点永久生效。
+	reset();
+	replay([{ type: "toolCall", id: "A", name: "read", arguments: READ("/a.ts") }]);
+	replayStreaming([
+		{ type: "toolCall", id: "A", name: "read", arguments: READ("/a.ts") },
+		{ type: "toolCall", id: "B", name: "bash", arguments: BASH('cd /x && echo "=== 标题 ==="') },
+	]);
+	assert.equal(registry!.groupOf("B"), undefined, "半截命令不得登记");
+	replay([
+		{ type: "toolCall", id: "A", name: "read", arguments: READ("/a.ts") },
+		{ type: "toolCall", id: "B", name: "bash", arguments: BASH('cd /x && echo "=== 标题 ===" && grep -n "markdownBlock" a.js') },
+	]);
+	assert.equal(registry!.groupOf("B")?.leaderId, "A", "参数到齐后是只读 → 并进 A");
+});
+
+test("回归：流式期只读结论可能被推翻时不得先登记（cat → cat > f）", { skip }, () => {
+	// 只读 → 不可折叠：`cd X && cat` 判只读，下一片字符变成 `cat > /tmp/f` 就是写。
+	// 一旦先登记，这个块永远归 Explored（分组从不反注册）。
+	reset();
+	replayStreaming([
+		{ type: "toolCall", id: "A", name: "read", arguments: READ("/a.ts") },
+		{ type: "toolCall", id: "W", name: "bash", arguments: BASH("cd /x && cat") },
+	]);
+	assert.equal(registry!.groupOf("W"), undefined, "可能被推翻的只读结论不得先登记");
+	replay([
+		{ type: "toolCall", id: "A", name: "read", arguments: READ("/a.ts") },
+		{ type: "toolCall", id: "W", name: "bash", arguments: BASH("cd /x && cat > /tmp/f") },
+		{ type: "toolCall", id: "C", name: "grep", arguments: { pattern: "z" } },
+	]);
+	assert.equal(registry!.groupOf("W"), undefined, "终态是写 → 不可折叠");
+	assert.equal(registry!.groupOf("C")?.leaderId, "A", "写操作走 Bash 组，不打断 Explored");
+});
+
+test("回归：同一条消息里 [只读, edit, 只读] 仍要断开（流式只对最后一块停）", { skip }, () => {
+	// pi-ai 逐块 append：非最后一块的参数已收齐，可以直接判 —— 不能因为「流式期间一律
+	// 不判」而漏掉夹在中间的 edit。
+	reset();
+	const content = [
+		{ type: "toolCall", id: "R1", name: "read", arguments: READ("/a.ts") },
+		{ type: "toolCall", id: "E1", name: "edit", arguments: { path: "/b.ts" } },
+		{ type: "toolCall", id: "R2", name: "read", arguments: READ("/c.ts") },
+	];
+	replayStreaming(content);
+	replay(content);
+	assert.equal(registry!.groupOf("R1")?.leaderId, "R1");
+	assert.equal(registry!.groupOf("R2")?.leaderId, "R2", "edit 夹在中间 → 断开");
+});
+
+test("回归：两条都以 thinking 开头的消息不得被误认成同一条", { skip }, () => {
+	// `sameMessage` 靠「第 done-1 个块还是不是同一个」认「同一条消息的追加」。
+	// 旧 `blockKey` 对 thinking / text 只取类型 ⇒ 上条停在 thinking 之后、下一条也以 thinking
+	// 开头时会被误认成同一条，新消息开头那个 Thought 的断组就被跳过了。
+	reset();
+	replay([
+		{ type: "thinking", thinking: "第一段思考" },
+		{ type: "toolCall", id: "H1", name: "read", arguments: READ("/a.ts") },
+	]);
+	replay([
+		{ type: "thinking", thinking: "第二段思考，长度不同" },
+		{ type: "toolCall", id: "H2", name: "read", arguments: READ("/b.ts") },
+	]);
+	assert.equal(registry!.groupOf("H2")?.leaderId, "H2", "新消息的 Thought 必须断组");
+});
+
+test("回归：重放再次经过已登记的块时，open 组必须跟着它走", { skip }, () => {
+	// 实测（2026-12-14，全库 582 个会话扫出来的最后一处）：
+	// `[thinking, memory_read, ls, bash]` —— 渲染层的 `renderCall` 先到，ls 已被登记；
+	// 重放从 content[0] 再走一遍时，memory_read 的封口把 open 置空，而 ls 的 `register()`
+	// 走「已登记 → 提前返回」那条路、**不会把 open 恢复回来**，于是后面的 bash 另开一组。
+	// 屏幕上就是两个紧挨着、中间什么也没隔的 Explored。
+	reset();
+	registry!.ensureRegistered("L", "ls", { path: "/a/ppt" }, true);
+	const content = [
+		{ type: "thinking", thinking: "x" },
+		{ type: "toolCall", id: "M", name: "memory_read", arguments: { name: "x" } },
+		{ type: "toolCall", id: "L", name: "ls", arguments: { path: "/a/ppt" } },
+		{ type: "toolCall", id: "B", name: "bash", arguments: BASH("cd /d && git status --porcelain") },
+	];
+	registry!.replayMessage({ role: "assistant", content }, false);
+	assert.equal(registry!.groupOf("L")?.leaderId, "L");
+	assert.equal(registry!.groupOf("B")?.leaderId, "L", "ls 与 bash 之间没有会封口的块 → 必须同组");
+});
+
+test("组头尾巴：结果回来后显示 ▸ N lines，实时累加，错误不计数", { skip }, () => {
+	reset();
+	replay([
+		{ type: "toolCall", id: "res1", name: "read", arguments: READ("/tmp/a.ts") },
+		{ type: "toolCall", id: "res2", name: "read", arguments: READ("/tmp/b.ts") },
+	]);
+	const before = renderBlock("read", "res1", READ("/tmp/a.ts"));
+	assert.equal(before.some((l) => l.includes("Results")), false, "还没有结果时不显示尾巴");
+
+	registry!.setMemberResultLines("res1", 10);
+	const afterFirst = renderBlock("read", "res1", READ("/tmp/a.ts"));
+	assert.ok(
+		afterFirst[0]!.includes("• Explored (2 actions • 2 running) ▸ 10 lines"),
+		`第一个结果回来就应累加：${JSON.stringify(afterFirst[0])}`,
+	);
+
+	registry!.setMemberResultLines("res2", 13);
+	const afterSecond = renderBlock("read", "res1", READ("/tmp/a.ts"));
+	assert.ok(
+		afterSecond[0]!.includes("▸ 23 lines"),
+		`第二个结果回来应累加到 23：${JSON.stringify(afterSecond[0])}`,
+	);
+});
+
+test("组头尾巴：历史 toolResult 也恢复行数，isError 报错不计", { skip }, () => {
+	reset();
+	replay([
+		{ type: "toolCall", id: "hist1", name: "read", arguments: READ("/tmp/a.ts") },
+		{ type: "toolCall", id: "hist2", name: "bash", arguments: BASH("grep -n x a.ts") },
+	]);
+	registry!.noteToolResult({
+		role: "toolResult",
+		toolCallId: "hist1",
+		isError: false,
+		content: [{ type: "text", text: "l1\nl2\nl3" }],
+	});
+	registry!.noteToolResult({
+		role: "toolResult",
+		toolCallId: "hist2",
+		isError: true,
+		content: [{ type: "text", text: "boom\nboom2" }],
+	});
+	const lines = renderBlock("read", "hist1", READ("/tmp/a.ts"));
+	assert.ok(
+		lines[0]!.includes("▸ 3 lines"),
+		`历史 toolResult 恢复 3 行、错误不计：${JSON.stringify(lines[0])}`,
+	);
 });

@@ -17,8 +17,11 @@ import {
 	MAX_ZH_SENTENCE,
 	MIN_SENTENCE,
 	MIN_ZH_SENTENCE,
+	randomSwitchDelayMs,
+	SUMMARY_SWITCH_MAX_MS,
+	SUMMARY_SWITCH_MIN_MS,
+	SUMMARY_SWITCH_SPLIT_MS,
 	summarizeThinking,
-	type SummaryAdvance,
 } from "./summary.ts";
 
 // ---------------------------------------------------------------------------
@@ -198,65 +201,125 @@ test("summarizeThinking 畸形输入不抛", () => {
 });
 
 // ---------------------------------------------------------------------------
-// advanceSummary：节拍
+// advanceSummary：随机冷却切换
 // ---------------------------------------------------------------------------
 
-test("advanceSummary 首个调用就给摘要（pass 从 -1 起步）", () => {
-	const text = "The handler returns undefined when the flag is off.";
-	const state = advanceSummary(undefined, text, 0, 2_000);
-	assert.equal(state.pass, 0);
-	assert.equal(state.summary?.text, text);
+const SENTENCE_A = "The handler returns undefined when the flag is off.";
+const SENTENCE_B = "The baseline is 349 passing tests on this machine.";
+const SENTENCE_C = "The cache is cold on the first request.";
+
+/** 固定随机源：0 → 最短冷却，0.5 → 中位冷却（0.6s），3/4 → 分段点 0.7s，1 → 最长冷却。 */
+const fixedRng = (value: number) => () => value;
+
+function lcgRng(): () => number {
+	let state = 12345;
+	return () => {
+		state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+		return state / 0x100000000;
+	};
+}
+
+test("advanceSummary 首次调用立即给摘要，并开始一个 [0.4s, 1.1s] 冷却", () => {
+	const state = advanceSummary(undefined, SENTENCE_A, 0, { rng: fixedRng(0.5) });
+	assert.equal(state.summary?.text, SENTENCE_A);
+	assert.equal(state.switchedAtMs, 0);
+	assert.equal(state.nextSwitchAtMs, 600);
 });
 
-test("advanceSummary 同一趟内不重算（返回同一个对象引用）", () => {
-	const text = "The handler returns undefined when the flag is off.";
-	const first = advanceSummary(undefined, text, 100, 2_000);
-	const again = advanceSummary(first, `${text} Let me check more.`, 1_500, 2_000);
-	assert.equal(again, first, "同一趟必须复用同一状态对象");
+test("冷却期内出现新候选不切换（返回同一个状态对象）", () => {
+	const first = advanceSummary(undefined, SENTENCE_A, 0, { rng: fixedRng(0.5) });
+	const during = advanceSummary(first, `${SENTENCE_A}\n\n${SENTENCE_B}`, 500, { rng: fixedRng(0.5) });
+	assert.equal(during, first, "冷却期内必须原样返回（逐帧零成本）");
+	assert.equal(during.summary?.text, SENTENCE_A);
 });
 
-test("advanceSummary 趟号变了才推进", () => {
-	const text = "The handler returns undefined when the flag is off.";
-	const first = advanceSummary(undefined, text, 100, 2_000);
-	const next = advanceSummary(first, `${text}\n\nThe baseline is 349 passing tests.`, 2_100, 2_000);
-	assert.equal(next.pass, 1);
-	assert.equal(next.summary?.text, "The baseline is 349 passing tests.");
+test("冷却到点后切到最新一句（冷却期里有多条只留最新）", () => {
+	const first = advanceSummary(undefined, SENTENCE_A, 0, { rng: fixedRng(0.5) });
+	// 冷却期间陆续来了 B、C 两句；到点后只应切到最新的 C，而不是较早的 B
+	const during = advanceSummary(first, `${SENTENCE_A}\n\n${SENTENCE_B}`, 500, { rng: fixedRng(0.5) });
+	assert.equal(during.summary?.text, SENTENCE_A);
+	const text = `${SENTENCE_A}\n\n${SENTENCE_B}\n\n${SENTENCE_C}`;
+	const next = advanceSummary(first, text, 1_200, { rng: fixedRng(0.5) });
+	assert.equal(next.summary?.text, SENTENCE_C, "应取最新候选，不能停在较早的 B");
+	assert.equal(next.switchedAtMs, 1_200);
+	assert.equal(next.nextSwitchAtMs, 1_800, "切换后重新抽冷却");
 });
 
-test("advanceSummary 新一趟抽不到摘要时保留上一句", () => {
-	const text = "The handler returns undefined when the flag is off.";
-	const first = advanceSummary(undefined, text, 100, 2_000);
-	const next = advanceSummary(first, `${text}\n\nLet me look at something else.`, 2_100, 2_000);
-	assert.equal(next.pass, 1);
-	assert.equal(next.summary?.text, text, "必须保留上一句，不能清空");
+test("同一个候选到期时不切换、也不重置冷却；新句子一到立刻切", () => {
+	const first = advanceSummary(undefined, SENTENCE_A, 0, { rng: fixedRng(0.5) });
+	const repeated = advanceSummary(first, `${SENTENCE_A}\n\nLet me look at something else.`, 1_200, {
+		rng: fixedRng(0.5),
+	});
+	assert.equal(repeated.summary?.text, SENTENCE_A);
+	assert.equal(repeated.nextSwitchAtMs, first.nextSwitchAtMs, "保持下一次允许切换的时刻");
+	const next = advanceSummary(
+		repeated,
+		`${SENTENCE_A}\n\nLet me look at something else.\n\n${SENTENCE_B}`,
+		1_300,
+		{ rng: fixedRng(0.5) },
+	);
+	assert.equal(next.summary?.text, SENTENCE_B, "冷却已满足 ⇒ 新句子到达即切换");
+	assert.equal(next.switchedAtMs, 1_300);
+	assert.equal(next.nextSwitchAtMs, 1_900);
 });
 
-test("advanceSummary 首趟抽不到 → summary 为 null（由调用方退回首行原文）", () => {
-	const state = advanceSummary(undefined, "Let me check the file.", 100, 2_000);
-	assert.equal(state.pass, 0);
-	assert.equal(state.summary, null);
+test("首帧抽不到 → summary 为 null（不启动冷却）；首个候选出现立即显示", () => {
+	const none = advanceSummary(undefined, "Let me check the file.", 0, { rng: fixedRng(0.5) });
+	assert.equal(none.summary, null);
+	assert.equal(none.nextSwitchAtMs, -Infinity, "还没有摘要，不启动冷却");
+	const later = advanceSummary(none, `Let me check the file.\n\n${SENTENCE_A}`, 50, { rng: fixedRng(0.5) });
+	assert.equal(later.summary?.text, SENTENCE_A, "首个候选出现时应立即显示");
+	assert.equal(later.nextSwitchAtMs, 650);
 });
 
-test("advanceSummary 节拍与 periodMs 严格对齐", () => {
-	const text = "The handler returns undefined when the flag is off.";
-	const base: SummaryAdvance = advanceSummary(undefined, text, 0, 2_000);
-	// 4 趟之后（8000ms）趟号必须是 4，且中途 7999ms 仍是 3
-	assert.equal(advanceSummary(base, text, 7_999, 2_000).pass, 3);
-	assert.equal(advanceSummary(base, text, 8_000, 2_000).pass, 4);
+test("冷却到期但抽不到新句时保留上一句", () => {
+	const first = advanceSummary(undefined, SENTENCE_A, 0, { rng: fixedRng(0.5) });
+	const next = advanceSummary(first, `${SENTENCE_A}\n\nLet me check again.`, 2_000, { rng: fixedRng(0.5) });
+	assert.equal(next.summary?.text, SENTENCE_A, "必须保留上一句，不能清空");
 });
 
-test("advanceSummary 非法 periodMs / elapsedMs 退回默认值，不抛", () => {
-	assert.doesNotThrow(() => advanceSummary(undefined, "It is fine.", Number.NaN, Number.NaN));
-	const state = advanceSummary(undefined, "The handler returns undefined when the flag is off.", -5, -1);
-	assert.equal(state.pass, 0);
+test("同一长度重复渲染返回同一个状态对象（不重复跑正则）", () => {
+	const first = advanceSummary(undefined, SENTENCE_A, 0, { rng: fixedRng(0.5) });
+	assert.equal(advanceSummary(first, SENTENCE_A, 900, { rng: fixedRng(0.5) }), first);
+	const expired = advanceSummary(first, SENTENCE_A, 5_000, { rng: fixedRng(0.5) });
+	assert.equal(expired.summary?.text, SENTENCE_A);
 });
 
-test("advanceSummary 与灯光同一拍：periodMs 变短则推进更快", () => {
-	const text = "The handler returns undefined when the flag is off.";
-	const slow = advanceSummary(undefined, text, 3_000, 2_000); // period 2s → 趟 1
-	const fast = advanceSummary(undefined, text, 3_000, 1_000); // period 1s → 趟 3
-	assert.equal(slow.pass, 1);
-	assert.equal(fast.pass, 3);
+test("randomSwitchDelayMs 分段加权抽 [0.4s, 1.1s]：[0.4s, 0.7s] 概率是 (0.7s, 1.1s] 的三倍", () => {
+	assert.equal(SUMMARY_SWITCH_MIN_MS, 400);
+	assert.equal(SUMMARY_SWITCH_MAX_MS, 1_100);
+	assert.equal(SUMMARY_SWITCH_SPLIT_MS, 700);
+	assert.equal(randomSwitchDelayMs({ rng: fixedRng(0) }), 400);
+	assert.equal(randomSwitchDelayMs({ rng: fixedRng(1 / 3) }), 533, "下段内均匀");
+	assert.equal(randomSwitchDelayMs({ rng: fixedRng(0.5) }), 600, "中位数 0.6s");
+	assert.equal(randomSwitchDelayMs({ rng: fixedRng(3 / 4) }), 700, "分段点 0.7s");
+	assert.equal(randomSwitchDelayMs({ rng: fixedRng(7 / 8) }), 900, "上段内均匀");
+	assert.equal(randomSwitchDelayMs({ rng: fixedRng(1) }), 1_100);
+	const rng = lcgRng();
+	let lower = 0;
+	let upper = 0;
+	for (let i = 0; i < 900; i++) {
+		const delay = randomSwitchDelayMs({ rng });
+		assert.ok(delay >= 400 && delay <= 1_100, `冷却越界: ${delay}`);
+		if (delay <= 700) lower++;
+		else upper++;
+	}
+	assert.ok(lower > upper * 2.2 && lower < upper * 3.8, `下段概率应约为上段三倍：lower=${lower} upper=${upper}`);
+	assert.ok(lower > 500 && upper > 100, `两段都要有足够样本：lower=${lower} upper=${upper}`);
+});
+
+test("advanceSummary 非法参数不抛，非法 rng 退回 0.5", () => {
+	assert.doesNotThrow(() => advanceSummary(undefined, "It is fine.", Number.NaN, { rng: fixedRng(Number.NaN) }));
+	const state = advanceSummary(undefined, SENTENCE_A, -5, { rng: fixedRng(Number.NaN) });
+	assert.equal(state.summary?.text, SENTENCE_A);
+	assert.equal(state.switchedAtMs, 0);
+	assert.equal(state.nextSwitchAtMs, 600, "非法 rng 按 0.5（中位）处理");
+	const custom = advanceSummary(undefined, SENTENCE_A, 0, {
+		minSwitchMs: 100,
+		maxSwitchMs: 1_000,
+		rng: fixedRng(0.5),
+	});
+	assert.equal(custom.nextSwitchAtMs, 357, "自定义冷却区间生效");
 });
 // ---------------------------------------------------------------------------
 // 结构层：列表边界 / 断句 / 标记剥离（2026-12-08 补充，依据两套真实语料实测）

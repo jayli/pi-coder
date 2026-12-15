@@ -50,15 +50,16 @@
  */
 
 import { Type } from "typebox";
-import { Text } from "@earendil-works/pi-tui";
+import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { keyHint } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
 	cloneState,
 	countByStatus,
 	describeTasks,
 	emptyState,
 	isComplete,
+	normalizeTaskTexts,
 	type State,
 	type TaskStatus,
 } from "./types.ts";
@@ -79,6 +80,24 @@ interface ToolDetails {
 
 const STATUS_VALUES = ["pending", "in_progress", "done"] as const;
 
+/**
+ * task_set 的 tasks 项：首选纯字符串；对象形状只作兼容兜底。
+ *
+ * 几个模型（MiniMax-M4 / DeepSeek-Flash）会把 TodoWrite 式的对象数组直接塞进来
+ * （{description,status} / {label,status} / {title,status} / {item:[...]} …）。
+ * 旧的 `string[]` schema 让 pi 在调用前就校验失败；模型多数会重试改对，但并行
+ * 调用时也出现过直接忽略错误、整轮都没再建清单（2026-12-15 两次实测）。
+ * 对象分支刻意不列具体字段（additionalProperties: true 接受任意对象）——schema 是
+ * 给模型看的，列出字段名会变相教它传对象；归一化交给 normalizeTaskTexts。
+ */
+const TASK_SET_ITEM_SCHEMA = Type.Union(
+	[
+		Type.String({ description: "Short actionable task label" }),
+		Type.Object({}, { additionalProperties: true, description: "Compatibility fallback only — prefer plain strings" }),
+	],
+	{ description: "Plain string task label (preferred). Object entries are accepted only as a compatibility fallback and are normalized." },
+);
+
 // ── 失败结果的展示 ────────────────────────────────────────────────────────
 
 /**
@@ -88,14 +107,57 @@ const STATUS_VALUES = ["pending", "in_progress", "done"] as const;
  * 内核把错误包成 `{ content: [纯文本], details: {}, isError: true }` 交给 renderResult；
  * 成功路径的 renderResult 读 `details.state` 会直接 TypeError（错误形状里 details 是空
  * 对象），内核 catch 后退回自己的 fallback —— 那个 fallback 是 `new Text(text, 0, 0)`
- * （paddingX = 0），错误文本从列 0 顶格画，与 self 壳「正文从列 1 起」的约定不一致。
+ * （paddingX = 0），错误文本从列 0 顶格画，与 self 壳「正文从列 2 起」的约定不一致。
  * 三个工具的 renderResult 因此先判 isError（只能从第 4 参 render context 读 —— pi 传给
  * renderResult 的 result 对象只有 `{ content, details }`，background-tasks 同款结论），
  * 命中就走这里：形状照抄内核 fallback（非展开态裁到 10 行 + `... (N more lines,
- * ctrl+o to expand)` 同款 keyHint 提示，展开态全文；颜色同为 toolOutput），只把 Text
- * 的 paddingX 补成 1 —— 每行前置一个空格。
+ * ctrl+o to expand)` 同款 keyHint 提示，展开态全文；颜色同为 toolOutput），只给每行前置
+ * BODY_INDENT —— 错误正文落在与结果行同一列（列 2）。
  */
 const FAILURE_PREVIEW_LINES = 10;
+
+/**
+ * 标题行行首的状态圆点与正文缩进（用户 2026-12-19 定）。
+ *
+ * 标题行是 `• task_update #3 → done` —— 圆点在**列 0**、工具名从**列 2** 起；结果行则退成
+ * 两格空格：`  ✔ Task #3 → done.`，让 `✔` 正好落在工具名首字母下方。
+ *
+ * 为什么要有这颗点：bash / read / memory / plan / 后台任务块**全都有**这一列（同一张列位表：
+ * `•` 列 0、结构符列 2、正文列 4），只有 task 块是从前的纯文本 `task_update #3 → done` 加一行
+ * 结果 —— 连续几次 `task_update` 挨着出现时整段没有左边界，看不出是几条独立调用。
+ * 点的颜色沿用这套界面语言：**执行中 `dim`、成功 `success`、失败 `error`**（结局灯）。
+ *
+ * 实现上不能用 Text 的 `paddingX` —— Text 的左右 padding 是**同一个值**（`paddingX * 2`），
+ * 要「首行圆点 + 其余行两格空格」就得自己画前缀，所以三个工具的渲染器都换成了按行拼的组件
+ *（`titleRenderer` / `resultRenderer`）。标题行与结果行都从**列 0** 起算，于是圆点真的贴左边界。
+ */
+const TITLE_DOT = "\u2022";
+/** 结果行 / 标题续行的缩进：2 列，让正文对齐工具名的首字母。 */
+const BODY_INDENT = "  ";
+
+/**
+ * 一个只负责「按 width 折行 + 逐行加前缀」的自绘组件。
+ *
+ * `Text` 够用就不会有它：`paddingX` 只能左右同宽、且首行与后续行必须一致（见 TITLE_DOT 的注释）。
+ * 折行仍交给 pi-tui 的 `wrapTextWithAnsi`（保留 ANSI、按可见宽度折），这里只把每行拼上前缀。
+ * 正文预算统一是 `width - BODY_INDENT.length`（标题首行也不例外）—— 续行都挂两格缩进，
+ * 按整宽折行会让续行超出终端宽两列。与 bash 块同一个口径：一个 `wrapWidth` 管两行。
+ * 渲染异常吞掉返回空数组 —— 与 widget 组件同一条：最坏情况只是这一帧什么都不画。
+ */
+interface LineRenderer {
+	render(width: number): string[];
+	invalidate(): void;
+}
+
+function prefixedLines(text: string, width: number, firstPrefix: string, restPrefix: string): string[] {
+	try {
+		const contentWidth = Math.max(1, width - BODY_INDENT.length);
+		const wrapped = wrapTextWithAnsi(text, contentWidth);
+		return wrapped.map((line, index) => `${index === 0 ? firstPrefix : restPrefix}${line}`);
+	} catch {
+		return [];
+	}
+}
 
 interface FailureResultLike {
 	content?: Array<{ type: string; text?: string }>;
@@ -110,7 +172,7 @@ function failureBodyText(result: FailureResultLike | undefined): string | undefi
 	return text.length > 0 ? text : undefined;
 }
 
-function renderFailureResult(result: FailureResultLike | undefined, options: { expanded?: boolean }, theme: Theme): Text {
+function renderFailureResult(result: FailureResultLike | undefined, options: { expanded?: boolean }, theme: Theme): LineRenderer {
 	const lines = failureBodyText(result)?.split("\n") ?? [];
 	const shown = options?.expanded === true ? lines : lines.slice(0, FAILURE_PREVIEW_LINES);
 	const remaining = lines.length - shown.length;
@@ -118,7 +180,39 @@ function renderFailureResult(result: FailureResultLike | undefined, options: { e
 	if (remaining > 0) {
 		text += `${theme.fg("muted", `\n... (${remaining} more lines,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 	}
-	return new Text(text, 1, 0);
+	// 失败正文整体退到 BODY_INDENT：它属于标题行那一块，与结果行同一列（列 2）。
+	return {
+		render(width: number): string[] {
+			return prefixedLines(text, width, BODY_INDENT, BODY_INDENT);
+		},
+		invalidate() {},
+	};
+}
+
+/** 标题行：状态圆点 + 工具名（`• task_update #3 → done`），续行两格缩进。 */
+function titleRenderer(theme: Theme, dotSlot: ThemeColor, body: string): LineRenderer {
+	const text = `${theme.fg(dotSlot, TITLE_DOT)} ${body}`;
+	return {
+		render(width: number): string[] {
+			return prefixedLines(text, width, "", BODY_INDENT);
+		},
+		invalidate() {},
+	};
+}
+
+/** 结果行：整块退到 BODY_INDENT（`  ✔ Task #3 → done.`）。 */
+function resultRenderer(body: string): LineRenderer {
+	return {
+		render(width: number): string[] {
+			return prefixedLines(body, width, BODY_INDENT, BODY_INDENT);
+		},
+		invalidate() {},
+	};
+}
+
+/** 标题圆点的色槽：执行中 `dim`、失败 `error`、其余 `success`（结局灯，与 bash / read 同套）。 */
+function dotSlotFor(isPartial: boolean, isError: boolean): ThemeColor {
+	return isPartial ? "dim" : isError ? "error" : "success";
 }
 
 export default function simpleTaskExtension(pi: ExtensionAPI): void {
@@ -266,34 +360,38 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 	//   ② **没有上下边界空行与左右 padding**（都是那个 Box 画的）。
 	// 与 bash（bash-command-collapse.ts）/ read（read-path-collapse.ts）块同一套观感：
 	// 块上方只剩 pi self 模式固定的那一行留白（render() 里 `lines.push("")`），下方紧贴
-	// 下一条消息。renderCall / renderResult 返回的 Text 用 `new Text(…, 1, 0)`：
-	// **paddingX = 1** 补回默认壳 `Box(1, 1)` 原本提供的那一列左边距 —— 每行前置一个空格、
-	// 不顶格（用户 2026-09-26 定）；**paddingY = 0** 保持上下不留空行；无 bgFn，所以不包 Box。
-	// 失败结果（isError）同样从列 1 起：走模块顶部的 renderFailureResult —— pi 内核的
+	// 下一条消息。标题行与结果行**都从列 0 起算**：标题是 `• task_update #3 → done`
+	//（圆点在列 0、工具名从列 2 起）、结果行整体退到两格缩进 —— 见模块顶部 TITLE_DOT /
+	// BODY_INDENT 的注释（用户 2026-12-19 定；在那之前是 `new Text(…, 1, 0)` 的纯文本，
+	// 每行前置一个空格，没有圆点也没有与工具名对齐的正文列）。
+	// 失败结果（isError）同样退到列 2：走模块顶部的 renderFailureResult —— pi 内核的
 	// fallback 是 paddingX = 0 的顶格文本，与 self 壳错位（用户 2026-10-13 定）。
 	pi.registerTool({
 		name: "task_set",
 		label: "Task Set",
 		renderShell: "self",
 		description:
-			"Create or replace the session task list for multi-step work. Pass an empty array to clear the list.",
+			"Create or replace the session task list for multi-step work. `tasks` must be an array of plain strings (e.g. [\"step 1\", \"step 2\"]) — never pass objects. Pass an empty array to clear the list.",
 		promptSnippet: "Create or replace the session task list.",
 		promptGuidelines: [
 			"Use task_set for 3+ meaningful steps, multiple files or phases, debugging/research loops, validation passes, or when the user asks for progress tracking.",
+			"Pass `tasks` as an array of plain strings only — never pass objects.",
 			"Do not use task_set for simple Q&A, quick explanations, or one or two obvious actions.",
 			"When the objective changes or the current list is obsolete, replace it with task_set instead of appending forever.",
 			"Mark progress with task_update rather than writing done markers in prose.",
 		],
 		parameters: Type.Object({
-			tasks: Type.Array(Type.String({ description: "Short actionable task label" }), {
-				description: "Ordered task list items; an empty array clears the list",
+			tasks: Type.Array(TASK_SET_ITEM_SCHEMA, {
+				description: "Ordered task list items; pass plain strings only. An empty array clears the list",
 			}),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			assertEnabled();
-			const raw = Array.isArray(params?.tasks) ? params.tasks : [];
-			// 只去空白与空串，不校验字数 —— pi-task-list 的 3–15 词限制经常误伤短标题。
-			const texts = raw.map((item) => String(item).trim()).filter((text) => text.length > 0);
+			const raw: unknown[] = Array.isArray(params?.tasks) ? params.tasks : [];
+			const texts = normalizeTaskTexts(raw);
+			if (raw.length > 0 && texts.length === 0) {
+				throw new Error("No usable task labels found in tasks. Pass plain strings, e.g. [\"step 1\", \"step 2\"].");
+			}
 
 			if (texts.length === 0) {
 				setState(emptyState(), ctx);
@@ -316,12 +414,12 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 				details: details("set"),
 			};
 		},
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			const count = Array.isArray(args?.tasks) ? args.tasks.length : 0;
-			return new Text(
+			return titleRenderer(
+				theme,
+				dotSlotFor(context?.isPartial !== false, context?.isError === true),
 				theme.fg("toolTitle", theme.bold("task_set ")) + theme.fg("muted", `${count} task(s)`),
-				1,
-				0,
 			);
 		},
 		renderResult(result, options, theme, context) {
@@ -330,7 +428,7 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 			const tasks = data?.state?.tasks;
 			const count = Array.isArray(tasks) ? tasks.length : 0;
 			const text = count === 0 ? "Task list cleared." : `Task list ready: ${count} task(s)`;
-			return new Text(theme.fg("success", "✔ ") + theme.fg("muted", text), 1, 0);
+			return resultRenderer(theme.fg("success", "✔ ") + theme.fg("muted", text));
 		},
 	});
 
@@ -368,12 +466,12 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 				details: details("update"),
 			};
 		},
-		renderCall(args, theme) {
-			return new Text(
+		renderCall(args, theme, context) {
+			return titleRenderer(
+				theme,
+				dotSlotFor(context?.isPartial !== false, context?.isError === true),
 				theme.fg("toolTitle", theme.bold("task_update ")) +
 					theme.fg("muted", `#${args?.id ?? "?"} → ${args?.status ?? "?"}`),
-				1,
-				0,
 			);
 		},
 		renderResult(result, options, theme, context) {
@@ -382,7 +480,7 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 			const first = result?.content?.[0];
 			const text =
 				first && "text" in first && typeof first.text === "string" ? first.text : "updated";
-			return new Text(theme.fg("success", "✔ ") + theme.fg("muted", text), 1, 0);
+			return resultRenderer(theme.fg("success", "✔ ") + theme.fg("muted", text));
 		},
 	});
 
@@ -402,8 +500,12 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 				details: details("get"),
 			};
 		},
-		renderCall(_args, theme) {
-			return new Text(theme.fg("toolTitle", theme.bold("task_get")), 1, 0);
+		renderCall(_args, theme, context) {
+			return titleRenderer(
+				theme,
+				dotSlotFor(context?.isPartial !== false, context?.isError === true),
+				theme.fg("toolTitle", theme.bold("task_get")),
+			);
 		},
 		renderResult(result, options, theme, context) {
 			if (context?.isError === true) return renderFailureResult(result, options, theme);
@@ -411,10 +513,8 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 			const tasks = data?.state?.tasks;
 			const count = Array.isArray(tasks) ? tasks.length : 0;
 			const { done } = Array.isArray(tasks) ? countByStatus(data!.state) : { done: 0 };
-			return new Text(
+			return resultRenderer(
 				theme.fg("success", "✔ ") + theme.fg("muted", count === 0 ? "No active task list" : `${done}/${count} done`),
-				1,
-				0,
 			);
 		},
 	});

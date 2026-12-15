@@ -39,14 +39,22 @@ import {
 	BODY_INDENT,
 	GUTTER_WIDTH,
 	PREVIEW_MAX_LINES,
+	SEARCH_PREVIEW_MAX_LINES,
 	TREE_PIPE,
 	classifyMemoryToolOutcome,
+	memoryListEntrySegments,
 	memoryPreviewRows,
+	memoryReadBodyLines,
 	memoryReadHeaderLineCount,
+	memorySearchHeadingSegments,
 	memoryMetaKeyLength,
 	memoryResultTreePrefixes,
+	memoryTitleMetaText,
 	memoryToolTitleParts,
+	parseMemoryReadHeader,
 	previewMoreLinesHint,
+	truncateSingleLine,
+	type MemoryRowSegment,
 	type MemoryToolOutcome,
 } from "./render.ts";
 import {
@@ -152,9 +160,10 @@ function textResult(text: string, details: Record<string, unknown>) {
 
 /** pi 传给 renderCall / renderResult 的渲染上下文（跨帧同一个 state 对象）。 */
 interface MemoryToolRenderContext {
-	state?: { outcome?: MemoryToolOutcome };
+	state?: { outcome?: MemoryToolOutcome; titleMeta?: string };
 	isPartial: boolean;
 	isError: boolean;
+	args?: unknown;
 }
 
 /** 结果块里的文本正文（其余块类型这四个工具不会产生）。 */
@@ -201,7 +210,11 @@ function memoryToolRenderers(toolName: string) {
 						state?.outcome ?? (context.isPartial ? "pending" : context.isError ? "error" : "declined");
 					// 工具块只有圆点、不打任何标记：点的颜色就是结局灯（见 render.ts）
 					const parts = memoryToolTitleParts(outcome);
-					const title = `${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(toolName))}`;
+					// 类型与时间信息挂在标题右侧括号里（用户 2026-12-14 定），muted 槽不抢工具名
+					const meta = state?.titleMeta;
+					const title =
+						`${theme.fg(parts.dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(toolName))}` +
+						(meta ? theme.fg("muted", ` (${meta})`) : "");
 					// 标题行顶格（不挂 BODY_INDENT），所以折行预算就是整个宽度
 					return wrapTextWithAnsi(title, Math.max(1, width || 80));
 				},
@@ -216,14 +229,62 @@ function memoryToolRenderers(toolName: string) {
 		) {
 			// isError 必须从 **context** 读：pi 传给 resultRenderer 的对象是
 			// `{ content, details }`，**没有 isError 字段**（它只在 getRenderContext() 里）。
+			const details = (result?.details ?? {}) as Record<string, unknown>;
 			if (context.state) {
 				context.state.outcome = classifyMemoryToolOutcome(context.isError === true, result?.details);
+				context.state.titleMeta = undefined;
 			}
+			const action = typeof details.action === "string" ? details.action : undefined;
+			const args = (context.args ?? {}) as Record<string, unknown>;
 			const sourceLines = memoryResultText(result ?? {}).split("\n");
-			// 「读一条」的结果是「四行元信息 + 空行 + 正文」（见 render.ts 文件头）。折叠态只画
-			// 元信息头、正文整段收起；其余形状（列表 / 检索命中 / 单句结果）返回 0，走平铺截断。
-			const readSingle = (result?.details as { action?: unknown } | undefined)?.action === "read";
-			const headerLines = readSingle ? memoryReadHeaderLineCount(sourceLines) : 0;
+
+			// 简化形态：memory_read 读一条（有四行元信息头）与 memory_write 成功写入。
+			// 其余形状（列表 / 检索命中 / 单句结果 / declined）走老的 10 行平铺截断。
+			const readSimplified = action === "read" && memoryReadHeaderLineCount(sourceLines) > 0;
+			const readHeader = readSimplified ? parseMemoryReadHeader(sourceLines) : undefined;
+			const writeSimplified = action === "created" || action === "updated";
+
+			const writeName =
+				typeof details.name === "string" ? details.name : typeof args.name === "string" ? args.name : "";
+			const writeDescription = typeof args.description === "string" ? args.description : "";
+			const writeContent = typeof args.content === "string" ? args.content : "";
+			const writeStatus = sourceLines[0] ?? "";
+			const writeLints: string[] = [];
+			if (writeSimplified) {
+				if (Array.isArray(details.lints)) {
+					for (const lint of details.lints) {
+						const text = lint && typeof lint === "object" ? (lint as { text?: unknown }).text : undefined;
+						if (typeof text === "string") writeLints.push(...text.split("\n"));
+					}
+				}
+				// 历史记录 / 无 lints 字段时从结果文本首行之后取回压行
+				if (writeLints.length === 0 && sourceLines.length > 1) {
+					const rest = sourceLines.slice(1).join("\n").trim();
+					if (rest !== "") writeLints.push(...rest.split("\n"));
+				}
+			}
+
+			if (context.state) {
+				if (readSimplified) {
+					context.state.titleMeta =
+						memoryTitleMetaText({ type: readHeader?.type, modified: readHeader?.modified }) || undefined;
+				} else if (writeSimplified) {
+					const type =
+						typeof details.type === "string"
+							? details.type
+							: typeof args.type === "string"
+								? args.type
+								: undefined;
+					context.state.titleMeta =
+						memoryTitleMetaText({
+							type,
+							modified: typeof details.modified === "string" ? details.modified : undefined,
+						}) || undefined;
+				}
+			}
+
+			const simplified = readSimplified || writeSimplified;
+			const readBody = readSimplified ? memoryReadBodyLines(sourceLines) : [];
 			const expanded = options?.expanded === true;
 			// 结果是静态的，按 width 缓存排版（同 plan 块 / 后台任务块）
 			const cache = new Map<number, string[]>();
@@ -236,44 +297,115 @@ function memoryToolRenderers(toolName: string) {
 					// 每视觉行对应的字段名段长（0 = 不是元信息字段行）：只有源行的**首块**能拿到
 					// 上色段（续行不可能是字段名，见 render.ts）。
 					const rowKeyLengths: number[] = [];
-					// 头行与正文分开折行：头行数要在**折行之前**数（源行），折完就对不上源行边界了
-					let headRows = 0;
-					sourceLines.forEach((line, index) => {
+					// 已按字段分段上好色的视觉行（列表条目 / 检索命中标题）：折行由
+					// wrapTextWithAnsi 带着 SGR 走（续行重开活动色），不再套一层 text 槽。
+					const rowPreColored: boolean[] = [];
+					let hidden = 0;
+
+					const pushWrapped = (line: string, keyed: boolean) => {
 						// 空行也占一行（wrapTextWithAnsi("") → [""]）：段落间距是可读性的一部分
 						const wrapped = wrapTextWithAnsi(line, bodyWidth);
-						if (index < headerLines) headRows += wrapped.length;
-						const keyLength = index < headerLines ? memoryMetaKeyLength(line) : 0;
+						const keyLength = keyed ? memoryMetaKeyLength(line) : 0;
 						wrapped.forEach((fragment, fragmentIndex) => {
 							rows.push(fragment);
 							// 窄终端下折行可能把字段名本身切开，只有切点落在首块内才能安全 slice
 							const paintable = fragmentIndex === 0 && keyLength > 0 && keyLength <= fragment.length;
 							rowKeyLengths.push(paintable ? keyLength : 0);
+							rowPreColored.push(false);
 						});
-					});
+					};
+					const pushSegmented = (segments: readonly MemoryRowSegment[]) => {
+						// 名字 syntaxKeyword / 括号元信息 muted / 其余 text，逐段上色后再拆行：
+						// wrapTextWithAnsi 会把活动色带到折出的续行上。
+						const colored = segments.map((segment) => theme.fg(segment.slot, segment.text)).join("");
+						for (const fragment of wrapTextWithAnsi(colored, bodyWidth)) {
+							rows.push(fragment);
+							rowKeyLengths.push(0);
+							rowPreColored.push(true);
+						}
+					};
+					const countWrapped = (lines: readonly string[]): number => {
+						let count = 0;
+						for (const line of lines) count += wrapTextWithAnsi(line, bodyWidth).length;
+						return count;
+					};
+
+					if (simplified) {
+						const nameValue = readSimplified ? (readHeader?.name ?? "") : writeName;
+						const descriptionValue = readSimplified ? (readHeader?.description ?? "") : writeDescription;
+						pushWrapped(`name: ${nameValue}`, true);
+						const descriptionLine = `description: ${descriptionValue}`;
+						if (expanded) {
+							// 展开态（ctrl+o）：description 完整折行，正文也全画；类型 / 时间只在标题里
+							pushWrapped(descriptionLine, true);
+							if (readSimplified) {
+								if (readBody.length > 0) {
+									pushWrapped("", false);
+									for (const line of readBody) pushWrapped(line, false);
+								}
+							} else {
+								if (writeStatus !== "") pushWrapped(writeStatus, false);
+								for (const lintLine of writeLints) pushWrapped(lintLine, false);
+								if (writeContent !== "") {
+									pushWrapped("", false);
+									for (const line of writeContent.split("\n")) pushWrapped(line, false);
+								}
+							}
+						} else {
+							// 折叠态 description 固定占一行，超宽在可见宽度处截断补 …（不交给折行）
+							const single = truncateSingleLine(descriptionLine, bodyWidth);
+							rows.push(single);
+							const singleKeyLength = memoryMetaKeyLength(single);
+							rowKeyLengths.push(
+								singleKeyLength > 0 && singleKeyLength <= single.length ? singleKeyLength : 0,
+							);
+							// 回压 lints 是警告，折叠态也照旧可见
+							if (writeSimplified) {
+								for (const lintLine of writeLints) pushWrapped(lintLine, false);
+							}
+							if (readSimplified) {
+								// 空行 + 正文整段收起
+								hidden = readBody.length > 0 ? 1 + countWrapped(readBody) : 0;
+							} else {
+								const statusRows = writeStatus === "" ? 0 : countWrapped([writeStatus]);
+								const contentRows =
+									writeContent === "" ? 0 : 1 + countWrapped(writeContent.split("\n"));
+								hidden = statusRows + contentRows;
+							}
+						}
+					} else {
+						for (const line of sourceLines) {
+							if (action === "list") pushSegmented(memoryListEntrySegments(line));
+							else if (action === "search") pushSegmented(memorySearchHeadingSegments(line));
+							else pushWrapped(line, false);
+						}
+					}
 					if (rows.every((row) => row.trim() === "")) {
 						cache.set(width, []);
 						return [];
 					}
-					// 预览截断：非展开态裁到视觉行上限，提示行挂在被裁正文的末尾。
-					// 展开态（ctrl+o）不裁。截断按折行后的视觉行数算（与树前缀同口径）。
-					// 「读一条」的折叠态只留元信息头（正文整段收起），见 render.ts 的 memoryPreviewRows。
 					let visible = rows;
-					let hidden = 0;
-					if (!expanded) {
-						const preview = memoryPreviewRows(rows.length, headRows);
+					let visibleKeyLengths = rowKeyLengths;
+					let visiblePreColored = rowPreColored;
+					if (!simplified && !expanded) {
+						const previewLimit = action === "search" ? SEARCH_PREVIEW_MAX_LINES : PREVIEW_MAX_LINES;
+						const preview = memoryPreviewRows(rows.length, 0, previewLimit);
 						visible = rows.slice(0, preview.visibleRows);
+						visibleKeyLengths = rowKeyLengths.slice(0, preview.visibleRows);
+						visiblePreColored = rowPreColored.slice(0, preview.visibleRows);
 						hidden = preview.hiddenRows;
 					}
 					// 前缀按**折行 + 截断之后**的视觉行数算：折行碎片与截断提示行各算独立行，
 					// 否则一个折成三行的长句会在第一片就画上 `└`，看着像树提前结束了。
 					const lineCount = visible.length + (hidden > 0 ? 1 : 0);
 					const prefixes = memoryResultTreePrefixes(lineCount);
-					// 元信息头的字段名（name/type/modified/description）走 syntaxKeyword（与 bash 命令选项、
+					// 元信息头的字段名（name/description）走 syntaxKeyword（与 bash 命令选项、
 					// /theme 预览里的关键字同一支笔），冒号后的值仍是 text；两段各自成一段 SGR。
 					const lines = visible.map((row, index) => {
-						const keyLength = rowKeyLengths[index] ?? 0;
-						const body =
-							keyLength > 0
+						const keyLength = visibleKeyLengths[index] ?? 0;
+						const body = visiblePreColored[index]
+							? row
+							: keyLength > 0
 								? theme.fg("syntaxKeyword", row.slice(0, keyLength)) + theme.fg("text", row.slice(keyLength))
 								: theme.fg("text", row);
 						return BODY_INDENT + theme.fg("dim", prefixes[index] ?? TREE_PIPE) + body;
@@ -353,11 +485,12 @@ export default function memory(pi: ExtensionAPI): void {
 				return textResult("Both description and content are required.", { action: "rejected", name });
 			}
 			const existing = readMemory(dir, name);
+			const modified = new Date().toISOString();
 			const serialized = serializeMemoryFile({
 				name,
 				description,
 				type,
-				modified: new Date().toISOString(),
+				modified,
 				body: content,
 			});
 			const result = await withFileMutationQueue(path.join(dir, INDEX_FILENAME), async () => {
@@ -389,6 +522,7 @@ export default function memory(pi: ExtensionAPI): void {
 					action: existing ? "updated" : "created",
 					name,
 					type,
+					modified,
 					totalCount: result.totalCount,
 					lints,
 				},

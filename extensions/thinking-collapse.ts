@@ -47,19 +47,23 @@
  *
  * ## `/thinkflow on | off`：两种加载动效
  *
- *   - `off`（**出厂默认**）—— **摘要 spinner**（用户 2026-12-08 重新定义了这一模式）：这一行
- *     **不再承载流式文本**，屏幕上是一句滞定的摘要，灯每扫过一趟就换一次。摘要从流式到达的
- *     原文里**抽**（完全离线，不调模型，见 `./thinking-collapse/summary.ts`）：跳过
- *     `Let me` / `So` / `Now` 这类过程话，只保留带断言形态的完整句，取最后一个。
- *     首帧抽不到就退回到**原文首行**（用户要求：Think 不能空），之后由灯光的趟号驱动重算。
+ *   - `off`（**出厂默认**）—— **摘要 spinner**（用户 2026-12-08 定，2026-12-15 改切换节拍）：
+ *     这一行**不再承载流式文本**，屏幕上是一句滞定的摘要。摘要从流式到达的原文里**抽**
+ *     （完全离线，不调模型，见 `./thinking-collapse/summary.ts`）：跳过 `Let me` / `So` /
+ *     `Now` 这类过程话，只保留带断言形态的完整句，取最后一个。切换**不跟灯光绑定**，
+ *     而是每次换句后抽一个随机冷却：`[0.4s, 1.1s]` 分段加权，`[0.4s, 0.7s]` 占 3/4、
+ *     `(0.7s, 1.1s]` 占 1/4（中位数 0.6s，用户 2026-12-15 定）；
+ *     冷却期里的新候选只留最新一句，到点才换。首帧抽不到就退回到**原文首行**
+ *     （用户要求：Think 不能空）。
  *   - `on` —— 一条连续横向滚动的行：文字像水流一样从右往左涌进来，行尾永远
  *     是最新 token（`window.ts` 的 `buildThinkingWindow`）。**这个模式没有任何变化。**
  *
  * 两种模式都**恰好一行**，都扣同样的右侧留白（`RIGHT_INSET` = 3 列）。
  *
- * 切换点的实现散布在两层，别只看一处：transformer 负责「这一帧长什么样」，而真正的**内容切换**
+ * 切换点的实现散布在两层，别只看一处：transformer 负责「这一帧长什么样」，而内容替换
  * 在渲染层补丁（`light-render.ts` 的 `onLightPass` → 本文件的 `summaryFrameLine`）——
- * 因为灯的位置只由时间决定（`lightCenterAt`），transformer 拿不到逐帧时钟。
+ * pi-tui 的 `Markdown` 对同文本相同宽度走渲染缓存，灯光推帧时不会再跑 transformer；
+ * 两层共用同一份按稳定段键存的状态（`advanceSummary` 纯函数）。
  *
  * 状态落盘在 `~/.pi/agent/thinkflow.json`（`{"scroll": true|false}`，见
  * `./thinking-collapse/thinkflow.ts`）；`PI_THINKFLOW=on|off` 只改**初始值**（写盘值优先，
@@ -179,8 +183,9 @@ export default function (pi: ExtensionAPI) {
 		measure: visibleWidth,
 		colorOps: lightColorOpsFrom(piTui),
 		resolveTheme: () => lightTheme,
-		// 摘要 spinner：灯每扫过一趟就推进一次摘要（用户 2026-12-08 定）。
-		// 这一层必须同步且极便宜 —— `advanceSummary` 是纯函数，同一趟内直接返回同一个对象。
+		// 摘要 spinner：每帧带标记的行都会经过这里；切换节拍由状态自己的随机冷却决定
+		// （与灯光趟号解耦，见 summary.ts）。这一层必须同步且极便宜 —— 冷却期内
+		// `advanceSummary` 是纯函数、原样返回同一个对象。
 		onLightPass: ({ sweepCols, elapsedMs, key }) => summaryFrameLine(sweepCols, elapsedMs, key),
 	});
 
@@ -244,11 +249,24 @@ export default function (pi: ExtensionAPI) {
 		const text = summaryTextByKey.get(key);
 		if (text === undefined) return null;
 		const prev = summaryStates.get(key);
-		const next = advanceSummary(prev, text, elapsedMs, LIGHT_SWEEP_TIMING.periodMs);
+		const next = advanceSummary(prev, text, elapsedMs);
 		if (next !== prev) summaryStates.set(key, next);
 		// 首帧抽不到摘要 ⇒ 退回首行原文（用户要求三：Think 不能空）
 		const fallback = text === "" ? "" : firstRowFallback(text, sweepCols);
-		return writeSummaryLine(next.summary, fallback, sweepCols);
+		const line = writeSummaryLine(next.summary, fallback, sweepCols);
+		// 替整行时保留 pi 给 thinking 块的默认文字色（`thinkingText`）：正常路径由 pi 的
+		// `defaultTextStyle.color` 加上，但整行替换绕过了那一层（关灯 / 无上色器时最明显）。
+		return applyThinkingTextColor(line);
+	}
+
+	/** 把 pi 给 thinking 块的默认文字色套到一行上；主题拿不到或应用失败时原样返回。 */
+	function applyThinkingTextColor(line: string): string {
+		if (!ansiCapable() || lightTheme === undefined) return line;
+		try {
+			return lightTheme.fg("thinkingText", line);
+		} catch {
+			return line;
+		}
 	}
 
 	/**
@@ -268,7 +286,7 @@ export default function (pi: ExtensionAPI) {
 		return truncateTail(first, budget.contentWidth, visibleWidth);
 	}
 
-	/** 登记一条原文（带容量上限，`Map` 保持插入顺序）。 */
+	/** 登记一条原文（带容量上限，`Map` 保持插入顺序）；被挤掉的键连同摘要状态一起清。 */
 	function rememberSummaryText(key: string, text: string): void {
 		summaryTextByKey.delete(key);
 		summaryTextByKey.set(key, text);
@@ -276,6 +294,7 @@ export default function (pi: ExtensionAPI) {
 			const oldest = summaryTextByKey.keys().next();
 			if (oldest.done) break;
 			summaryTextByKey.delete(oldest.value);
+			summaryStates.delete(oldest.value);
 		}
 	}
 
@@ -342,13 +361,14 @@ export default function (pi: ExtensionAPI) {
 	let flowState: { rows: number; width: number; phase: "settle" } | undefined;
 
 	/**
-	 * `/thinkflow off` 的摘要节拍状态（每条 live 消息一个）。
+	 * `/thinkflow off` 的摘要切换状态（每个段键一份）。
 	 *
-	 * 为什么现在按**段键**存而不是单个槽：渲染器拿不到消息身份 / contentIndex（见 `thought.ts`
-	 * 头部），而同一时刻屏幕上也只有一条 thinking 行 —— 但恢复会话时多条历史消息会先后被渲染，
-	 * 残留的槽会让它们共用一份摘要。所以按 `thoughtRunKey` 分开存，与秒数表同一个口径。
+	 * 流式期间用**稳定段键**（`liveSummaryKey`，`thinking_start` 时分配）—— 以前用内容哈希
+	 * （`thoughtRunKey`），每个 token 都变 ⇒ 冷却状态每次从零开始、每帧都能切摘要（晃动眼的根因）。
+	 * 定型后的历史 / 恢复行用内容哈希（文本固定）。恢复会话时多条历史消息会先后渲染，
+	 * 所以不能共用一个全局槽。
 	 *
-	 * 容量与 `RUN_DURATION_LIMIT` 同一量级：一个会话几百条消息，不封顶就是一条永不收缩的内存。
+	 * 容量与 `SUMMARY_STATE_LIMIT` 一致，靠 `rememberSummaryText` 挤掉最老键时同步裁剪。
 	 */
 	const summaryStates = new Map<string, SummaryAdvance>();
 	/** 摘要状态表的容量上限（超出丢最老的，`Map` 保持插入顺序）。 */
@@ -378,8 +398,10 @@ export default function (pi: ExtensionAPI) {
 
 		const label = budget.label;
 		if (label === "") return content;
-		// 标签要正常字形（关掉 pi 给的斜体再开回来），与 `buildThinkingRowView` 同一套
-		return ansiCapable() ? ITALIC_OFF + label + ITALIC_ON + content : label + content;
+		// 整行斜体（含 `Think: ` 标签）：pi 给 thinking 块的默认样式本就是斜体，经 Markdown 渲染用
+		// chalk 包上 `\x1b[3m…\x1b[23m` —— 而 chalk 会把行内的 `\x1b[23m` 换回 `\x1b[3m`，所以改动前
+		// 屏幕上的标签实际一直是斜体。灯光整行替换路径绕过了那层默认样式，这里显式夹上开关保持一致。
+		return ansiCapable() ? ITALIC_ON + label + content + ITALIC_OFF : label + content;
 	}
 
 	/**
@@ -399,6 +421,25 @@ export default function (pi: ExtensionAPI) {
 	 * 一旦对不上就是**整段都不换摘要**（比这个边缘情形差得多），所以不做。
 	 */
 	let thinkingStreaming = false;
+
+	/**
+	 * 流式 thinking 的**稳定段键**（`thinking_start` / 首个 delta 时分配，整个段不变）。
+	 *
+	 * 为什么不能按内容哈希：markdown 每个 token 都在变，内容哈希也跟着变 ⇒ 摘要状态每次拿到
+	 * 新的空状态，冷却期形同虚设、每帧都可能换摘要。段键稳定后状态才能跨帧保持。
+	 */
+	let liveSummaryKey: string | undefined;
+	let summaryRunSeq = 0;
+
+	/**
+	 * 分配一个新的流式段键。**只用十六进制字符**（`f` 前缀 + 序号）：灯光标记的内容约定
+	 * 就是「ASCII 十六进制与 `:`」（见 `light.ts` 的 `encodeLightMark`），老历史键以长度
+	 * 数字开头，`f` 前缀保证永不与它们撞上。
+	 */
+	function nextLiveSummaryKey(): string {
+		summaryRunSeq += 1;
+		return `f${summaryRunSeq.toString(16)}`;
+	}
 
 	/**
 	 * 当前 thinking 段里已经写下的原文（按 contentIndex 分槽）。`thinking_end` 与
@@ -440,6 +481,7 @@ export default function (pi: ExtensionAPI) {
 		runStartedAt.clear();
 		runDurations.clear();
 		flowState = undefined;
+		liveSummaryKey = undefined;
 	}
 
 	/**
@@ -630,6 +672,10 @@ export default function (pi: ExtensionAPI) {
 		switch (streamEvent?.type) {
 			case "thinking_start":
 			case "thinking_delta":
+				// 稳定段键：`thinking_start` 必开新段；不发 start 的后端在首个 delta 补一个。
+				if (streamEvent.type === "thinking_start" || liveSummaryKey === undefined) {
+					liveSummaryKey = nextLiveSummaryKey();
+				}
 				thinkingStreaming = true;
 				// 段计时：起点只认**第一次**看到这个 contentIndex 的时刻（`thinking_start` 优先，
 				// 不发 start 的后端退到第一个 delta）。
@@ -688,7 +734,7 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(
 					next
 						? "Thinkflow: on (one rolling line, newest token at the tail)"
-						: "Thinkflow: off (one summary line, advanced once per light sweep)",
+						: "Thinkflow: off (one summary line, switches on a random 1.0-2.0s cooldown)",
 					"info",
 				);
 				return;
@@ -728,31 +774,34 @@ export default function (pi: ExtensionAPI) {
 			return buildThinkingWindow(markdown, context.availableWidth, visibleWidth, useAnsi);
 		}
 
-		// 行行模式 = **摘要 spinner**（用户 2026-12-08 定，重新设计了这一模式）：
+		// 行行模式 = **摘要 spinner**（用户 2026-12-08 定；2026-12-15 改成随机冷却切换，
+		// 与灯光趟号解耦）：
 		//
-		// 这一行**不再跟随 token 增长**。屏幕上是一句滞定的摘要，灯每扫过一趟就推进一次候选。
-		// 真正的内容切换发生在渲染补丁里（`onLightPass` → `summaryFrameLine`）—— 因为灯的位置
-		// 只由时间决定，transformer 拿不到逐帧时钟。
+		// 这一行**不再跟随 token 增长**。屏幕上是一句滞定的摘要，切换节奏由摘要状态自己的
+		// 随机冷却决定（每次换句后抽 [0.4s, 1.1s]，下段 [0.4s, 0.7s] 占 3/4、上段 1/4，中位数 0.6s）—— 冷却期内的新候选只留最新一句。
+		// 真正的内容替换也会在渲染补丁里发生（`onLightPass` → `summaryFrameLine`）—— 因为
+		// pi-tui 的 `Markdown` 对同文本同宽度走缓存，灯光推帧时不再跑 transformer。
 		//
-		// 这里只做三件事：记录本条消息的段键与原文（供 `summaryFrameLine` 用）、挂标记、开灯。
-		// 出口内容是**首帧占位**：这一帧抽得到就显示摘要，抽不到就是首行原文（用户要求三：
-		// Think 不能空）。之后每一帧由补丁按趟号重算。
+		// 这里做三件事：用稳定段键登记本条原文（供 `summaryFrameLine` 用）、推进一次摘要状态、
+		// 挂标记并开灯。出口内容是**首帧占位**：这一帧抽得到就显示摘要，抽不到就是首行原文
+		// （用户要求三：Think 不能空）。
 		//
 		// 标记必须挂在**行尾**：挂行首会被 marked 当正文吃掉，还会拆开 `_x_` / `~~x~~` 配对（实测）。
 		const budget = rowBudget(context.availableWidth, visibleWidth);
 
-		// 段键 = 这一条 markdown 的归一哈希（与 `thought.ts` 的秒数表同一个口径），所以摘要状态
-		// 也跟着同一条「连续 thinking 块」走 —— 恢复会话 / 交错思考都不会串到另一段去。
+		// 段键：流式期间必须是**稳定段键**（`liveSummaryKey`，不随 token 变）—— 用内容哈希的话
+		// 每个 token 一个新键，冷却状态每次从空开始、每帧都能换摘要。定型后的历史 / 恢复行
+		// 文本固定，继续用 `thoughtRunKey` 的内容哈希（与 `thought.ts` 的秒数表同一口径）。
 		// 登记「段键 → 原文」：渲染补丁按标记里的键回来查这一段该显示什么。
-		const key = thoughtRunKey(markdown);
+		const key = thinkingStreaming && liveSummaryKey !== undefined ? liveSummaryKey : thoughtRunKey(markdown);
 		rememberSummaryText(key, markdown);
 
 		const state = summaryStates.get(key);
-		const advanced = advanceSummary(state, markdown, lightElapsedMs(), LIGHT_SWEEP_TIMING.periodMs);
+		const advanced = advanceSummary(state, markdown, lightElapsedMs());
 		if (advanced !== state) summaryStates.set(key, advanced);
 		const fallback = markdown === "" ? "" : firstRowFallback(markdown, budget.width);
-		// 摘要行**不自带斜体开关**（`writeSummaryLine` 里已按 `ansiCapable()` 处理标签字形）——
-		// pi 给 thinking 块的默认样式本来就带 italic，与 `thought.ts` 的回具同一套取舍。
+		// 整行斜体开关（`writeSummaryLine` 里按 `ansiCapable()` 处理，含 `Think: ` 标签）——
+		// 与 pi 给 thinking 块的默认斜体样式一致。
 		const line = writeSummaryLine(advanced.summary, fallback, budget.width);
 
 		// 屏幕上就是 Think 行 ⇒ 开灯（推帧由 `armLight` 负责，它看的是同一个「有没有 Think 行」）

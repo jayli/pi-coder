@@ -61,6 +61,65 @@ export function contentWidth(totalWidth: number): number {
 	return Math.max(1, totalWidth - CONTENT_OFFSET);
 }
 
+/** 折叠态代码最多显示的逻辑行数（用户 2026-12-15 定；超出折叠、不折行）。 */
+export const CODE_PREVIEW_LINES = 4;
+/** 折叠态嵌套调用清单最多显示的条数（沿用内置渲染器的 8 条）。 */
+export const CALL_PREVIEW_COUNT = 8;
+/** 折叠态调用参数的最大字符数（沿用内置渲染器的 80 字符）。 */
+const COLLAPSED_ARGS_CHARS = 80;
+
+/** 调用耗时：`158ms` / `1.2s`（与内置 codemode 渲染器一致）。 */
+export function formatCallDuration(ms: number | undefined): string {
+	if (ms === undefined) return "";
+	return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+/** `Took`/`Elapsed` 的耗时格式（与内置工具页脚一致）。 */
+export function formatElapsedDuration(ms: number): string {
+	const seconds = ms / 1000;
+	if (seconds < 60) return `${seconds.toFixed(1)}s`;
+	const totalSeconds = Math.floor(seconds);
+	const minutes = Math.floor(totalSeconds / 60);
+	const remainder = totalSeconds % 60;
+	if (minutes < 60) return `${minutes}m ${remainder}s`;
+	return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${remainder}s`;
+}
+
+/** 费用：大额两位小数，分位以下保留两位有效数字（与内置渲染器一致）。 */
+export function formatCost(cost: number): string {
+	return `$${cost >= 0.01 ? cost.toFixed(2) : cost.toPrecision(2)}`;
+}
+
+function callStatusIcon(status: string | undefined, theme: { fg: (color: string, text: string) => string }): string {
+	switch (status) {
+		case "running":
+			return theme.fg("warning", "…");
+		case "ok":
+			return theme.fg("success", "✓");
+		case "error":
+			return theme.fg("error", "✗");
+		case "cancelled":
+			return theme.fg("muted", "⊘");
+		default:
+			return "";
+	}
+}
+
+/** 折叠态的一条嵌套调用 —— 单行，参数裁到 80 字符（与内置折叠态同口径）。 */
+export function formatCollapsedCall(
+	call: { name?: string; args?: string; status?: string; durationMs?: number; cost?: number },
+	theme: { fg: (color: string, text: string) => string },
+): string {
+	const rawArgs = typeof call.args === "string" ? call.args : "";
+	const args = rawArgs.length > COLLAPSED_ARGS_CHARS ? `${rawArgs.slice(0, COLLAPSED_ARGS_CHARS - 3)}...` : rawArgs;
+	let line = `${callStatusIcon(call.status, theme)} ${theme.fg("toolTitle", call.name ?? "")}`;
+	if (args) line += ` ${theme.fg("muted", args)}`;
+	const duration = formatCallDuration(call.durationMs);
+	if (duration) line += ` ${theme.fg("dim", duration)}`;
+	if (call.cost) line += ` ${theme.fg("dim", formatCost(call.cost))}`;
+	return line;
+}
+
 /** 去掉 SGR 转义序列 —— 行里可能只有颜色序列。 */
 function stripSgr(text: string): string {
 	return text.replace(/\x1b\[[0-9;]*m/g, "");

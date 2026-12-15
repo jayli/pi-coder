@@ -84,6 +84,8 @@ interface LoadedExtension {
 	tools: Map<string, { definition: ToolDefinitionLike }>;
 	commands: Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>;
 	messageRenderers: Map<string, unknown>;
+	/** `pi.registerEntryRenderer` 注册的渲染器（按 customType）。 */
+	entryRenderers?: Map<string, unknown>;
 	/** `pi.registerToolRenderer` 注册的解析器（按加载顺序串联）。 */
 	toolRenderers?: Array<(toolName: string, next: () => unknown) => unknown>;
 }
@@ -93,16 +95,26 @@ interface SentMessage {
 	options?: { triggerTurn?: boolean; deliverAs?: string };
 }
 
+interface TestBusLike {
+	on(channel: string, handler: (data: unknown) => void): () => void;
+	emit(channel: string, data: unknown): void;
+}
+
 interface Harness {
 	root: string;
 	projectDir: string;
 	logRoot: string;
 	extension: LoadedExtension;
+	bus: TestBusLike;
 	notifies: Array<{ text: string; level?: string }>;
 	statuses: Map<string, string | undefined>;
 	/** 每一次 setStatus 调用的完整记录（dock 测试要数次数 / 看时序）。 */
 	statusSets: Array<{ key: string; text: string | undefined }>;
 	sent: SentMessage[];
+	/** `pi.appendEntry` 的记录（通知上屏走它）。 */
+	entries: Array<{ customType: string; data: any }>;
+	/** `ctx.hasUI`：无 UI 模式（`pi -p` / rpc）不该写只给屏幕看的 entry。 */
+	hasUI: boolean;
 	idle: boolean;
 	tool(name: string, params: unknown): Promise<{ text: string; details: any }>;
 	command(args: string): Promise<void>;
@@ -172,7 +184,8 @@ async function loadHarness(): Promise<Harness> {
 		else process.env.PI_BACKGROUND_TASKS_DOCK_LINGER_MS = savedLinger;
 	});
 
-	const loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], projectDir, agentDir, pi.createEventBus());
+	const bus = pi.createEventBus() as TestBusLike;
+	const loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], projectDir, agentDir, bus);
 	assert.deepEqual(loaded.errors, [], "pi 的扩展加载器不应该报错");
 	const extension = loaded.extensions[0];
 	assert.ok(extension, "应该加载到 background-tasks 扩展");
@@ -182,10 +195,13 @@ async function loadHarness(): Promise<Harness> {
 		projectDir,
 		logRoot,
 		extension,
+		bus,
 		notifies: [],
 		statuses: new Map(),
 		statusSets: [],
 		sent: [],
+		entries: [],
+		hasUI: true,
 		idle: true,
 		tool: async () => ({ text: "", details: undefined }),
 		command: async () => {},
@@ -198,10 +214,16 @@ async function loadHarness(): Promise<Harness> {
 	loaded.runtime.sendMessage = (message: SentMessage["message"], options?: SentMessage["options"]) => {
 		harness.sent.push({ message, options });
 	};
+	// 同理：`appendEntry` 在加载期是抛错桩，通知上屏靠它，接上录制器。
+	loaded.runtime.appendEntry = (customType: string, data: unknown) => {
+		harness.entries.push({ customType, data });
+	};
 
 	const ctx = {
 		mode: "tui",
-		hasUI: true,
+		get hasUI() {
+			return harness.hasUI;
+		},
 		cwd: projectDir,
 		isIdle: () => harness.idle,
 		signal: undefined,
@@ -404,7 +426,12 @@ test("任务结束：注入 <background-task-notification> 并 triggerTurn 唤�
 
 	const sent = h.sent[0];
 	assert.equal(sent.message.customType, "background-task");
-	assert.equal(sent.message.display, true, "通知要对用户可见（CC 的 hook feedback 同形）");
+	// 模型侧消息**不上屏**（用户 2026-12-13 定）：屏幕交给 custom entry（`finishTask` 里
+	// `appendEntry`），这条只负责把文本交给模型。
+	assert.equal(sent.message.display, false, "模型侧消息不上屏，屏幕由 custom entry 负责");
+	assert.equal(h.entries.length, 1, "屏幕侧恰好一个 entry");
+	assert.equal(h.entries[0]!.customType, "background-task-notice");
+	assert.equal(h.entries[0]!.data.head, true, "本组第一个通知是 head");
 	assert.match(sent.message.content, /<background-task-notification>/);
 	assert.match(sent.message.content, /bg_1/);
 	assert.match(sent.message.content, /finished successfully \(exit 0\)/);
@@ -1623,11 +1650,21 @@ test("日志行永不折行：太长就把前面换成 …，树仍然只多一�
 		.render(80)
 		.map(plain);
 
-	// 正文四行（bg_2 / offset / Log / 空行）+ hello：Log 那一行**不得**折成两行
-	assert.equal(lines.length, 5, `Log 行折行了：${JSON.stringify(lines)}`);
-	assert.match(lines[2]!, /^  │ Log:\u2026/, `Log 行应缩略成 Log:…：${JSON.stringify(lines[2])}`);
-	assert.ok(lines[2]!.includes("bg_2.log"), `尾部路径要留着：${JSON.stringify(lines[2])}`);
-	assert.ok(plain(lines[2]!).length <= 80, `缩略后不超宽：${JSON.stringify(lines[2])}`);
+	// 折叠态（用户 2026-12-13 定）：status / Log / 空行 / 摘要行 —— offset 行不画、正文压成摘要。
+	// Log 那一行**不得**折成两行（那才是这条用例的回归点）。
+	assert.equal(lines.length, 4, `Log 行折行了：${JSON.stringify(lines)}`);
+	assert.match(lines[1]!, /^ {2}│ Log:\u2026/, `Log 行应缩略成 Log:…：${JSON.stringify(lines[1])}`);
+	assert.ok(lines[1]!.includes("bg_2.log"), `尾部路径要留着：${JSON.stringify(lines[1])}`);
+	assert.ok(plain(lines[1]!).length <= 80, `缩略后不超宽：${JSON.stringify(lines[1])}`);
+	assert.equal(lines[3], "  └ … (1 line, ctrl+o to expand)", `摘要行是末行：${JSON.stringify(lines[3])}`);
+	// 展开态：Log 行同样不折行，且正文全画
+	const expandedLines = definition
+		.renderResult(result, { expanded: true, isPartial: false }, plainTheme, renderContext())
+		.render(80)
+		.map(plain);
+	const logRow = expandedLines.find((line: string) => line.includes("Log:"))!;
+	assert.match(logRow, /^ {2}[│└] Log:\u2026/, `展开态 Log 行也不折行：${JSON.stringify(logRow)}`);
+	assert.ok(expandedLines.join("\n").includes("hello"), "展开态正文全画");
 	await h.shutdown();
 });
 
@@ -1997,57 +2034,600 @@ test("dock：弹窗期间连事件驱动的那一下也不发布（终态通知�
 	await h.shutdown();
 });
 
-// ── 结轮提示（本轮已结束 + 任务仍在跑）────────────────────────────────────
+// ── 单行 dock（第二行的结轮提示 2026-12-13 已去掉）─────────────────────────
 
-/** 取 dock 值的第二行；只有一行时返回 undefined。 */
-function noteLine(h: Harness): string | undefined {
-	const value = h.statuses.get(DOCK_KEY);
-	if (!value) return undefined;
-	return value.split("\n")[1];
-}
-
-test("dock：agent_settled 后给跑满阈值的任务补第二行，agent_start 再清掉", { skip }, async () => {
-	// 阈值设小：任务是真长跑（sleep），但我们不想真等 5s。
-	process.env.PI_BACKGROUND_TASKS_TURN_NOTE_MS = "300";
+test("dock：长跑任务在结轮前后都只有一行，不再补 `└ Task is still running`", { skip }, async () => {
 	const h = await loadHarness();
 	await h.tool("run_in_background", { command: "sleep 30" });
+	assert.equal(h.statuses.get(DOCK_KEY)!.includes("\n"), false, "本轮进行中也只有一行");
 
-	// 本轮进行中：只有一行，绝不说「本轮已结束」。
-	assert.equal(noteLine(h), undefined, "本轮进行中不该有第二行");
-
-	await fire(h, "agent_settled");
-	// 任务还没跑满阈值 → 仍然只有一行。
-	assert.equal(noteLine(h), undefined, "没跑满阈值不该有第二行");
-
-	// 过了阈值：下一帧重绘（秒级 tick）就补上那句提示。
-	await waitFor(() => noteLine(h) !== undefined, 6000, "阈值过后补第二行");
-	assert.match(noteLine(h)!, /Task is still running/);
-	// harness 的 theme 是着色的（其它用例断言 `warning(running)` 同源），所以 `└` 外面
-	// 包着 dim(...)；只断言图形与缩进位置，不断言颜色包裹的写法。
-	assert.match(noteLine(h)!, /^\s+\S*\(?\u2514/, "第二行以 └ 开头（带缩进）");
-	assert.match(noteLine(h)!, /dim\(\u2514\)/, "└ 单独取 dim 槽");
-	assert.match(h.statuses.get(DOCK_KEY)!, /running/, "第一行仍然报告任务在跑");
-
-	// 新一轮开始：那句话立刻变假，必须消失。
+	// 真轮次事件照前发一遍：扩展不再订阅它们，dock 不能因此多出行。
 	await fire(h, "agent_start");
-	assert.equal(noteLine(h), undefined, "新轮开始后第二行必须消失");
-	await h.shutdown();
-});
-
-test("dock：终态任务不会被补上「本轮已结束」（驻留窗口里不需要那句话）", { skip }, async () => {
-	process.env.PI_BACKGROUND_TASKS_TURN_NOTE_MS = "0";
-	const h = await loadHarness();
-	await h.tool("run_in_background", { command: "echo done-quick" });
-	await waitFor(() => h.sent.length > 0, 8000, "任务结束");
 	await fire(h, "agent_settled");
-	assert.match(h.statuses.get(DOCK_KEY) ?? "", /exit 0/, "驻留窗口内还看得见终态行");
-	assert.equal(noteLine(h), undefined, "终态任务不该有第二行");
+	await waitFor(() => h.statuses.get(DOCK_KEY)?.includes("running") === true, 6000, "dock 仍在报 running");
+	const value = h.statuses.get(DOCK_KEY)!;
+	assert.equal(value.includes("\n"), false, "结轮后仍然只有一行");
+	assert.equal(value.includes("Task is still running"), false);
+	assert.equal(value.includes("\u2514"), false, "`└` 不再出现");
 	await h.shutdown();
 });
 
-test("dock：注册了 agent_start / agent_settled 两个回合钩子", { skip }, async () => {
+test("dock：不再订阅 agent_start / agent_settled（文案与轮次无关）", { skip }, async () => {
 	const h = await loadHarness();
-	assert.ok(h.extension.handlers.get("agent_start")?.length, "必须注册 agent_start");
-	assert.ok(h.extension.handlers.get("agent_settled")?.length, "必须注册 agent_settled");
+	assert.equal(h.extension.handlers.get("agent_start"), undefined, "不注册 agent_start");
+	assert.equal(h.extension.handlers.get("agent_settled"), undefined, "不注册 agent_settled");
+	await h.shutdown();
+});
+
+// =============================================================================
+// 连续 run_in_background 折叠成一整块（用户 2026-12-13 定）
+// =============================================================================
+
+/** 触发一个带 payload 的扩展事件（ctx 用 harness 里那只）。 */
+async function fireEvent(h: Harness, event: string, payload: unknown): Promise<void> {
+	for (const handler of h.extension.handlers.get(event) ?? []) await handler(payload, {});
+}
+
+/**
+ * 一次「会话开新的一轮」：真 pi 在任何消息之前一定先发 session_start。
+ *
+ * 折叠分组挂在 `globalThis` 单例上（跨会话／跨测试存活），所以每个用例都必须先走这一步
+ * 把上一用例的成员表清掉，否则 id 会串到前一个用例的组里（真会话里 id 唯一，测试里不是）。
+ */
+async function startFreshSession(h: Harness, entries: unknown[] = []): Promise<void> {
+	for (const handler of h.extension.handlers.get("session_start") ?? []) {
+		await handler({ reason: "new" }, { sessionManager: { getSessionId: () => "test-session", buildContextEntries: () => entries } });
+	}
+}
+
+/** 造一条 assistant 消息（content 块按顺序）。 */
+function assistantMessage(...content: unknown[]) {
+	return { role: "assistant", content };
+}
+
+/**
+ * run_in_background 的一条结果 —— 与 `execute` 写出的形状一致：正文三行 **+ 完整表格快照**。
+ *
+ * `taskCount` 决定快照里有几个任务（真实执行时是当时的整张注册表），所以测「多任务折叠」
+ * 时正文会被压成汇总行、表照画；传 0 可以造「没有快照」的旧形状。
+ */
+function runResult(id: string, taskCount = 0) {
+	const startedAt = 1_000_000;
+	const tasks = Array.from({ length: taskCount }, (_unused, index) => ({
+		id: `bg_${index + 1}`,
+		command: "sleep 2",
+		status: "running" as const,
+		startedAt,
+		endedAt: undefined,
+	}));
+	return {
+		content: [{ type: "text", text: `Started ${id} in the background (pid 1).\nCommand: sleep 2\nLog: /tmp/${id}.log` }],
+		details: {
+			ok: true,
+			task: { id, status: "running" },
+			...(taskCount > 0 ? { tasks, tableNow: startedAt, focusId: `bg_${taskCount}` } : {}),
+		},
+	};
+}
+
+test("折叠：连续起 3 个任务只剩最后一块画，标题带 (3 tasks)", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	pi.initTheme("dark");
+
+	// 一条消息里连起 3 个 → 一个分组
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "toolCall", id: "c1", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "c2", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "c3", name: "run_in_background", arguments: {} },
+	) });
+
+	const mount = (id: string) => {
+		const component = new pi.ToolExecutionComponent("run_in_background", id, { command: "sleep 2" }, {}, definition, { requestRender() {} }, h.projectDir);
+		component.setExpanded(false);
+		component.markExecutionStarted();
+		component.updateResult(runResult(id, 3), false);
+		return component;
+	};
+	// 先挂第一个（那时组里只有它），再挂后两个 —— 后两个登记时要把它挤成 0 行
+	const first = mount("c1");
+	const second = mount("c2");
+	const third = mount("c3");
+
+	assert.deepEqual(first.render(80), [], "第一块被折叠成 0 行（连标题也不留）");
+	assert.deepEqual(second.render(80), [], "第二块也被折叠");
+	const thirdLines = third.render(80).map(plain);
+	assert.equal(thirdLines[0], "", "self 壳固定的首行留白");
+	assert.equal(thirdLines[1], "• run_in_background (3 tasks)", `标题带数量：${JSON.stringify(thirdLines[1])}`);
+	// 多任务分组只留一行汇总（用户 2026-12-13 定，第二轮）：三行「已启动 / 命令 / 日志」都被表替代。
+	// 有表时正文树不闭合（`└ ` 交给表格首行），所以这一行是 `│ `
+	assert.equal(thirdLines[2], "  │ All 3 tasks in the background.", `正文压成一行汇总：${JSON.stringify(thirdLines[2])}`);
+	assert.ok(thirdLines[3]!.includes("└ ┌"), `表格首行接过 └：${JSON.stringify(thirdLines[3])}`);
+	assert.ok(!thirdLines.join("\n").includes("Started c3"), "不再显示启动三行");
+	assert.ok(!thirdLines.join("\n").includes("Started c1"), "被折叠块的正文也不出现");
+
+	// 展开态（ctrl+o）：每块各画自己的 —— 这是「看全部」的出口
+	first.setExpanded(true);
+	const expanded = first.render(80).map(plain);
+	assert.match(expanded.join("\n"), /Started c1 in the background/, "展开态第一块画自己的正文");
+	assert.match(expanded[1]!, /run_in_background/, "展开态仍有标题");
+	await h.shutdown();
+});
+
+test("折叠：结果陆续回来时区里逐块接力，绝不出现「只有标题、下方空白」的帧", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	pi.initTheme("dark");
+
+	// 模型一口气吐完 3 个 toolCall（pi 此时已经把 3 个组件都建好了，但都还没有结果）
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "toolCall", id: "r1", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "r2", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "r3", name: "run_in_background", arguments: {} },
+	) });
+	const mount = (id: string) => {
+		const component = new pi.ToolExecutionComponent("run_in_background", id, { command: "sleep 2" }, {}, definition, { requestRender() {} }, h.projectDir);
+		component.setExpanded(false);
+		component.markExecutionStarted();
+		return component;
+	};
+	const components = ["r1", "r2", "r3"].map(mount);
+	/** 区里此刻真的画出来的东西（所有块的非空行）。 */
+	const visible = () =>
+		components
+			.flatMap((component: any) => component.render(80))
+			.map(plain)
+			.filter((line: string) => line.trim() !== "");
+
+	// 结果还没到：只画一行标题（有数量），正文与表都没有 —— 但不该是整块空白。
+	const before = visible();
+	assert.equal(before.length, 1, `没有结果时只剩一行标题：${JSON.stringify(before)}`);
+	assert.equal(before[0], "• run_in_background (3 tasks)");
+
+	// 每回来一个结果，区里就必须出现那个任务的正文 —— 这是用户报的那处观感问题的核心断言。
+	for (const [index, id] of ["r1", "r2", "r3"].entries()) {
+		components[index].updateResult(runResult(id, 3), false);
+		const lines = visible();
+		// 多任务时正文只有那一行汇总（不再搬启动三行），表随结果陆续回来逐行长起来。
+		assert.ok(
+			lines.some((line: string) => line === "  └ All 3 tasks in the background." || line.includes("All 3 tasks in the background.")),
+			`${id} 的结果一到就要有汇总行（第 ${index + 1} 帧）：${JSON.stringify(lines)}`,
+		);
+		assert.ok(
+			lines.some((line: string) => line.includes("(3 tasks)")),
+			`数量始终在：${JSON.stringify(lines)}`,
+		);
+		// 同时只有一个块在画（接力，不是叠加）：任一时刻只有一份标题行。
+		const titles = lines.filter((line: string) => line.includes("run_in_background"));
+		assert.equal(titles.length, 1, `同时只留一块在画：${JSON.stringify(titles)}`);
+	}
+	await h.shutdown();
+});
+
+test("折叠：标题的数量只在多成员时出现，单块与改这条之前逐字节相同", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	pi.initTheme("dark");
+	await fireEvent(h, "message_start", { message: assistantMessage({ type: "toolCall", id: "solo", name: "run_in_background", arguments: {} }) });
+
+	const component = new pi.ToolExecutionComponent("run_in_background", "solo", { command: "npm test" }, {}, definition, { requestRender() {} }, h.projectDir);
+	component.setExpanded(false);
+	component.markExecutionStarted();
+	component.updateResult(runResult("solo"), false);
+	const lines = component.render(80).map(plain);
+	assert.equal(lines[1], "• run_in_background", `单块标题不带数量：${JSON.stringify(lines[1])}`);
+	assert.ok(!lines.join("\n").includes("tasks)"), "单块没有 (N tasks)");
+	await h.shutdown();
+});
+
+test("折叠：Thinking / 别的工具调用断组，但旁白不断（用户 2026-12-13 第二轮定）", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	pi.initTheme("dark");
+
+	// ① 中间隔着一段旁白 → **同一个组**（实测形状：模型每条任务前都说一句话）
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "toolCall", id: "n1", name: "run_in_background", arguments: {} },
+		{ type: "text", text: "先起一个看看" },
+		{ type: "toolCall", id: "n2", name: "run_in_background", arguments: {} },
+	) });
+
+	const mount = (id: string, mode = 2) => {
+		const component = new pi.ToolExecutionComponent("run_in_background", id, { command: "sleep 2" }, {}, definition, { requestRender() {} }, h.projectDir);
+		component.setExpanded(false);
+		component.markExecutionStarted();
+		component.updateResult(runResult(id, mode), false);
+		return component;
+	};
+	// 两块都建好、结果都到了之后才取帧：谁画正文靠「最新已有结果」定，早取的帧是过期快照。
+	const oneC = mount("n1");
+	const twoC = mount("n2");
+	const one = oneC.render(80).map(plain);
+	const two = twoC.render(80).map(plain);
+	assert.equal(one.length, 0, "旁白不断组：第一块被顶替成 0 行");
+	assert.ok(two.join("\n").includes("All 2 tasks in the background."), "第二块画汇总正文");
+	assert.ok(two[1].includes("(2 tasks)"), "组里两块 ⇒ 标题带数量");
+
+	// ② 换成非空 thinking → 真的断组（断点必须在成员**之前**，因为断组按内容顺序生效）
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "thinking", thinking: "这两件事无关" },
+		{ type: "toolCall", id: "t1", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "t2", name: "run_in_background", arguments: {} },
+	) });
+	const t1a = mount("t1", 1);
+	const t2a = mount("t2", 1);
+	const t1 = t1a.render(80).map(plain);
+	const t2 = t2a.render(80).map(plain);
+	assert.equal(t1.length, 0, "Thinking 断开了上一组 ⇒ t1/t2 自成一个新组，t1 被顶替成 0 行");
+	assert.ok(t2.join("\n").includes("All 2 tasks in the background."), "新组里两块，t2 画汇总正文");
+	assert.ok(t2[1].includes("(2 tasks)"), "新组只有两块（不把上一组算进来）");
+
+	// ③ 隔着别的工具调用 → 也断组
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "toolCall", id: "xb", name: "bash", arguments: { command: "true" } },
+		{ type: "toolCall", id: "x1", name: "run_in_background", arguments: {} },
+		{ type: "toolCall", id: "x2", name: "run_in_background", arguments: {} },
+	) });
+	const x1a = mount("x1", 1);
+	const x2a = mount("x2", 1);
+	const x1 = x1a.render(80).map(plain);
+	const x2 = x2a.render(80).map(plain);
+	assert.equal(x1.length, 0, "别的工具断组 ⇒ x1/x2 自成一个新组");
+	assert.ok(x2[1].includes("(2 tasks)"), "新组只有两块");
+	await h.shutdown();
+});
+
+test("折叠：background_output / background_kill 永远不参与折叠", { skip }, async () => {
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as any;
+	const h = await loadHarness();
+	await startFreshSession(h);
+	pi.initTheme("dark");
+	// 两个相邻的 background_output 块：都画自己的正文（它们讲的是不同的增量读）
+	await fireEvent(h, "message_start", { message: assistantMessage(
+		{ type: "toolCall", id: "o1", name: "background_output", arguments: {} },
+		{ type: "toolCall", id: "o2", name: "background_output", arguments: {} },
+	) });
+	const definition = h.extension.tools.get("background_output")!.definition as any;
+	const mount = (id: string) => {
+		const component = new pi.ToolExecutionComponent("background_output", id, { id: "bg_1" }, {}, definition, { requestRender() {} }, h.projectDir);
+		component.setExpanded(false);
+		component.markExecutionStarted();
+		component.updateResult({ content: [{ type: "text", text: `output of ${id}` }], details: { ok: true } }, false);
+		return component.render(80).map(plain);
+	};
+	assert.match(mount("o1").join("\n"), /output of o1/);
+	assert.match(mount("o2").join("\n"), /output of o2/);
+	await h.shutdown();
+});
+
+test("折叠：会话开始（/resume）从会话记录重建分组", { skip }, async () => {
+	const h = await loadHarness();
+	await startFreshSession(h);
+	// 历史里连续三个任务（跨两条消息）→ 重放后是一个 3 成员分组
+	const entries = [
+		{ message: { role: "user", content: [{ type: "text", text: "起三个" }] } },
+		{ message: assistantMessage(
+			{ type: "toolCall", id: "h1", name: "run_in_background", arguments: {} },
+			{ type: "toolCall", id: "h2", name: "run_in_background", arguments: {} },
+		) },
+		{ message: assistantMessage({ type: "toolCall", id: "h3", name: "run_in_background", arguments: {} }) },
+	];
+	await startFreshSession(h, entries);
+
+	const definition = h.extension.tools.get("run_in_background")!.definition as any;
+	const ctxOf = (id: string) => ({ state: {}, isPartial: false, isError: false, toolCallId: id, invalidate: () => {} });
+	const title = (id: string) => plain(definition.renderCall({}, plainTheme, ctxOf(id)).render(80)[0]!);
+	// 一个结果都还没到（历史块的 renderResult 还没跑）→ 由**最新**那一块画标题，
+	// 前两块折叠成 0 行。这就是「区里永远不是空的」。
+	assert.deepEqual(definition.renderCall({}, plainTheme, ctxOf("h1")).render(80), [], "h1 被折叠");
+	assert.deepEqual(definition.renderCall({}, plainTheme, ctxOf("h2")).render(80), [], "h2 被折叠");
+	assert.equal(title("h3"), "• run_in_background (3 tasks)", `历史重建后标题带数量：${JSON.stringify(title("h3"))}`);
+
+	// 结果陆续回来（历史重建时 pi 逐块调 renderResult）→ 画区移交给**最新已有结果**的那块，
+	// 被顶替的立刻折叠成 0 行。
+	for (const id of ["h1", "h2", "h3"]) {
+		definition.renderResult(runResult(id, 3), { expanded: false, isPartial: false }, plainTheme, ctxOf(id));
+	}
+	assert.deepEqual(
+		definition.renderResult(runResult("h1", 3), { expanded: false, isPartial: false }, plainTheme, ctxOf("h1")).render(80),
+		[],
+		"全部结果都到了之后，被顶替的块是 0 行",
+	);
+	// 多任务分组：正文只剩一行汇总（三行「已启动 / 命令 / 日志」被表替代）
+	assert.match(
+		definition.renderResult(runResult("h3", 3), { expanded: false, isPartial: false }, plainTheme, ctxOf("h3")).render(80).map(plain).join("\n"),
+		/All 3 tasks in the background\./,
+		"最新那一块画汇总行",
+	);
+	await h.shutdown();
+});
+
+// =============================================================================
+// 终态通知折叠成一个块（用户 2026-12-13 定）
+//
+// 通知到达即上屏（`pi.appendEntry`），组内非 head 的 member 渲染器返回 `undefined`（0 行），
+// 只有 head 画整块。模型侧文本仍走 `sendMessage`（`display: false`）。
+// =============================================================================
+
+import {
+	NOTICE_ENTRY_TYPE,
+	arm as armNoticeGrouping,
+	currentGroupId,
+	groupMembers,
+	registerNotice,
+	resetForTesting as resetNoticeGroups,
+	type NoticeEntryData,
+} from "./notice-group.ts";
+
+/** 造一条通知 entry data（任务快照的形状与 `taskDetails` 一致）。 */
+function noticeData(group: string, head: boolean, id: string, overrides: Record<string, unknown> = {}): NoticeEntryData {
+	return {
+		group,
+		head,
+		notice: {
+			task: {
+				id,
+				command: `cmd ${id}`,
+				status: "exited",
+				startedAt: 0,
+				endedAt: 1000,
+				exitCode: 0,
+				signal: undefined,
+				...overrides,
+			},
+			statusLine: `Background task ${id} finished successfully (exit 0), ran 1s.`,
+			body: `<background-task-notification>\nBackground task ${id} finished successfully (exit 0), ran 1s.\nCommand: cmd ${id}\nFull log: /tmp/${id}.log\n</background-task-notification>`,
+		},
+	};
+}
+
+test("通知到达即 appendEntry（head + member），sendMessage 改 display:false", { skip }, async () => {
+	const h = await loadHarness();
+	resetNoticeGroups();
+	armNoticeGrouping();
+	h.idle = false;
+	for (let i = 1; i <= 7; i++) await h.tool("run_in_background", { command: `echo t${i}` });
+	await waitFor(() => h.entries.length >= 7, 8000, "7 个 entry");
+	assert.equal(h.entries.length, 7, "每条通知一个 entry");
+	assert.equal(h.entries.filter((e) => e.data.head).length, 1, "只有一个 head");
+	assert.ok(
+		h.entries.every((e) => e.customType === "background-task-notice"),
+		`customType：${JSON.stringify(h.entries.map((e) => e.customType))}`,
+	);
+	assert.equal(new Set(h.entries.map((e) => e.data.group)).size, 1, "同一个组");
+	await waitFor(() => h.sent.length > 0, 8000, "模型侧消息");
+	assert.ok(
+		h.sent.every((s) => s.message.display === false),
+		`模型侧消息不再上屏：${JSON.stringify(h.sent.map((s) => s.message.display))}`,
+	);
+	await h.shutdown();
+});
+
+test("head 渲染：标题=最新 id，正文一行 status，表列本组成员且末行带 →", { skip }, async () => {
+	const h = await loadHarness();
+	resetNoticeGroups();
+	armNoticeGrouping();
+	const renderer = h.extension.entryRenderers!.get(NOTICE_ENTRY_TYPE) as any;
+	assert.ok(renderer, "必须注册通知 entry 的渲染器");
+	const members = ["bg_1", "bg_2", "bg_3"].map((id, index) => noticeData("g", index === 0, id));
+	for (const m of members) registerNotice(m);
+
+	const lines = renderer({ customType: NOTICE_ENTRY_TYPE, data: members[0] }, { expanded: false }, plainTheme).render(80).map(plain);
+	assert.equal(lines[0], "• Background task bg_3 finished ✔", `标题用最新 id：${JSON.stringify(lines[0])}`);
+	assert.match(lines[1]!, /bg_3 finished successfully/, `正文只有一行 status：${JSON.stringify(lines[1])}`);
+	assert.ok(!lines.join("\n").includes("Command: cmd bg_3"), "不画 Command 行");
+	assert.ok(!lines.join("\n").includes("Full log:"), "不画 Full log 行");
+	assert.match(lines.join("\n"), /→ bg_3/, "最新那条带 →");
+	assert.ok(!lines.join("\n").includes("├─┼"), "不画焦点分隔线");
+	for (const id of ["bg_1", "bg_2", "bg_3"]) assert.ok(lines.join("\n").includes(id), `${id} 在表里`);
+
+	// member ⇒ undefined（不是 0 行数组 —— 那是 1 个空行）
+	assert.equal(renderer({ customType: NOTICE_ENTRY_TYPE, data: members[1] }, { expanded: false }, plainTheme), undefined);
+	// 未登记的组 ⇒ undefined
+	assert.equal(renderer({ customType: NOTICE_ENTRY_TYPE, data: noticeData("other", true, "bg_9") }, { expanded: false }, plainTheme), undefined);
+	await h.shutdown();
+});
+
+test("head 展开态：画出本组每个成员的完整正文", { skip }, async () => {
+	const h = await loadHarness();
+	resetNoticeGroups();
+	armNoticeGrouping();
+	const renderer = h.extension.entryRenderers!.get(NOTICE_ENTRY_TYPE) as any;
+	const members = ["bg_1", "bg_2"].map((id, index) => noticeData("g2", index === 0, id));
+	for (const m of members) registerNotice(m);
+	const lines = renderer({ customType: NOTICE_ENTRY_TYPE, data: members[0] }, { expanded: true }, plainTheme).render(80).map(plain);
+	const joined = lines.join("\n");
+	assert.match(joined, /Command: cmd bg_1/, "展开态画 bg_1 的完整正文");
+	assert.match(joined, /Command: cmd bg_2/, "展开态画 bg_2 的完整正文");
+	assert.ok(!joined.includes("background-task-notification>"), "包裹标签不显示");
+	await h.shutdown();
+});
+
+test("断组：user 消息封口；工具调用 / thinking 不断", { skip }, async () => {
+	const h = await loadHarness();
+	resetNoticeGroups();
+	armNoticeGrouping();
+	const first = currentGroupId();
+	// 工具调用与 thinking 都不该换组
+	await fireEvent(h, "tool_call", { toolName: "bash", toolCallId: "t1" });
+	await fireEvent(h, "message_end", { message: { role: "assistant", content: [{ type: "thinking", thinking: "想一想" }] } });
+	assert.equal(currentGroupId(), first, "工具调用 / thinking 不断组");
+	// user 消息封口
+	await fireEvent(h, "message_end", { message: { role: "user", content: [{ type: "text", text: "下一轮" }] } });
+	assert.notEqual(currentGroupId(), first, "user 消息断组");
+	await h.shutdown();
+});
+
+test("旧 display:true 的 custom_message 仍由 message renderer 画（历史重放不变）", { skip }, async () => {
+	const h = await loadHarness();
+	const renderer = h.extension.messageRenderers.get("background-task") as any;
+	assert.ok(renderer, "message renderer 必须保留");
+	const message = {
+		customType: "background-task",
+		content: "<background-task-notification>\nBackground task bg_1 finished successfully (exit 0), ran 5s.\nFull log: /tmp/bg_1.log\n</background-task-notification>",
+		display: true,
+		details: { kind: "terminal", task: { id: "bg_1", status: "exited", exitCode: 0 } },
+	};
+	const lines = renderer(message, { expanded: false, outputPad: 1 }, plainTheme).render(80).map(plain);
+	assert.equal(lines[0], "• Background task bg_1 finished ✔", `历史标题不变：${JSON.stringify(lines[0])}`);
+	assert.ok(lines[1]!.startsWith("  │ Background task bg_1"), `历史正文不变：${JSON.stringify(lines[1])}`);
+	await h.shutdown();
+});
+
+// =============================================================================
+// background_output 折叠态摘要化（用户 2026-12-13 定）
+//
+// 折叠态只留 status + WARNING + `Log:` 三行 header，正文压成一行
+// `… (N lines, ctrl+o to expand)` 或 `(no new output)`。展开态全正文。
+// =============================================================================
+
+test("background_output 折叠态：status + Log + 空行 + 摘要行；展开态全正文", { skip }, async () => {
+	const h = await loadHarness();
+	const definition = h.extension.tools.get("background_output")!.definition as any;
+	const body = Array.from({ length: 12 }, (_u, i) => `line-${i + 1}`).join("\n");
+	const result = {
+		content: [{ type: "text", text: `bg_7  exited  exit=0\noffset 0 → 325\nLog: /tmp/bg_7.log\n\n${body}` }],
+		details: { ok: true },
+	};
+	const lines = definition
+		.renderResult(result, { expanded: false, isPartial: false }, plainTheme, renderContext())
+		.render(80)
+		.map(plain);
+	assert.equal(lines.length, 4, `status / Log / 空行 / 摘要：${JSON.stringify(lines)}`);
+	assert.ok(!lines.join("\n").includes("offset"), "offset 行不画");
+	assert.match(lines[3]!, /^ {2}└ … \(12 lines, ctrl\+o to expand\)$/, `摘要行是末行：${JSON.stringify(lines[3])}`);
+	assert.ok(!lines.join("\n").includes("line-1"), "折叠态不画正文");
+
+	const expandedLines = definition
+		.renderResult(result, { expanded: true, isPartial: false }, plainTheme, renderContext())
+		.render(80)
+		.map(plain);
+	assert.ok(expandedLines.join("\n").includes("line-12"), "展开态全正文");
+	await h.shutdown();
+});
+
+test("background_output 无新输出 → (no new output)", { skip }, async () => {
+	const h = await loadHarness();
+	const definition = h.extension.tools.get("background_output")!.definition as any;
+	for (const text of ["bg_7  exited  exit=0\noffset 0 → 0\nLog: /tmp/bg_7.log\n\n(no new output)", "bg_7  exited  exit=0\nLog: /tmp/bg_7.log\n\n"]) {
+		const lines = definition
+			.renderResult({ content: [{ type: "text", text }], details: { ok: true } }, { expanded: false, isPartial: false }, plainTheme, renderContext())
+			.render(80)
+			.map(plain);
+		assert.equal(lines[lines.length - 1], "  └ (no new output)", `末行：${JSON.stringify(lines)}`);
+	}
+	await h.shutdown();
+});
+
+test("background_output 带 WARNING 行保留在折叠态", { skip }, async () => {
+	const h = await loadHarness();
+	const definition = h.extension.tools.get("background_output")!.definition as any;
+	const result = {
+		content: [
+			{
+				type: "text",
+				text: "bg_1  exited  exit=0\noffset 0 → 20\nLog: /tmp/bg_1.log\nWARNING: exit 0, but the output reports failures:\n  1 failed\n\n1 failed\n12 passed",
+			},
+		],
+		details: { ok: true },
+	};
+	const lines = definition
+		.renderResult(result, { expanded: false, isPartial: false }, plainTheme, renderContext())
+		.render(80)
+		.map(plain);
+	const joined = lines.join("\n");
+	assert.match(joined, /WARNING: exit 0, but the output reports failures:/, `WARNING 行要留着：${joined}`);
+	assert.match(joined, /1 failed/, "矛盾行要留着");
+	assert.match(lines[lines.length - 1]!, /└ … \(2 lines, ctrl\+o to expand\)/, `正文仍压成摘要：${JSON.stringify(lines)}`);
+	await h.shutdown();
+});
+
+test("background_output 没有空行分隔 → 退回 10 行预览", { skip }, async () => {
+	const h = await loadHarness();
+	const definition = h.extension.tools.get("background_output")!.definition as any;
+	const many = Array.from({ length: 14 }, (_u, i) => `line-${i + 1}`).join("\n");
+	const lines = definition
+		.renderResult({ content: [{ type: "text", text: many }], details: { ok: true } }, { expanded: false, isPartial: false }, plainTheme, renderContext())
+		.render(80)
+		.map(plain);
+	assert.equal(lines.length, 11, `10 行正文 + 1 行提示：${JSON.stringify(lines)}`);
+	assert.match(lines[10]!, /4 more lines, ctrl\+o to expand/, "退回旧提示");
+	await h.shutdown();
+});
+
+test("无 UI 模式（pi -p / rpc）不写只给屏幕看的 entry，但模型侧通知照发", { skip }, async () => {
+	const h = await loadHarness();
+	resetNoticeGroups();
+	armNoticeGrouping();
+	h.hasUI = false;
+	await h.tool("run_in_background", { command: "echo headless" });
+	await waitFor(() => h.sent.length > 0, 8000, "模型侧通知");
+	assert.equal(h.entries.length, 0, "没有屏幕就不该写 entry");
+	assert.match(h.sent[0].message.content, /headless/, "模型侧通知照发");
+	await h.shutdown();
+});
+
+// =============================================================================
+// 后台工作探测（working-indicator 的回合结束符用它判断「这轮真做完了吗」）
+// =============================================================================
+
+/** 走 background-tasks 的进程内 RPC 问一次「还有会触发后续回合的后台工作吗」。 */
+async function probeBackgroundPending(
+	bus: TestBusLike,
+	timeoutMs = 1000,
+): Promise<{ replied: boolean; pending?: boolean }> {
+	const requestId = `probe-test-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+	return new Promise((resolve) => {
+		let settled = false;
+		let off: (() => void) | undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const finish = (value: { replied: boolean; pending?: boolean }) => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			try {
+				off?.();
+			} catch {
+				// 退订失败无所谓
+			}
+			resolve(value);
+		};
+		timer = setTimeout(() => finish({ replied: false }), timeoutMs);
+		off = bus.on(`background-tasks:rpc:v1:reply:${requestId}`, (data) => {
+			const reply = data as { success?: unknown; data?: { pending?: unknown } } | undefined;
+			finish({ replied: true, pending: reply?.success === true && reply?.data?.pending === true });
+		});
+		bus.emit("background-tasks:rpc:v1:request", { version: 1, requestId, method: "status", params: {} });
+	});
+}
+
+test("后台工作探测：没有任务时应答 pending=false", { skip }, async () => {
+	const h = await loadHarness();
+	const result = await probeBackgroundPending(h.bus);
+	assert.equal(result.replied, true, "扩展应答应答 status 探测（不是超时）");
+	assert.equal(result.pending, false, "空闲时不应阻塞回合结束符");
+	await h.shutdown();
+});
+
+test("后台工作探测：运行中的任务 pending=true，通知投递后恢复 false", { skip }, async () => {
+	const h = await loadHarness();
+	h.idle = true;
+	await h.tool("run_in_background", { command: "sleep 0.4", worktree: false });
+	const running = await probeBackgroundPending(h.bus);
+	assert.equal(running.replied, true, "运行中也应该立即应答");
+	assert.equal(running.pending, true, "任务还在跑 → 还有后台工作");
+
+	await waitFor(() => h.sent.length > 0, 8000, "终态通知被注入");
+	const after = await probeBackgroundPending(h.bus);
+	assert.equal(after.replied, true);
+	assert.equal(after.pending, false, "终态通知投递完后 pending 应恢复 false");
 	await h.shutdown();
 });

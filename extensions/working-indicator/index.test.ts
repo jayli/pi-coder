@@ -357,13 +357,19 @@ function entryRenderColors(extension: LoadedExtension, customType: string, data:
  *
  * 顺带把请求记下来（`requests`），好用例断言「探测真的发过 / 压根没发」。
  */
-function subagentBus(totalActive: number, options: { reply?: boolean; delayMs?: number } = {}): TestBus & {
+function subagentBus(
+	totalActive: number,
+	options: { reply?: boolean; delayMs?: number; backgroundPending?: boolean } = {},
+): TestBus & {
 	requests: Array<Record<string, unknown>>;
+	backgroundRequests: Array<Record<string, unknown>>;
 } {
 	const handlers = new Map<string, Set<(data: unknown) => void>>();
 	const requests: Array<Record<string, unknown>> = [];
+	const backgroundRequests: Array<Record<string, unknown>> = [];
 	return {
 		requests,
+		backgroundRequests,
 		on(channel, handler) {
 			const set = handlers.get(channel) ?? new Set<(data: unknown) => void>();
 			handlers.set(channel, set);
@@ -373,6 +379,20 @@ function subagentBus(totalActive: number, options: { reply?: boolean; delayMs?: 
 			};
 		},
 		emit(channel, data) {
+			if (channel === "background-tasks:rpc:v1:request") {
+				const request = data as Record<string, unknown>;
+				backgroundRequests.push(request);
+				const reply = {
+					version: 1,
+					requestId: request.requestId,
+					method: "status",
+					success: true,
+					data: { pending: options.backgroundPending === true },
+				};
+				const replyChannel = `background-tasks:rpc:v1:reply:${String(request.requestId)}`;
+				for (const handler of [...(handlers.get(replyChannel) ?? [])]) handler(reply);
+				return;
+			}
 			if (channel !== "subagents:rpc:v1:request") return;
 			const request = data as Record<string, unknown>;
 			requests.push(request);
@@ -1539,6 +1559,61 @@ test("子代理都跑完了：照常写结束符", { skip, timeout: 30_000 }, as
 
 		assert.equal(bus.requests.length, 1, "问过");
 		assert.equal(entries.length, 1, "没有活跃子代理时结束符照常写");
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+/**
+ * 后台任务还在跑 / 终态通知尚未投递时不写结束符（2026-12-15）。
+ *
+ * 病根：`agent_settled` 之后后台任务的终态通知会 `triggerTurn` 再起一轮，若上一轮已经写了
+ * 「· done HH:MM」，后面追加的通知与回答就把它顶进了内容流中间 —— 结束符断言的「这轮真做完了」
+ * 并不成立。判据走 background-tasks 扩展的进程内 RPC 探测（与子代理探测并行）。
+ */
+test("还有后台任务在跑 / 通知待投递：不写结束符（探测走 background-tasks 的 RPC）", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const bus = subagentBus(0, { backgroundPending: true });
+		const entries: Array<{ customType: string; data: unknown }> = [];
+		const extension = await loadExtension(workspace, bus, (customType, data) =>
+			entries.push({ customType, data }),
+		);
+		const { agentStart, agentBeforeSettle, agentSettled, shutdown } = handlersOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+
+		await agentStart({}, ctx);
+		await agentBeforeSettle({ outcome: "completed" }, ctx);
+		await agentSettled({}, ctx);
+
+		assert.equal(bus.backgroundRequests.length, 1, "settle 时应问过一次 background-tasks");
+		assert.equal(entries.length, 0, "后台任务仍未收尾时不该写结束符（那行 done 此刻是假的）");
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("后台任务已收尾（pending=false）：照常写结束符", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const bus = subagentBus(0, { backgroundPending: false });
+		const entries: Array<{ customType: string; data: unknown }> = [];
+		const extension = await loadExtension(workspace, bus, (customType, data) =>
+			entries.push({ customType, data }),
+		);
+		const { agentStart, agentBeforeSettle, agentSettled, shutdown } = handlersOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+
+		await agentStart({}, ctx);
+		await agentBeforeSettle({ outcome: "completed" }, ctx);
+		await agentSettled({}, ctx);
+
+		assert.equal(bus.backgroundRequests.length, 1, "问过 background-tasks");
+		assert.equal(entries.length, 1, "后台任务都收尾了，结束符照常写");
 		await shutdown({}, ctx);
 	} finally {
 		workspace.cleanup();

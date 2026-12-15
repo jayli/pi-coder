@@ -122,6 +122,14 @@ import { statusWord } from "./status.ts";
 export const MAX_TABLE_ROWS = 5;
 
 /**
+ * 本组成员表（终态通知折叠块）最多列几行任务（用户 2026-12-13 定：7）。
+ *
+ * 与 `MAX_TABLE_ROWS` 是两张表各自的预算：5 那张贴在讲**某一个**任务的消息末尾，7 这张讲
+ * **一整组**通知的结果 —— 一组 7 个任务同时结束是最常见的形状，要能整组看完。
+ */
+export const MAX_GROUP_TABLE_ROWS = 7;
+
+/**
  * 焦点行的标记（用户 2026-11-01 定）：当前这块消息对应的任务，在 `id` 格前加 `→ `。
  *
  * 表格同时跑着两三个任务时，光看 id 认不出「这次是哪一个」—— 正文里那句 id 得回表里对一遍。
@@ -226,6 +234,18 @@ export interface TaskTableOptions {
 	 * `id` 格前带 `→ `。`undefined` = 不过滤、不标记 —— 历史消息里的旧快照没有这个字段。
 	 */
 	focusId?: string;
+	/**
+	 * 本组成员模式（用户 2026-12-13 定）：给了就**只按这个顺序**列这些任务，不套
+	 * `selectTableTasks` 的 running 过滤 —— 折叠块讲的是一整组，已结束与仍在跑的成员都要在表里。
+	 * `undefined` = 旧行为（running + 焦点过滤）。
+	 */
+	memberIds?: readonly string[];
+	/** 折叠行文案（默认 `moreTasksHint`）。 */
+	moreHint?: (hidden: number) => string;
+	/** 折叠行三格的占位（默认 `"-"`）。 */
+	hintPlaceholder?: string;
+	/** 焦点行上方是否加 `├─┼─┤` 分隔线（默认 `true`；本组成员表传 `false`）。 */
+	focusSeparator?: boolean;
 }
 
 /** 表头文案：与 dock 行的英文状态词同语。第一列是 **id** 而不是 name —— 它是路由键。 */
@@ -249,6 +269,16 @@ const FRAME_WIDTH = 13;
  */
 export function moreTasksHint(hidden: number): string {
 	return `…${hidden} bg tasks earlier`;
+}
+
+/**
+ * 本组成员表的折叠行文案（用户 2026-12-13 定）：`…+4 tasks`。
+ *
+ * 与 `moreTasksHint` 并存而非顶替 —— 两张表的调用方不同，5 行表那套文案（`…N bg tasks
+ * earlier`）不动。
+ */
+export function groupMoreTasksHint(hidden: number): string {
+	return `…+${hidden} tasks`;
 }
 
 /**
@@ -404,10 +434,22 @@ export function renderTaskTable(tasks: readonly TaskTableTask[], options: TaskTa
 	if (!(width > 0)) return [];
 
 	const selection = selectTableTasks(tasks, focusId);
-	const entries = selection.rows;
+	// 本组成员模式（用户 2026-12-13 定）：只按 `memberIds` 的顺序列这些任务，不做 running 过滤
+	// —— 折叠块讲的是一整组，已结束与仍在跑的成员都要在表里。缺省时逐字节走旧路径。
+	const memberIds = options.memberIds;
+	let entries: TaskTableTask[];
+	let focus: TaskTableTask | undefined;
+	if (memberIds !== undefined) {
+		const byId = new Map(tasks.map((task) => [task.id, task]));
+		entries = memberIds.map((id) => byId.get(id)).filter((task): task is TaskTableTask => task !== undefined);
+		focus = focusId === undefined ? undefined : entries.find((task) => task.id === focusId);
+	} else {
+		entries = selection.rows;
+		focus = selection.focus;
+	}
 	if (entries.length === 0) return [];
 	// 焦点任务不在快照里（旧快照 / 已被清理）时**不加 gutter** —— 否则每一行都会白短 2 列。
-	const marked = selection.focus !== undefined;
+	const marked = focus !== undefined;
 	const focusIndex = marked ? entries.findIndex((task) => task.id === focusId) : -1;
 	const statusWords = entries.map((task) => statusWord(task).word);
 	const elapsedTexts = entries.map((task) => formatElapsed((task.endedAt ?? now) - task.startedAt));
@@ -473,12 +515,14 @@ export function renderTaskTable(tasks: readonly TaskTableTask[], options: TaskTa
 	// 折叠行就该占在被省略的位置上（`tail`/`less` 的截断惯例），而且底部那行是信息重心
 	// （刚启动 / 刚结束的那一个），不该被一个 `-` 行隔在底边框之外。
 	if (hidden > 0) {
-		const dash = (index: number) => ({ text: cellCentered("-", inner[index]!, widthOf), role: "hint" as TaskTableRole });
+		const placeholder = options.hintPlaceholder ?? "-";
+		const hintText = options.moreHint?.(hidden) ?? moreTasksHint(hidden);
+		const dash = (index: number) => ({ text: cellCentered(placeholder, inner[index]!, widthOf), role: "hint" as TaskTableRole });
 		rows.push(
 			cellRow(
 				[
 					dash(0),
-					{ text: cellText(moreTasksHint(hidden), inner[1]!, widthOf), role: "hint" },
+					{ text: cellText(hintText, inner[1]!, widthOf), role: "hint" },
 					dash(2),
 					dash(3),
 				],
@@ -492,8 +536,8 @@ export function renderTaskTable(tasks: readonly TaskTableTask[], options: TaskTa
 		const slot = statusWord(task).slot;
 		// 焦点行与上面那几行之间加一条分隔线（用户 2026-11-01 的两张草图都是这个形态，不区分焦点
 		// 在跑还是刚结束）：只在它**上面已经有内容行**时才加 —— 否则它会紧贴表头分隔线，
-		// 被读成第二条表头。
-		if (index === focusIndex && position > 0) {
+		// 被读成第二条表头。本组成员表传 `focusSeparator: false`（用户 2026-12-13 的草图里没有）。
+		if (index === focusIndex && position > 0 && options.focusSeparator !== false) {
 			rows.push(borderLine("├", "┼", "┤", inner));
 		}
 		const elapsed = elapsedTexts[index]!;

@@ -36,7 +36,7 @@
 
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition } from "@earendil-works/pi-coding-agent";
-import { arm, ensureRegistered, isLeader, markMemberReady, markMessageReady, markReadyIfSettled, noteToolCall, noteUserMessage, replayMessage, setLeaderInvalidate, setMemberStatus, shouldHideWhilePending } from "./registry.ts";
+import { arm, countResultLines, ensureRegistered, failRunningMembers, isArgsStreaming, isLeader, markMemberReady, markMessageReady, markReadyIfSettled, noteToolCall, noteToolResult, noteUserMessage, replayMessage, setLeaderInvalidate, setMemberResultLines, setMemberStatus, shouldHideWhilePending } from "./registry.ts";
 import { EMPTY_COMPONENT, createGroupTree } from "./render.ts";
 
 /**
@@ -76,12 +76,17 @@ function hydrateFromHistory(ctx: ExtensionContext): void {
 	arm();
 	for (const entry of entries) {
 		const message = (entry as { message?: unknown } | null)?.message ?? entry;
-		if ((message as { role?: string } | null)?.role === "user") noteUserMessage();
-		else {
+		const role = (message as { role?: string } | null)?.role;
+		if (role === "user") noteUserMessage();
+		else if (role === "assistant") {
 			replayMessage(message);
 			// 历史里的块都是「已经吐完」的（会话存盘时它们早已执行过）—— 必须一并开闸，
 			// 否则重建出来的所有行都停在未 ready 态，整段历史在树里消失。
 			markMessageReady(message);
+		} else {
+			// 历史里的 `toolResult` 是成败数字的**唯一**来源（重建时不重发 `tool_execution_end`），
+			// 不读它恢复出来的组头会全部停在 `N running`。
+			noteToolResult(message);
 		}
 	}
 }
@@ -106,10 +111,14 @@ function withGroupedRendering(base: ToolDefinition, toolName: string): ToolDefin
 			// `Explored`。不遮的话，这一帧会退回下面的内置渲染，屏幕上先冒出一帧原生块
 			//（`grep // in .` / `find  in .`），下一帧才跳成分组（用户 2026-10-06 报的
 			// 「先流出一段灰文本再折叠」）。详见 `shouldHideWhilePending`。
-			if (shouldHideWhilePending(toolName, args, context.isPartial === true)) return EMPTY_COMPONENT;
+			if (shouldHideWhilePending(toolName, args, context.isPartial === true, context.argsComplete === true)) return EMPTY_COMPONENT;
 			// 渲染时开闸兜底（主信号是 `message_end` / `tool_execution_end`，见 `markReadyIfSettled`）。
 			markReadyIfSettled(context.toolCallId, context.argsComplete === true, context.isPartial === true);
-			const group = ensureRegistered(context.toolCallId, toolName, args);
+			// 必须传 `isArgsStreaming(argsComplete, isPartial)`（与 bash / read / glob 侧同口径）：
+			// `pattern` / `path` 是逐片增长的字符串，流式期不得据此定归属（见 `classify.ts` 的
+			// `argsIncomplete` 一节）；历史重建（/reload、/resume）的块 argsComplete 恒 false、
+			// 只能靠 `isPartial=false`（结果已回）认出终态。
+			const group = ensureRegistered(context.toolCallId, toolName, args, isArgsStreaming(context.argsComplete, context.isPartial));
 			if (!group) {
 				// 确实不可折叠（例如读 SKILL.md）→ 退回内置渲染，它有自己的紧凑形态。
 				return base.renderCall?.(args, theme, context) ?? EMPTY_COMPONENT;
@@ -126,7 +135,7 @@ function withGroupedRendering(base: ToolDefinition, toolName: string): ToolDefin
 		renderResult(result, options, theme, context) {
 			// 折叠态下**整组（含组长）都不画输出**，与 bash / read 侧同一条规则。
 			// 展开态放行，让各成员各自展开内容。
-			if (!context.expanded && ensureRegistered(context.toolCallId, toolName, context.args)) {
+			if (!context.expanded && ensureRegistered(context.toolCallId, toolName, context.args, false)) {
 				return EMPTY_COMPONENT;
 			}
 			return base.renderResult?.(result, options, theme, context) ?? EMPTY_COMPONENT;
@@ -151,20 +160,32 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool(withGroupedRendering(createLsToolDefinition(process.cwd()) as ToolDefinition, "ls"));
 
 	// ── 断组：按内容顺序重放 assistant 消息 ──────────────────────────────────
-	// 权威来源。`message_update` 流式反复触发，registry 内部按消息对象去重。
+	// 权威来源。`message_update` 流式反复触发，registry 内部按内容指纹去重。
+	//
+	// **流式期间必须传 `argsIncomplete = true`**（2026-12-14 修）：`message_start` /
+	// `message_update` 里的 toolCall 参数是 `ToolCallArgumentsStream` 逐片 append 的**半截值**，
+	// 拿它当终态去分类会把「最终只读」的命令误判成不可折叠而提前断组（实测
+	// `cd X && echo "…" && grep …` 的 105 个非 pending 帧里有 35 帧被这么误判）。
+	// 传 true 之后 `replayMessage` 遇到 pending / ambiguous 会**停在游标上等下一帧**，
+	// 而 `contentKey` 带参数指纹，所以参数到齐的那一帧不会被去重挡掉。
 	pi.on("message_start", (event) => {
-		replayMessage(event.message);
+		replayMessage(event.message, true);
 	});
 	pi.on("message_update", (event) => {
-		replayMessage(event.message);
+		replayMessage(event.message, true);
 	});
 	pi.on("message_end", (event) => {
 		if (event.message?.role === "user") noteUserMessage();
 		else {
-			replayMessage(event.message);
+			// `message_end` 的参数已收齐 → 传 false（与历史重放同一条口径）。
+			replayMessage(event.message, false);
 			// 「命令吐完」的那一刻（用户 2026-10-07）：这条消息里的工具调用现在可以进树了。
 			// 必须放在 replayMessage 之后 —— 先把断组与登记做定，再统一开闸。
 			markMessageReady(event.message);
+			// 中止 / 报错：pi 不发 `tool_execution_end`，把还在跑的成员结算成失败，
+			// 否则组头会永久显示 `N running`（与 Bash 组同一个兜底）。
+			const stopReason = (event.message as { stopReason?: string } | undefined)?.stopReason;
+			if (stopReason === "aborted" || stopReason === "error") failRunningMembers();
 		}
 	});
 
@@ -173,6 +194,10 @@ export default function (pi: ExtensionAPI) {
 	// 好让下面的 `tool_call` 兜底不要把它当"不可折叠的工具"去断组。──
 	// 原生 grep/find/ls 与 read/bash 已由消息重放覆盖；这条保证**其他**工具
 	//（write / edit / subagent / task_* …）也会断组。
+	//
+	// **时序**：`tool_call` 是整条消息流完之后才逐个发的，而 `noteToolCall` 现在只对
+	// content 里**没有**的 id 补断组（content 里有的已由 `replayMessage` 在正确位置上断过）——
+	// 否则断点会迟到地落在后面已登记的块之后，把本该并在一起的 Explored 切开。
 	pi.on("tool_call", (event) => {
 		if (NATIVE_TOOLS.has(event.toolName) || event.toolName === "read" || event.toolName === "bash") return;
 		noteToolCall(event.toolCallId, event.toolName, event.args);
@@ -185,5 +210,6 @@ export default function (pi: ExtensionAPI) {
 		// 不补这一下的话那个块会永久隐身（且模型报错、Esc 中断那些路径也是一样）。
 		markMemberReady(event.toolCallId);
 		setMemberStatus(event.toolCallId, event.isError ? "error" : "ok");
+		setMemberResultLines(event.toolCallId, event.isError ? 0 : countResultLines(event.result?.content));
 	});
 }

@@ -46,8 +46,10 @@ import {
   pruneSession,
   pruneStaleSessions,
   restoreCheckpoint,
+  runCheckIgnore,
   snapshotTree,
   summarizeDiff,
+  type CheckIgnoreRunner,
   type RewindStore,
 } from "./checkpoints.ts";
 
@@ -425,6 +427,54 @@ describe("pre-images for files the worktree snapshot cannot see", () => {
     assert.equal(isWorktreeCovered(store, join(root, "sub/b.txt")), true);
     assert.equal(isWorktreeCovered(store, join(root, "local.settings")), false);
     assert.equal(isWorktreeCovered(store, outside), false);
+  });
+
+  it("caches check-ignore per path and invalidates when .gitignore changes", () => {
+    const { root, store } = fixture();
+    write(root, ".gitignore", "local.settings\n");
+    write(root, "a.txt", "a\n");
+    write(root, "local.settings", "ignored\n");
+    let calls = 0;
+    const counting: CheckIgnoreRunner = (s, rel) => {
+      calls += 1;
+      return runCheckIgnore(s, rel);
+    };
+
+    assert.equal(isWorktreeCovered(store, join(root, "local.settings"), counting), false);
+    assert.equal(isWorktreeCovered(store, join(root, "local.settings"), counting), false);
+    assert.equal(calls, 1, "second lookup of the same path hits the cache");
+
+    assert.equal(isWorktreeCovered(store, join(root, "a.txt"), counting), true);
+    assert.equal(calls, 2, "a different path is asked once");
+    assert.equal(isWorktreeCovered(store, join(root, "a.txt"), counting), true);
+    assert.equal(calls, 2, "and then cached too");
+
+    // Rewriting .gitignore changes the answer; the stale entry must be recomputed.
+    write(root, ".gitignore", "node_modules/\n");
+    assert.equal(isWorktreeCovered(store, join(root, "local.settings"), counting), true);
+    assert.equal(calls, 3, "a changed .gitignore invalidates the cached answer");
+
+    // A newly added nested .gitignore affects only that subtree.
+    write(root, "sub/b.txt", "b\n");
+    assert.equal(isWorktreeCovered(store, join(root, "sub/b.txt"), counting), true);
+    assert.equal(calls, 4);
+    write(root, "sub/.gitignore", "b.txt\n");
+    assert.equal(isWorktreeCovered(store, join(root, "sub/b.txt"), counting), false);
+    assert.equal(calls, 5, "creating a nested .gitignore invalidates that subtree's entry");
+  });
+
+  it("does not cache failed check-ignore answers", () => {
+    const { root, store } = fixture();
+    write(root, "a.txt", "a\n");
+    let calls = 0;
+    const flaky: CheckIgnoreRunner = (s, rel) => {
+      calls += 1;
+      if (calls === 1) return null; // simulated spawn failure: no answer
+      return runCheckIgnore(s, rel);
+    };
+    assert.equal(isWorktreeCovered(store, join(root, "a.txt"), flaky), true);
+    assert.equal(isWorktreeCovered(store, join(root, "a.txt"), flaky), true);
+    assert.equal(calls, 2, "an inconclusive answer is retried instead of cached");
   });
 
   it("records one pre-image per file per checkpoint, and skips covered paths", async () => {

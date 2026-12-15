@@ -39,12 +39,40 @@ const defaultRunGit: RunGit = (args, cwd) => {
 };
 
 /**
+ * 每个执行器一份 `cwd → 结果` 缓存。
+ *
+ * 每次 bash 执行前都会调一次 `gitMetaWriteRoots()`，而它的结果只取决于 cwd 的 git 布局
+ * （主仓根 / linked worktree / 非 git 目录），同一会话里重复跑两个 `git rev-parse` 进程
+ * 纯属白花（实测约 27ms/次，bash 又是最高频工具）。用 `WeakMap` 按执行器隔开：生产路径
+ * 共用 `defaultRunGit` 这一份，注入的假执行器互不串味，也不延长其生命周期。
+ *
+ * 只缓存**成功判断出**的结果（`rev-parse` 两边都 exit 0）—— git 暂时失败 / 抛异常时
+ * 原样返回 `[]` 且不落缓存，下一次仍会重试，保持原有行为。
+ */
+const rootsCache = new WeakMap<RunGit, Map<string, string[]>>();
+
+/** 单个执行器最多记这么多个 cwd；满了丢最老的（Map 保持插入顺序）。 */
+const ROOTS_CACHE_LIMIT = 64;
+
+function rootsCacheFor(runGit: RunGit): Map<string, string[]> {
+	let map = rootsCache.get(runGit);
+	if (map === undefined) {
+		map = new Map();
+		rootsCache.set(runGit, map);
+	}
+	return map;
+}
+
+/**
  * 会话 cwd 在 linked worktree 里时返回 `[<主仓>/.git]`，否则 `[]`。
  *
  * 任何失败（不在仓库、git 不可用、空仓库）都返回 `[]` —— 这条只做"补一个根"的增强，
  * 判断不出来时保持原边界，绝不因此让 bash 起不来。
  */
 export function gitMetaWriteRoots(cwd: string, runGit: RunGit = defaultRunGit): string[] {
+	const cache = rootsCacheFor(runGit);
+	const hit = cache.get(cwd);
+	if (hit !== undefined) return [...hit];
 	try {
 		const gitDir = runGit(["rev-parse", "--path-format=absolute", "--git-dir"], cwd);
 		const common = runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd);
@@ -53,8 +81,14 @@ export function gitMetaWriteRoots(cwd: string, runGit: RunGit = defaultRunGit): 
 		const resolvedCommon = realpath(common.stdout.trim());
 		if (!resolvedGitDir || !resolvedCommon) return [];
 		// 主仓根会话：两者相同 ⇒ 什么都不加
-		if (resolvedGitDir === resolvedCommon) return [];
-		return [resolvedCommon];
+		const result = resolvedGitDir === resolvedCommon ? [] : [resolvedCommon];
+		cache.delete(cwd);
+		cache.set(cwd, result);
+		if (cache.size > ROOTS_CACHE_LIMIT) {
+			const oldest = cache.keys().next();
+			if (!oldest.done) cache.delete(oldest.value);
+		}
+		return [...result];
 	} catch {
 		return [];
 	}

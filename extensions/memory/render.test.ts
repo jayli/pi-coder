@@ -16,15 +16,24 @@ import {
 	GUTTER_WIDTH,
 	MEMORY_META_KEYS,
 	PREVIEW_MAX_LINES,
+	SEARCH_PREVIEW_MAX_LINES,
 	TREE_LAST,
 	TREE_PIPE,
 	classifyMemoryToolOutcome,
+	formatMemoryTime,
+	memoryListEntrySegments,
 	memoryMetaKeyLength,
 	memoryPreviewRows,
+	memoryReadBodyLines,
 	memoryReadHeaderLineCount,
 	memoryResultTreePrefixes,
+	memorySearchHeadingSegments,
+	memoryTitleMetaText,
 	memoryToolTitleParts,
+	parseMemoryReadHeader,
 	previewMoreLinesHint,
+	truncateSingleLine,
+	visibleWidth,
 } from "./render.ts";
 
 describe("结局分类（读 details.action）", () => {
@@ -117,10 +126,103 @@ describe("元信息字段名着色段（syntaxKeyword）", () => {
 	});
 });
 
+describe("列表 / 检索行的字段着色分段（名字 syntaxKeyword、括号元信息 muted）", () => {
+	it("memory_read 列表行：`- name`、` (type, date)`、` — description` 三段", () => {
+		assert.deepEqual(
+			memoryListEntrySegments("- alilang-interception-detectable-by-tls-issuer (project, 2026-10-21) — 判断某个站点"),
+			[
+				{ slot: "syntaxKeyword", text: "- alilang-interception-detectable-by-tls-issuer" },
+				{ slot: "muted", text: " (project, 2026-10-21)" },
+				{ slot: "text", text: " — 判断某个站点" },
+			],
+		);
+	});
+
+	it("列表行没有日期时括号同样着色；没描述时不多出空段", () => {
+		assert.deepEqual(memoryListEntrySegments("- one (user) — first"), [
+			{ slot: "syntaxKeyword", text: "- one" },
+			{ slot: "muted", text: " (user)" },
+			{ slot: "text", text: " — first" },
+		]);
+		assert.deepEqual(memoryListEntrySegments("- one (reference)"), [
+			{ slot: "syntaxKeyword", text: "- one" },
+			{ slot: "muted", text: " (reference)" },
+		]);
+	});
+
+	it("非列表行原样单段 text（不匹配就不着色）", () => {
+		for (const line of ['No memory named "x".', "## one (user)", "", "body line"]) {
+			assert.deepEqual(memoryListEntrySegments(line), [{ slot: "text", text: line }], line);
+		}
+	});
+
+	it("memory_search 命中标题行 `## name (type)` 两段；其他行原样 text", () => {
+		assert.deepEqual(memorySearchHeadingSegments("## hit-1 (user)"), [
+			{ slot: "syntaxKeyword", text: "## hit-1" },
+			{ slot: "muted", text: " (user)" },
+		]);
+		for (const line of ["description 1", "snippet 1", "## title without type", ""]) {
+			assert.deepEqual(memorySearchHeadingSegments(line), [{ slot: "text", text: line }], line);
+		}
+	});
+});
+
 describe("折叠态预览预算（读一条只到 description）", () => {
 	it("头行数 = 第一个空行之前的源行数", () => {
 		assert.equal(memoryReadHeaderLineCount(["name: x", "type: user", "modified: t", "description: d", "", "body"]), 4);
 		assert.equal(memoryReadHeaderLineCount(["name: x", "", "body"]), 1);
+	});
+
+	it("解析元信息头：四个字段去首尾空白，未知键忽略", () => {
+		const header = parseMemoryReadHeader([
+			"name: one",
+			"type: feedback",
+			"modified: 2026-10-28T13:40:21.741Z",
+			"description: 一句话说明 ",
+			"",
+			"body",
+		]);
+		assert.deepEqual(header, {
+			name: "one",
+			type: "feedback",
+			modified: "2026-10-28T13:40:21.741Z",
+			description: "一句话说明",
+		});
+		assert.deepEqual(parseMemoryReadHeader(["No memory named \"x\"."]), {}, "没有空行 / 头 → 空对象");
+		assert.deepEqual(parseMemoryReadHeader(["name: x", "unknown: y", "", "body"]), { name: "x" });
+	});
+
+	it("正文行 = 第一个空行之后的所有源行（无空行 → 空）", () => {
+		assert.deepEqual(memoryReadBodyLines(["name: x", "type: user", "", "line1", "line2"]), ["line1", "line2"]);
+		assert.deepEqual(memoryReadBodyLines(["name: x", "type: user"]), []);
+		assert.deepEqual(memoryReadBodyLines(["", "name: x"]), []);
+	});
+
+	it("时间格式化成 YYYY-MM-DD HH:MM:SS（不转时区，按 ISO 前 19 字符）", () => {
+		assert.equal(formatMemoryTime("2026-10-28T13:40:21.741Z"), "2026-10-28 13:40:21");
+		assert.equal(formatMemoryTime(" 2026-10-28T13:40:21Z "), "2026-10-28 13:40:21");
+		assert.equal(formatMemoryTime("unknown"), "unknown", "非 ISO 原样返回");
+		assert.equal(formatMemoryTime("  "), "");
+	});
+
+	it("标题括号元信息：type · 时间，缺一项就只留另一项", () => {
+		assert.equal(
+			memoryTitleMetaText({ type: "feedback", modified: "2026-10-28T13:40:21.741Z" }),
+			"feedback · 2026-10-28 13:40:21",
+		);
+		assert.equal(memoryTitleMetaText({ type: "project" }), "project");
+		assert.equal(memoryTitleMetaText({ modified: "2026-10-28T13:40:21Z" }), "2026-10-28 13:40:21");
+		assert.equal(memoryTitleMetaText({}), "");
+		assert.equal(memoryTitleMetaText({ type: "  ", modified: " " }), "");
+	});
+
+	it("单行截断：空白压成单行、按可见宽度截断并补 …（… 算在预算内）", () => {
+		assert.equal(truncateSingleLine("abc\ndef", 20), "abc def", "换行压成空格");
+		assert.equal(truncateSingleLine("abcdef", 10), "abcdef", "放得下原样返回");
+		assert.equal(truncateSingleLine("abcdef", 4), "abc…");
+		assert.equal(truncateSingleLine("这是一段中文", 6), "这是…", "CJK 按 2 列算");
+		assert.equal(truncateSingleLine("abcdef", 0), "", "预算 0 什么都不留");
+		assert.ok(visibleWidth(truncateSingleLine("这是一段中文很长很长", 10)) <= 10, "截断结果不超宽");
 	});
 
 	it("没有可分离的头 → 0（无空行 / 头前就是空行）", () => {
@@ -151,5 +253,10 @@ describe("预览截断提示", () => {
 
 	it("预览上限与 pi 默认壳的 FALLBACK_PREVIEW_LINES 同值", () => {
 		assert.equal(PREVIEW_MAX_LINES, 10);
+	});
+
+	it("memory_search 折叠态只留 3 行", () => {
+		assert.equal(SEARCH_PREVIEW_MAX_LINES, 3);
+		assert.deepEqual(memoryPreviewRows(10, 0, SEARCH_PREVIEW_MAX_LINES), { visibleRows: 3, hiddenRows: 7 });
 	});
 });

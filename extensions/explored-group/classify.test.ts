@@ -262,3 +262,20 @@ test("phrases：glob 的短语形态", () => {
 	// 没有 pattern 时出不了短语（调用方跳过该行）
 	assert.equal(phraseForToolCall("glob", { path: "src" }, CWD), null);
 });
+
+test("流式歧义：`cat >` 目标还没来的时候不能判只读（实测漏网点）", () => {
+	// 用户 2026-12-13 报的「某类命令漏折」的根因就在这几个字符位置上：
+	// `… && cat` → `… && cat >` → `… && cat > /` ，中间任何一帧被判成只读
+	// 就会被 Explored 永久认领（它幂等且从不反注册）。
+	const full = "cd /w && cat > /tmp/a.mjs <<'EOF'\nconst x = 1;\nEOF\nnode /tmp/a.mjs";
+	for (const prefix of ["cd /w && cat", "cd /w && cat ", "cd /w && cat >", "cd /w && cat > "]) {
+		const verdict = classifyToolCall("bash", { command: prefix }, true);
+		assert.equal(verdict.kind, null, `这一帧不能判成只读：${JSON.stringify(prefix)}`);
+	}
+	// 终态仍是不可折叠（⇒ 归 Bash 组）
+	assert.equal(classifyToolCall("bash", { command: full }, false).kind, null);
+	// 真正的只读命令在流式结束后照常归 Explored
+	assert.equal(classifyToolCall("bash", { command: "grep -n foo a.ts" }, false).kind, "search");
+	assert.equal(classifyToolCall("bash", { command: "ls -la /tmp" }, false).kind, "list");
+	assert.equal(classifyToolCall("bash", { command: "git status" }, false).kind, "git");
+});

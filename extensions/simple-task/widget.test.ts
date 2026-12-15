@@ -74,7 +74,7 @@ interface Harness {
 	/** 按 id 设置任务状态。 */
 	update(id: number, status: "pending" | "in_progress" | "done"): Promise<void>;
 	/** 建一份新的任务清单。 */
-	set(texts: string[]): Promise<void>;
+	set(texts: unknown[]): Promise<void>;
 	/** 最近一次挂上的 widget 渲染出来的可见行（剥掉 ANSI）。 */
 	lines(width?: number): string[];
 	/** 直出最近一次挂上的组件（同样每帧新组件），用于喂给 gap.ts 的邻居判定。 */
@@ -236,6 +236,41 @@ test("全部完成时窗口停在末尾 —— 下面没有内容了，不该再
 		assert.equal(lines[2], "  ✔ ~#6 Task 6~", "窗口贴住末尾 8 条");
 		assert.equal(lines[9], "  ✔ ~#13 Task 13~");
 		assert.equal(lines.length, 10, "末尾没有隐藏项 → 不出现下方省略行");
+	} finally {
+		cleanup();
+	}
+});
+
+test("task_set 接受对象数组并归一化为任务文案（真实 execute 路径）", { skip }, async () => {
+	const { harness, cleanup } = await loadHarness();
+	try {
+		await harness.set([
+			{ description: "步骤一", status: "in_progress" },
+			{ id: 1, label: "步骤二", status: "pending" },
+			{ status: "pending", title: "步骤三" },
+			{ item: ["步骤四", "步骤五"] },
+			{ "步骤六": "" },
+			"步骤七",
+		]);
+		assert.deepEqual(harness.lines(), [
+			"● 7 tasks (7 open)",
+			"  ◻ #1 步骤一",
+			"  ◻ #2 步骤二",
+			"  ◻ #3 步骤三",
+			"  ◻ #4 步骤四",
+			"  ◻ #5 步骤五",
+			"  ◻ #6 步骤六",
+			"  ◻ #7 步骤七",
+		]);
+	} finally {
+		cleanup();
+	}
+});
+
+test("task_set 的 tasks 全是没有文案的对象时拒绝执行，不会误清空清单", { skip }, async () => {
+	const { harness, cleanup } = await loadHarness();
+	try {
+		await assert.rejects(() => harness.set([{ status: "pending" }]), /No usable task labels/);
 	} finally {
 		cleanup();
 	}

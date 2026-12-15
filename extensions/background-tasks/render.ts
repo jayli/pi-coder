@@ -22,8 +22,8 @@
  * ```
  *
  * 终态通知（`✓ 后台任务 bg_1 结束` → 圆点顶格、对号移行末，标题改用英文
- * `Background task bg_1 finished ✔` —— 用户 2026-10-17 定，与 dock 的 `running` / 结轮提示
- * `Task is still running` / 表头同一种语言；正文那几行仍是中文通知原文）：
+ * `Background task bg_1 finished ✔` —— 用户 2026-10-17 定，与 dock 的 `running` / 表头同一种
+ * 语言；正文那几行仍是中文通知原文）：
  *
  * ```
  * • Background task bg_1 finished ✔
@@ -67,6 +67,11 @@
  * 自己补回来（`PREVIEW_MAX_LINES` + `previewMoreLinesHint`），否则 `background_output`
  * 一次 30000 字符的返回会平铺满屏。展开态（ctrl+o，`expanded`）不裁，与 bash / tool-diff
  * 块一致。截断按**折行之后**的视觉行数算（与树前缀同口径）。
+ *
+ * ## 连续调用折叠时的标题后缀
+ *
+ * `taskCountSuffix` 给出 ` (5 tasks)`（用户 2026-12-13 定）：只有多成员分组才带，单块时
+ * 返回空串、标题与改这条之前逐字节相同。分组状态本身在 `group.ts`。
  */
 
 /** 树前缀：`│ ` = 还有下文，`└ ` = 末行。各自 2 列（box-drawing 字符 + 空格）。 */
@@ -187,6 +192,43 @@ export interface BgToolTitleParts {
 	dotSlot: BgToolSlot;
 }
 
+/**
+ * 折叠分组的标题后缀（用户 2026-12-13 定）：` (5 tasks)`。
+ *
+ * 连续起任务时只剩最后一块画正文，标题必须自己回答「这块代表几个」。单块（`count <= 1`）
+ * 返回空串 —— 那时标题与改这条之前**逐字节相同**，历史块重放不变形。
+ */
+export function taskCountSuffix(count: number): string {
+	if (!Number.isFinite(count) || count < 2) return "";
+	return ` (${Math.floor(count)} tasks)`;
+}
+
+/**
+ * 折叠分组正文的那一行汇总（用户 2026-12-13 定，第二轮）：`All 5 tasks in the background.`
+ *
+ * 早先把最新那条的「已启动 / 命令 / 日志」三行整段搬上屏，可命令一长就折成三四行，五个任务
+ * 连着起时那几行几乎一模一样 —— 真正新增的信息只有下面那张表。所以多任务时正文只留这一行，
+ * 其余交给表；**单块（`count <= 1`）返回 `undefined`**，照旧画完整三行（那时它就是全部信息）。
+ *
+ * 折行、预览截断、表都不受影响：这是「正文该写什么」，不是「怎么排」。
+ */
+export function groupSummaryLine(count: number): string | undefined {
+	if (!Number.isFinite(count) || count < 2) return undefined;
+	return `All ${Math.floor(count)} tasks in the background.`;
+}
+
+/**
+ * 批量终态通知正文的那一行汇总（用户 2026-12-13 定）：`3 background tasks finished.`
+ *
+ * 与 `groupSummaryLine` 同一个理由：同一次碰撞里结束三个任务时，三段「已成功结束 / 命令 /
+ * 日志 / 输出尾部」叠起来占十几行，而它们的结局与耗时下面那张表已经全写了。
+ * **单任务通知不受影响**（`count <= 1` 返回 `undefined`）—— 那时它是会话里唯一一条结局陈述。
+ */
+export function batchSummaryLine(count: number): string | undefined {
+	if (!Number.isFinite(count) || count < 2) return undefined;
+	return `${Math.floor(count)} background tasks finished.`;
+}
+
 /** 终态通知标题行该画什么：点的色槽 + 行末标记（恒为 `✔`，与点同色）。 */
 export interface BgNotificationTitleParts extends BgToolTitleParts {
 	mark: "✔";
@@ -269,6 +311,59 @@ export function bgResultTreePrefixes(lineCount: number, closeLast = true): strin
  */
 export function previewMoreLinesHint(hidden: number): string {
 	return `… (${hidden} more line${hidden === 1 ? "" : "s"}, ctrl+o to expand)`;
+}
+
+/**
+ * 正文被整段收成一行时的摘要文案（用户 2026-12-13 定）：`… (12 lines, ctrl+o to expand)`。
+ *
+ * 与 `previewMoreLinesHint` 是**两套措辞**，不能互相顶替：那个说的是「省了 N 行」（预览
+ * 被裁掉的部分），这个说的是「正文共 N 行」（整段正文一行都不画）。`count` 是**正文行数**，
+ * 含空行 —— 用户 2026-12-13 确认按这个口径。
+ *
+ * 单数走 `1 line`，`count < 1` 仍给 `0 lines`（调用方不会传，但函数不抛）。
+ */
+export function linesCollapsedHint(count: number): string {
+	return `… (${count} line${count === 1 ? "" : "s"}, ctrl+o to expand)`;
+}
+
+/**
+ * 把 `background_output` 的结果文本拆成 header 与正文。
+ *
+ * 结果形状是 `header\n\nbody`（`index.ts` 的 execute 用 `${header}\n\n${body}` 拼的）：
+ * header = status / offset / `Log:` / WARNING 行，body = 本次增量输出。**找不到空行就返回
+ * `undefined`** —— 调用方据此退回今天的 10 行预览，不拿整段正文当 header 丢掉。
+ *
+ * 按**第一个**空行切：正文里可以有多个空行，不能拿最后一个。
+ */
+export function splitOutputHeaderBody(text: string): { header: string[]; body: string[] } | undefined {
+	const lines = text.split("\n");
+	const index = lines.findIndex((line) => line.trim() === "");
+	if (index < 0) return undefined;
+	return { header: lines.slice(0, index), body: lines.slice(index + 1) };
+}
+
+/**
+ * 折叠态要留的 header 行（用户 2026-12-13 定）：status + WARNING + `Log:`。
+ *
+ * `offset … → …` 那行在正常情况下不画 —— 它说的是「这次读了哪一段」，而增量读语义下那段
+ * 数字本身不携带信息。**带备注时保留**：括号里是缓冲丢弃 / 超长截尾的事实（`index.ts` 把
+ * `notes` 接在 offset 行尾），那种情况必须让用户看见。
+ */
+export function collapsedOutputHeaderLines(header: readonly string[]): string[] {
+	return header.filter((line) => !(line.startsWith("offset ") && !line.includes("(")));
+}
+
+/**
+ * 折叠态的正文摘要行：`… (N lines, ctrl+o to expand)` 或 `(no new output)`。
+ *
+ * 「无新输出」有两种形状都算：正文全是空行，或者正文就是 `index.ts` 写进去的那句
+ * `(no new output)`。两种都直接回那句原文（**不套** `linesCollapsedHint`，否则会变成
+ * `… (1 line, ctrl+o to expand)` —— 而那行恰恰不是要展开的东西）。
+ */
+export function outputBodySummaryLine(body: readonly string[]): string {
+	if (body.every((line) => line.trim() === "")) return "(no new output)";
+	if (body.join("").trim() === "(no new output)") return "(no new output)";
+	return linesCollapsedHint(body.length);
 }
 
 /**

@@ -125,7 +125,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ensureRegistered, isLeader, markReadyIfSettled, setLeaderInvalidate, shouldHideWhilePending } from "./explored-group/registry.ts";
+import { ensureRegistered, isArgsStreaming, isLeader, markReadyIfSettled, setLeaderInvalidate, shouldHideWhilePending } from "./explored-group/registry.ts";
 import { EMPTY_COMPONENT, createGroupTree } from "./explored-group/render.ts";
 
 /** 省略前缀的标记。1 列宽，`visibleWidth` 量出来就是 1。 */
@@ -568,13 +568,13 @@ export default function (pi: ExtensionAPI) {
 			// 不遮的话这一帧会走下面的内置渲染，先冒出 `• Read ...`（灰 `...`），
 			// args 齐了再跳成 `• Explored / └ Read …` —— 用户 2026-10-06 报的正是这个闪烁。
 			// `SKILL.md`（确实不可折叠）不受影响：它不 pending，走下面内置渲染拿到 `[skill]` 形态。
-			if (shouldHideWhilePending("read", args, context.isPartial === true)) return EMPTY_COMPONENT;
+			if (shouldHideWhilePending("read", args, context.isPartial === true, context.argsComplete === true)) return EMPTY_COMPONENT;
 			// 渲染时开闸兜底（主信号是 `message_end` / `tool_execution_end`，见 `markReadyIfSettled`）。
 			markReadyIfSettled(context.toolCallId, context.argsComplete === true, context.isPartial === true);
 			// 「只读探查」分组（explored-group）：read 是可折叠成员（永远），连续 read 会被
 			// 合并到一行 `└ Read a, b`。组长画树，其余成员投 0 行 —— 与 bash 侧同一手法，
 			// 判定/断组规则见 `explored-group/`。
-			const group = ensureRegistered(context.toolCallId, "read", args);
+			const group = ensureRegistered(context.toolCallId, "read", args, isArgsStreaming(context.argsComplete, context.isPartial));
 			if (group) {
 				if (!isLeader(context.toolCallId)) return EMPTY_COMPONENT;
 				setLeaderInvalidate(context.toolCallId, () => context.invalidate());
@@ -609,7 +609,7 @@ export default function (pi: ExtensionAPI) {
 		renderResult(result, options, theme, context) {
 			// 折叠态下**整组（含组长）都不画输出**，与 bash 侧同一条规则（见那边的注释）。
 			// 展开态放行，让各成员各自展开内容。
-			if (!context.expanded && ensureRegistered(context.toolCallId, "read", context.args)) {
+			if (!context.expanded && ensureRegistered(context.toolCallId, "read", context.args, false)) {
 				return EMPTY_COMPONENT;
 			}
 			const state = context.state;
