@@ -144,6 +144,25 @@ export function registerNotice(data: NoticeEntryData): void {
 	else list.push(data);
 }
 
+/**
+ * 撤销一条登记（`appendEntry` 抛错时回滚用）。
+ *
+ * 屏幕侧要求先登记再 `appendEntry`（`appendEntry` 会同步触发 entry 渲染器）；
+ * 条目没落盘就撤销登记，否则下一条通知会被当成 member、屏幕上永远没有 head。
+ */
+export function unregisterNotice(data: NoticeEntryData): void {
+	if (!isArmed()) return;
+	const state = getState();
+	const id = String((data.notice?.task as { id?: unknown } | undefined)?.id ?? "");
+	const key = `${data.group}\u0000${id}`;
+	state.seen.delete(key);
+	const list = state.members.get(data.group);
+	if (list === undefined) return;
+	const index = list.findIndex((member) => member === data);
+	if (index !== -1) list.splice(index, 1);
+	if (list.length === 0) state.members.delete(data.group);
+}
+
 /** 某组的成员（按登记顺序）；未登记 / 未 armed → `[]`。 */
 export function groupMembers(group: string): NoticeEntryData[] {
 	if (!isArmed()) return [];

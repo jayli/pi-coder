@@ -113,6 +113,8 @@ interface Harness {
 	sent: SentMessage[];
 	/** `pi.appendEntry` 的记录（通知上屏走它）。 */
 	entries: Array<{ customType: string; data: any }>;
+	/** `appendEntry` 当时同步调用 entry 渲染器的结果（复刻 pi 的 `addCustomEntryToChat`）。 */
+	entryRenders: Array<{ customType: string; data: any; status: "component" | "undefined" | "threw"; error?: string; lines?: string[] }>;
 	/** `ctx.hasUI`：无 UI 模式（`pi -p` / rpc）不该写只给屏幕看的 entry。 */
 	hasUI: boolean;
 	idle: boolean;
@@ -201,6 +203,7 @@ async function loadHarness(): Promise<Harness> {
 		statusSets: [],
 		sent: [],
 		entries: [],
+		entryRenders: [],
 		hasUI: true,
 		idle: true,
 		tool: async () => ({ text: "", details: undefined }),
@@ -215,8 +218,25 @@ async function loadHarness(): Promise<Harness> {
 		harness.sent.push({ message, options });
 	};
 	// 同理：`appendEntry` 在加载期是抛错桩，通知上屏靠它，接上录制器。
+	// 还要复刻 pi interactive-mode 的 `entry_appended`：`appendEntry` **当场同步**构造
+	// `CustomEntryComponent` 并调 entry 渲染器；渲染器返回 `undefined` 的块直接被丢弃，
+	// 之后不会重建。不调这一步就抓不到「先 appendEntry 后 registerNotice」这类顺序坑（2026-12-15 实测）。
 	loaded.runtime.appendEntry = (customType: string, data: unknown) => {
 		harness.entries.push({ customType, data });
+		const renderer = extension.entryRenderers?.get(customType) as
+			| ((entry: unknown, options: { expanded: boolean }, theme: unknown) => { render(width: number): string[] } | undefined)
+			| undefined;
+		if (!renderer) return;
+		try {
+			const component = renderer({ customType, data }, { expanded: false }, plainTheme);
+			if (component === undefined) {
+				harness.entryRenders.push({ customType, data, status: "undefined" });
+			} else {
+				harness.entryRenders.push({ customType, data, status: "component", lines: component.render(80).map(plain) });
+			}
+		} catch (error) {
+			harness.entryRenders.push({ customType, data, status: "threw", error: String(error) });
+		}
 	};
 
 	const ctx = {
@@ -2408,6 +2428,25 @@ test("通知到达即 appendEntry（head + member），sendMessage 改 display:f
 		h.sent.every((s) => s.message.display === false),
 		`模型侧消息不再上屏：${JSON.stringify(h.sent.map((s) => s.message.display))}`,
 	);
+	await h.shutdown();
+});
+
+test("head entry 在 appendEntry 当时就能渲染（先登记、后 appendEntry）", { skip }, async () => {
+	const h = await loadHarness();
+	resetNoticeGroups();
+	armNoticeGrouping();
+	await h.tool("run_in_background", { command: "echo one", worktree: false });
+	await waitFor(() => h.entries.length >= 1, 8000, "1 个 entry");
+	const first = h.entryRenders[0]!;
+	assert.equal(first.status, "component", "head 在 appendEntry 当场必须返回组件（返回 undefined 会被 pi 整块丢弃）");
+	assert.match((first.lines ?? []).join("\n"), /Background task bg_\d+ finished/, "当场渲染出标题");
+
+	await h.tool("run_in_background", { command: "echo two", worktree: false });
+	await waitFor(() => h.entries.length >= 2, 8000, "2 个 entry");
+	assert.equal(h.entryRenders[1]!.status, "undefined", "member 渲染器按设计返回 undefined");
+	const renderer = h.extension.entryRenderers!.get(NOTICE_ENTRY_TYPE) as any;
+	const lines = renderer({ customType: NOTICE_ENTRY_TYPE, data: h.entries[0]!.data }, { expanded: false }, plainTheme).render(80).map(plain);
+	assert.match(lines.join("\n"), /bg_2/, "head 重画时包含新成员");
 	await h.shutdown();
 });
 

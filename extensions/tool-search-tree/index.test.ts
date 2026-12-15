@@ -361,6 +361,9 @@ if (pi && cached?.memoryReadDefinition && cached?.memoryWriteDefinition) {
 		component.setArgsComplete?.();
 		component.markExecutionStarted();
 		component.updateResult(result, false);
+		// memory_read 折叠态现在是 Memory Read 合并组行，`name:` 字段的 syntaxKeyword 参照色
+		// 取展开态（ctrl+o）里的原有详细块；memory_write 展开态标题不变。
+		component.setExpanded(true);
 		return component.render(96);
 	};
 	const readLines = renderMemory("memory_read", cached.memoryReadDefinition, { name: "probe-color" }, {

@@ -199,6 +199,7 @@ import {
 	noteUserMessage as noteNoticeUserMessage,
 	registerNotice,
 	resetNotices,
+	unregisterNotice,
 	type NoticeEntryData,
 } from "./notice-group.ts";
 import {
@@ -1141,8 +1142,18 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 							body: buildNotification(task, now, notice ? [notice] : []),
 						},
 					};
-					pi.appendEntry(NOTICE_ENTRY_TYPE, data);
+					// **先登记、后 appendEntry**：`appendEntry` 同步触发 `entry_appended` →
+					// `addCustomEntryToChat` → 当场构造 `CustomEntryComponent` 并调 entry 渲染器，
+					// 而 head 渲染器要从分组单例读成员。反过来（先 append 后 register）渲染时
+					// `groupMembers(group)` 还是空 ⇒ 返回 `undefined` ⇒ 该块被整块丢弃（2026-12-15 实测）。
 					registerNotice(data);
+					try {
+						pi.appendEntry(NOTICE_ENTRY_TYPE, data);
+					} catch (error) {
+						// 条目没落盘：撤销登记，否则下一条通知会被当成 member、屏幕上永远没有 head。
+						unregisterNotice(data);
+						throw error;
+					}
 				}
 			} catch {
 				// stale runtime：只丢屏幕上的那一块，模型侧通知照发。

@@ -38,13 +38,17 @@ import {
 import {
 	BODY_INDENT,
 	GUTTER_WIDTH,
+	MEMORY_READ_GROUP_TITLE,
+	MEMORY_WRITE_GROUP_TITLE,
 	PREVIEW_MAX_LINES,
 	SEARCH_PREVIEW_MAX_LINES,
 	TREE_PIPE,
 	classifyMemoryToolOutcome,
+	memoryGroupCountText,
 	memoryListEntrySegments,
 	memoryPreviewRows,
 	memoryReadBodyLines,
+	memoryReadGroupRowSegments,
 	memoryReadHeaderLineCount,
 	memorySearchHeadingSegments,
 	memoryMetaKeyLength,
@@ -57,6 +61,26 @@ import {
 	type MemoryRowSegment,
 	type MemoryToolOutcome,
 } from "./render.ts";
+import {
+	arm,
+	groupDotSlot,
+	groupOfMember,
+	hydrateFromHistory,
+	isArmed,
+	isGroupLeader,
+	membersOf,
+	memoryArgName,
+	type MemoryGroupKind,
+	noteToolCall,
+	noteUserMessage,
+	registerMember,
+	replayMessage,
+	resetGroups,
+	setMemberInvalidate,
+	setMemberResult,
+	type MemoryGroupDotSlot,
+	type MemoryReadMember,
+} from "./group.ts";
 import {
 	DISABLED_MARKER,
 	INDEX_FILENAME,
@@ -160,10 +184,23 @@ function textResult(text: string, details: Record<string, unknown>) {
 
 /** pi 传给 renderCall / renderResult 的渲染上下文（跨帧同一个 state 对象）。 */
 interface MemoryToolRenderContext {
-	state?: { outcome?: MemoryToolOutcome; titleMeta?: string };
+	state?: {
+		outcome?: MemoryToolOutcome;
+		titleMeta?: string;
+		/** 未 armed 时的单成员组形态本地状态。 */
+		groupName?: string;
+		groupDescription?: string;
+		groupFallback?: string;
+		groupOutcome?: MemoryToolOutcome;
+		groupLints?: string[];
+		groupReady?: boolean;
+	};
 	isPartial: boolean;
 	isError: boolean;
 	args?: unknown;
+	toolCallId?: string;
+	invalidate?: () => void;
+	expanded?: boolean;
 }
 
 /** 结果块里的文本正文（其余块类型这四个工具不会产生）。 */
@@ -179,6 +216,233 @@ function memoryResultText(result: MemoryToolResultLike): string {
 		.filter((block) => block?.type === "text" && typeof block.text === "string")
 		.map((block) => block.text as string)
 		.join("\n");
+}
+
+/** 被折叠 / 被接管时一行都不画的组件。 */
+const EMPTY_TOOL_COMPONENT = {
+	render(): string[] {
+		return [];
+	},
+	invalidate(): void {},
+};
+
+function memoryFirstNonEmptyLine(text: string): string | undefined {
+	for (const line of text.split("\n")) {
+		const trimmed = line.trim();
+		if (trimmed !== "") return trimmed;
+	}
+	return undefined;
+}
+
+function localGroupDotSlot(context: MemoryToolRenderContext): MemoryGroupDotSlot {
+	const outcome: MemoryToolOutcome =
+		context.state?.groupOutcome ?? (context.isPartial ? "pending" : context.isError ? "error" : "declined");
+	return memoryToolTitleParts(outcome).dotSlot;
+}
+
+/** 从 `memory_write` 结果里取回压警告行（details.lints 优先，旧形状从首行之后取）。 */
+function extractWriteLints(details: Record<string, unknown>, sourceLines: readonly string[]): string[] {
+	const lints: string[] = [];
+	if (Array.isArray(details.lints)) {
+		for (const lint of details.lints) {
+			const text = lint && typeof lint === "object" ? (lint as { text?: unknown }).text : undefined;
+			if (typeof text === "string") lints.push(...text.split("\n"));
+		}
+	}
+	if (lints.length === 0 && sourceLines.length > 1) {
+		const rest = sourceLines.slice(1).join("\n").trim();
+		if (rest !== "") lints.push(...rest.split("\n"));
+	}
+	return lints;
+}
+
+/**
+ * 画合并组的组头 + 已就绪成员行（`memory_read` / `memory_write` 共用，用户 2026-12-15 定）。
+ *
+ * 每行一条、不折行：行文本先按可见宽度截断补 `…`（`memoryReadGroupRowSegments`），
+ * 再按段上色 —— 宽度算法不碰 ANSI。全部成员逐行列出，不设行数上限；`memory_write` 的回压
+ * 警告（lints）紧跟在该条下面，同样单行截断 —— 警告不能藏在 ctrl+o 里。
+ */
+function renderMemoryGroupLines(
+	theme: Theme,
+	width: number,
+	members: readonly MemoryReadMember[],
+	dotSlot: MemoryGroupDotSlot,
+	titleText: string,
+): string[] {
+	const title =
+		`${theme.fg(dotSlot, "\u2022")} ${theme.fg("toolTitle", theme.bold(titleText))}` +
+		theme.fg("muted", memoryGroupCountText(members.length));
+	const lines = wrapTextWithAnsi(title, Math.max(1, width || 80));
+	const bodyWidth = Math.max(1, (width || 80) - BODY_INDENT.length - GUTTER_WIDTH);
+	const ready = members
+		.map((member, index) => ({ member, position: index + 1 }))
+		.filter((entry) => entry.member.ready);
+	if (ready.length === 0) return lines;
+	const bodies: string[] = [];
+	for (const entry of ready) {
+		const segments = memoryReadGroupRowSegments(
+			{
+				index: entry.position,
+				name: entry.member.name,
+				description: entry.member.description,
+				fallbackText: entry.member.fallbackText,
+			},
+			bodyWidth,
+		);
+		bodies.push(segments.map((segment) => theme.fg(segment.slot, segment.text)).join(""));
+		for (const lint of entry.member.lints ?? []) {
+			bodies.push(theme.fg("text", truncateSingleLine(lint, bodyWidth)));
+		}
+	}
+	const prefixes = memoryResultTreePrefixes(bodies.length);
+	bodies.forEach((body, rowIndex) => {
+		lines.push(BODY_INDENT + theme.fg("dim", prefixes[rowIndex] ?? TREE_PIPE) + body);
+	});
+	return lines;
+}
+
+function createGroupTree(
+	context: MemoryToolRenderContext,
+	theme: Theme,
+	grouped: boolean,
+	kind: MemoryGroupKind,
+) {
+	const titleText = kind === "read" ? MEMORY_READ_GROUP_TITLE : MEMORY_WRITE_GROUP_TITLE;
+	return {
+		render(width: number): string[] {
+			if (grouped) {
+				const group = groupOfMember(context.toolCallId);
+				if (!group || !isGroupLeader(context.toolCallId)) return [];
+				return renderMemoryGroupLines(theme, width, membersOf(group), groupDotSlot(group), titleText);
+			}
+			const argName = memoryArgName(context.args);
+			const localMember: MemoryReadMember = {
+				id: "local",
+				kind,
+				name: context.state?.groupName ?? (argName !== "" ? argName : undefined),
+				description: context.state?.groupDescription,
+				fallbackText: context.state?.groupFallback,
+				outcome: context.state?.groupOutcome,
+				lints: context.state?.groupLints,
+				ready: context.state?.groupReady === true,
+			};
+			return renderMemoryGroupLines(theme, width, [localMember], localGroupDotSlot(context), titleText);
+		},
+		invalidate() {},
+	};
+}
+
+/**
+ * `memory_read` / `memory_write` 专用渲染器（用户 2026-12-15 定）：折叠态画合并组
+ * （`Memory Read/Write (N memories)` + 逐行列表），展开态（ctrl+o）沿用原有的单条详细块
+ * （能看完整 description 与正文 / content）。
+ *
+ * 不带 name 的 `memory_read`（「列全部」）不参与分组，继续走原有列表渲染。
+ */
+function memoryGroupRenderers(toolName: "memory_read" | "memory_write") {
+	const kind: MemoryGroupKind = toolName === "memory_read" ? "read" : "write";
+	const base = memoryToolRenderers(toolName);
+	return {
+		renderShell: "self" as const,
+		renderCall(args: unknown, theme: Theme, context: MemoryToolRenderContext) {
+			const argName = memoryArgName(args);
+			const expanded = context.expanded === true;
+			if (argName !== "" && context.toolCallId) {
+				if (isArmed()) {
+					registerMember(context.toolCallId, args, kind);
+					if (context.invalidate) setMemberInvalidate(context.toolCallId, context.invalidate);
+				}
+				if (!expanded) {
+					if (isArmed()) {
+						const group = groupOfMember(context.toolCallId);
+						if (!group) return createGroupTree(context, theme, false, kind);
+						if (!isGroupLeader(context.toolCallId)) return EMPTY_TOOL_COMPONENT;
+						return createGroupTree(context, theme, true, kind);
+					}
+					return createGroupTree(context, theme, false, kind);
+				}
+			}
+			return base.renderCall(args, theme, context);
+		},
+		renderResult(
+			result: MemoryToolResultLike,
+			options: { expanded: boolean },
+			theme: Theme,
+			context: MemoryToolRenderContext,
+		) {
+			const expanded = options?.expanded === true;
+			const argName = memoryArgName(context.args);
+			const grouped =
+				argName !== "" || (context.state?.groupReady === true && context.state?.groupName !== undefined);
+			// base 会写入 state.outcome / titleMeta（供展开态标题/正文用），未分组时就是完整渲染。
+			const baseComponent = base.renderResult(result, options, theme, context);
+			if (grouped) {
+				const text = memoryResultText(result ?? {});
+				const lines = text.split("\n");
+				const header = parseMemoryReadHeader(lines);
+				const details = (result?.details ?? {}) as Record<string, unknown>;
+				const args = (context.args ?? {}) as Record<string, unknown>;
+				const outcome = classifyMemoryToolOutcome(context.isError === true, result?.details);
+				const fallback = memoryFirstNonEmptyLine(text);
+				let name: string | undefined;
+				let description: string | undefined;
+				let type: string | undefined;
+				let modified: string | undefined;
+				let lints: string[] | undefined;
+				if (kind === "read") {
+					name = header.name ?? (argName !== "" ? argName : undefined);
+					description = header.description;
+					type = header.type;
+					modified = header.modified;
+				} else {
+					name = typeof details.name === "string" ? details.name : argName !== "" ? argName : undefined;
+					const argDescription = typeof args.description === "string" ? args.description.trim() : "";
+					// 失败时清空描述（空串覆盖参数里的旧值），让行尾退到结果首行（错误原因）。
+					description = outcome === "success" && argDescription !== "" ? argDescription : "";
+					type =
+						typeof details.type === "string"
+							? details.type
+							: typeof args.type === "string"
+								? args.type
+								: undefined;
+					modified = typeof details.modified === "string" ? details.modified : undefined;
+					lints = extractWriteLints(details, lines);
+				}
+				if (context.state) {
+					context.state.groupName = name;
+					context.state.groupDescription = description;
+					context.state.groupFallback = fallback;
+					context.state.groupOutcome = outcome;
+					context.state.groupLints = lints;
+					context.state.groupReady = true;
+				}
+				if (isArmed() && context.toolCallId) {
+					const regArgs = context.args && typeof context.args === "object" ? context.args : { name };
+					if (!groupOfMember(context.toolCallId)) registerMember(context.toolCallId, regArgs, kind);
+					setMemberResult(context.toolCallId, {
+						name,
+						description,
+						type,
+						modified,
+						outcome,
+						fallbackText: fallback,
+						lints,
+					});
+				}
+				if (!expanded) return EMPTY_TOOL_COMPONENT;
+			}
+			return baseComponent;
+		},
+	};
+}
+
+function memoryReadRenderers() {
+	return memoryGroupRenderers("memory_read");
+}
+
+function memoryWriteRenderers() {
+	return memoryGroupRenderers("memory_write");
 }
 
 /**
@@ -249,20 +513,7 @@ function memoryToolRenderers(toolName: string) {
 			const writeDescription = typeof args.description === "string" ? args.description : "";
 			const writeContent = typeof args.content === "string" ? args.content : "";
 			const writeStatus = sourceLines[0] ?? "";
-			const writeLints: string[] = [];
-			if (writeSimplified) {
-				if (Array.isArray(details.lints)) {
-					for (const lint of details.lints) {
-						const text = lint && typeof lint === "object" ? (lint as { text?: unknown }).text : undefined;
-						if (typeof text === "string") writeLints.push(...text.split("\n"));
-					}
-				}
-				// 历史记录 / 无 lints 字段时从结果文本首行之后取回压行
-				if (writeLints.length === 0 && sourceLines.length > 1) {
-					const rest = sourceLines.slice(1).join("\n").trim();
-					if (rest !== "") writeLints.push(...rest.split("\n"));
-				}
-			}
+			const writeLints: string[] = writeSimplified ? extractWriteLints(details, sourceLines) : [];
 
 			if (context.state) {
 				if (readSimplified) {
@@ -433,6 +684,44 @@ export default function memory(pi: ExtensionAPI): void {
 
 	const dirFor = (ctx: ExtensionContext): string => resolveMemoryDir(ctx.cwd);
 
+	// --- 连续 memory_read 合并组：会话历史 / 流式消息 / 工具调用三路信号 ---
+	pi.on("session_start", (_event, ctx) => {
+		resetGroups();
+		arm();
+		try {
+			hydrateFromHistory(ctx?.sessionManager?.buildContextEntries?.());
+		} catch {
+			// 拿不到会话记录就当作空历史：不影响正确性，只是历史块的画法旧一点。
+		}
+	});
+	pi.on("message_start", (event) => {
+		replayMessage((event as { message?: unknown }).message, true);
+	});
+	pi.on("message_update", (event) => {
+		replayMessage((event as { message?: unknown }).message, true);
+	});
+	pi.on("message_end", (event) => {
+		const message = (event as { message?: { role?: string } }).message;
+		if (message?.role === "user") {
+			noteUserMessage();
+			return;
+		}
+		replayMessage(message, false);
+	});
+	pi.on("tool_call", (event) => {
+		const typed = event as {
+			toolName?: string;
+			toolCallId?: string;
+			input?: unknown;
+			args?: unknown;
+		};
+		noteToolCall(
+			String(typed.toolCallId ?? ""),
+			String(typed.toolName ?? ""),
+			typed.input ?? typed.args,
+		);
+	});
+
 	// --- 注入：纪律 + 索引（空库 / disabled 时不注入） ---
 	pi.on("before_agent_start", async (event, ctx) => {
 		const dir = dirFor(ctx);
@@ -452,7 +741,7 @@ export default function memory(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "memory_write",
 		label: "Memory Write",
-		...memoryToolRenderers("memory_write"),
+		...memoryWriteRenderers(),
 		description: [
 			"Save or update one durable memory for this project (one topic per memory).",
 			"Use when the user says 'remember this', or when the user's latest message taught a durable, applicable lesson (a correction, a confirmed approach, a standing preference, a decision with its reason).",
@@ -534,7 +823,7 @@ export default function memory(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "memory_read",
 		label: "Memory Read",
-		...memoryToolRenderers("memory_read"),
+		...memoryReadRenderers(),
 		description: [
 			"Read one memory's full body by name, or list all memories when name is omitted.",
 			"The injected index only carries one-line descriptions; read the body before acting on a memory.",

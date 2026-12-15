@@ -17,6 +17,7 @@ import {
 	noteUserMessage,
 	registerNotice,
 	resetForTesting,
+	unregisterNotice,
 	resetNotices,
 } from "./notice-group.ts";
 
@@ -57,6 +58,15 @@ test("registerNotice 幂等（同一 group+task.id 只登记一次）", () => {
 	registerNotice(d);
 	registerNotice(d);
 	assert.equal(groupMembers("g").length, 1);
+});
+
+test("unregisterNotice 撤销登记（appendEntry 失败回滚用）", () => {
+	const d = { group: "g", head: true, notice: notice("bg_1") };
+	registerNotice(d);
+	unregisterNotice(d);
+	assert.equal(groupMembers("g").length, 0);
+	registerNotice(d);
+	assert.equal(groupMembers("g").length, 1, "seen 也清掉，可以重新登记");
 });
 
 test("user 消息封口：currentGroupId 换新", () => {

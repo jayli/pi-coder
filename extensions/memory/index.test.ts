@@ -14,6 +14,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { INDEX_MAX_LINES } from "./store.ts";
+import { arm, resetForTesting, resetGroups } from "./group.ts";
 
 const EXTENSION_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.ts");
 
@@ -873,9 +874,10 @@ test("折叠态 description 单行截断：超宽补 …，不折成多行；展
 	assert.ok(!expanded.some((line: string) => line.includes("to expand")), "展开态不出提示行");
 });
 
-test("memory_write 简化形态：标题带 type/时间，正文 name + 单行 description，content 收起、lints 仍可见", { skip }, async () => {
+test("memory_write 折叠态合并组：一行一条、lints 仍可见；展开态仍是原详细块", { skip }, async () => {
 	const h = await loadHarness();
 	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
 	const definition = h.extension.tools.get("memory_write")!.definition as any;
 	const lintText = "Error: Memory file is over 4.0KB.";
 	const result = {
@@ -888,20 +890,23 @@ test("memory_write 简化形态：标题带 type/时间，正文 name + 单行 d
 		details: { ...WRITE_RESULT.details, lints: [{ kind: "file-size", over: true, text: lintText }] },
 	};
 
-	const ctx = renderContext({ args: WRITE_ARGS });
-	const collapsed = definition.renderResult(result, { expanded: false }, plainTheme, ctx).render(80).map(plain);
-	assert.equal(collapsed[0], `  │ name: ${WRITE_ARGS.name}`, `首行 name：${JSON.stringify(collapsed)}`);
-	assert.equal(collapsed[1], `  │ description: ${WRITE_ARGS.description}`, `第二行 description：${JSON.stringify(collapsed)}`);
-	assert.ok(collapsed[2]!.includes(lintText), `lint 折叠态仍可见：${JSON.stringify(collapsed[2])}`);
-	assert.match(collapsed[3]!, /6 more lines, ctrl\+o to expand/, `状态句 2（宽 80 折两行）+ 空行 1 + content 3 = 6 行收起：${JSON.stringify(collapsed)}`);
-	assert.ok(collapsed[3]!.includes("└"), "提示行是树的末行");
-	assert.ok(!collapsed.join("\n").includes("line one"), "折叠态不画 content");
-	assert.equal(
-		plain(definition.renderCall({}, plainTheme, ctx).render(80)[0]!),
-		"• memory_write (feedback · 2026-10-28 13:40:21)",
+	const ctx = { ...renderContext({ args: WRITE_ARGS }), toolCallId: "write-simplified-1" };
+	const callComponent = definition.renderCall(WRITE_ARGS, plainTheme, ctx);
+	const resultComponent = definition.renderResult(result, { expanded: false }, plainTheme, ctx);
+	assert.deepEqual(resultComponent.render(80), [], "折叠态正文由组长画行");
+	const collapsed = callComponent.render(80).map(plain);
+	assert.equal(collapsed[0], "• Memory Write (1 memory)");
+	assert.ok(
+		collapsed[1]!.startsWith(`  │ 1. ${WRITE_ARGS.name}: `),
+		`组行带 name + description：${JSON.stringify(collapsed)}`,
 	);
+	assert.ok(collapsed[1]!.endsWith("…"), `宽 80 描述截断补 …：${JSON.stringify(collapsed[1])}`);
+	assert.equal(collapsed[2], `  └ ${lintText}`, `lint 折叠态仍可见：${JSON.stringify(collapsed)}`);
+	assert.ok(!collapsed.join("\n").includes("line one"), "折叠态不画 content");
 
 	const expanded = definition.renderResult(result, { expanded: true }, plainTheme, renderContext({ args: WRITE_ARGS })).render(80).map(plain);
+	assert.ok(expanded[0]!.includes(`name: ${WRITE_ARGS.name}`), `展开态回到原详细块：${JSON.stringify(expanded)}`);
+	assert.ok(expanded.some((line: string) => line.includes("description:")), `展开态含 description：${JSON.stringify(expanded)}`);
 	const joined = expanded.join("\n");
 	assert.ok(joined.includes(WRITE_ARGS.description), "展开态含完整 description");
 	assert.ok(joined.includes("Index: 4 memories."), "展开态含结果状态句");
@@ -951,6 +956,7 @@ test("memory_write 经 pi 真组件渲染：args 的 description 进正文、con
 		};
 	};
 	pi.initTheme("dark");
+	resetForTesting();
 	const definition = h.extension.tools.get("memory_write")!.definition;
 	const component = new pi.ToolExecutionComponent(
 		"memory_write",
@@ -965,9 +971,13 @@ test("memory_write 经 pi 真组件渲染：args 的 description 进正文、con
 	component.markExecutionStarted();
 	component.updateResult(WRITE_RESULT, false);
 	const visible = component.render(80).map(plain).filter((line) => line.trim() !== "");
-	assert.equal(visible[0], "• memory_write (feedback · 2026-10-28 13:40:21)");
-	assert.ok(visible.join("\n").includes(`name: ${WRITE_ARGS.name}`), `正文含 name：${JSON.stringify(visible)}`);
-	assert.ok(visible.join("\n").includes(`description: ${WRITE_ARGS.description}`), `正文含 args 的 description：${JSON.stringify(visible)}`);
+	assert.equal(visible.length, 2, `折叠态只应是组头 + 一行：${JSON.stringify(visible)}`);
+	assert.equal(visible[0], "• Memory Write (1 memory)");
+	assert.ok(
+		visible[1]!.startsWith(`  └ 1. ${WRITE_ARGS.name}: `),
+		`折叠态应画 Memory Write 组行：${JSON.stringify(visible)}`,
+	);
+	assert.ok(visible[1]!.endsWith("…"), `长描述应截断补 …：${JSON.stringify(visible[1])}`);
 	assert.ok(!visible.join("\n").includes("line one"), `折叠态不画 content：${JSON.stringify(visible)}`);
 });
 
@@ -1095,5 +1105,394 @@ test("执行中的块：只有标题行、无正文、无底色", { skip }, asyn
 	const raw = component.render(80);
 	assert.deepEqual(raw.filter(hasBg), [], "执行中也不该有底色（toolPendingBg 同样不画）");
 	const visible = raw.map(plain).filter((line) => line.trim() !== "");
-	assert.deepEqual(visible, ["• memory_write"], `执行中只有标题行：${JSON.stringify(visible)}`);
+	assert.deepEqual(visible, ["• Memory Write (1 memory)"], `执行中只有组头、无成员行：${JSON.stringify(visible)}`);
 });
+
+// =============================================================================
+// 连续 memory_read 合并成 Memory Read 组（用户 2026-12-15 定）
+// =============================================================================
+
+/** 带 toolCallId / invalidate 的渲染上下文（模拟 pi 真实渲染器上下文）。 */
+function readContext(args: unknown, toolCallId: string, invalidate: () => void = () => {}, expanded = false) {
+	return {
+		state: {} as Record<string, unknown>,
+		isPartial: false,
+		isError: false,
+		args,
+		toolCallId,
+		invalidate,
+		expanded,
+	};
+}
+
+function readResult(name: string, description: string, body = "body", type = "project") {
+	return {
+		content: [
+			{
+				type: "text",
+				text: `name: ${name}\ntype: ${type}\nmodified: 2026-12-15T00:00:00.000Z\ndescription: ${description}\n\n${body}`,
+			},
+		],
+		details: { action: "read", name, type },
+	};
+}
+
+function readCall(name: string) {
+	return { type: "toolCall", name: "memory_read", arguments: { name } };
+}
+
+test("memory_read 单条折叠态也是 Memory Read 组形态（一号一行，标题带计数）", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	let invalidated = 0;
+	const ctx = readContext({ name: "one" }, "read-1", () => {
+		invalidated += 1;
+	});
+	const callComponent = definition.renderCall({ name: "one" }, plainTheme, ctx);
+	const result = readResult("one", "一句话说明", "body", "feedback");
+	const resultComponent = definition.renderResult(result, { expanded: false }, plainTheme, ctx);
+	assert.deepEqual(resultComponent.render(80), [], "折叠态结果正文不再单独画（由组长画行）");
+	assert.equal(
+		invalidated,
+		0,
+		"组长自身的结果到达不反向 invalidate（pi 的 invalidate 会重入 updateDisplay）",
+	);
+	const lines = callComponent.render(80).map(plain);
+	assert.deepEqual(lines, ["• Memory Read (1 memory)", "  └ 1. one: 一句话说明"]);
+	// 圆点走结局槽（成功后绿）、计数 muted、行分段着色
+	const painted = definition.renderCall({ name: "one" }, paintedTheme, ctx).render(80);
+	assert.match(painted[0]!, /success\(\u2022\).*muted\( \(1 memory\)\)/);
+	assert.ok(painted[1]!.includes("dim(└ )muted(1. )syntaxKeyword(one)muted(: )text(一句话说明)"));
+	resetForTesting();
+});
+
+test("连续四条 memory_read 合并成一组：编号逐行、不折行、超宽截断补 …", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const specs = [
+		["m1", "alpha", "第一条说明"],
+		["m2", "beta", "第二条说明"],
+		["m3", "gamma", "第三条说明"],
+		["m4", "delta", "第四条说明"],
+	] as const;
+	const contexts = new Map<string, ReturnType<typeof readContext>>();
+	let leaderComponent: { render(width: number): string[] } | undefined;
+	for (const [id, name, description] of specs) {
+		const ctx = readContext({ name }, id);
+		contexts.set(id, ctx);
+		const callComponent = definition.renderCall({ name }, plainTheme, ctx);
+		if (id === "m1") leaderComponent = callComponent;
+		else assert.deepEqual(callComponent.render(80), [], `${id} 非组长折叠态必须不画`);
+		const resultComponent = definition.renderResult(readResult(name, description), { expanded: false }, plainTheme, ctx);
+		assert.deepEqual(resultComponent.render(80), []);
+	}
+	assert.ok(leaderComponent);
+	const lines = leaderComponent!.render(80).map(plain);
+	assert.deepEqual(lines, [
+		"• Memory Read (4 memories)",
+		"  │ 1. alpha: 第一条说明",
+		"  │ 2. beta: 第二条说明",
+		"  │ 3. gamma: 第三条说明",
+		"  └ 4. delta: 第四条说明",
+	]);
+
+	// 超窄宽度：长描述截断补 …，行数不变（不折行）
+	resetForTesting();
+	arm();
+	resetGroups();
+	const longTexts = ["很长很长很长很长的描述一", "很长很长很长很长的描述二", "很长很长很长很长的描述三", "很长很长很长很长的描述四"];
+	let narrowLeader: { render(width: number): string[] } | undefined;
+	for (let i = 0; i < 4; i += 1) {
+		const id = `n${i + 1}`;
+		const name = `memory-${i + 1}`;
+		const ctx = readContext({ name }, id);
+		const callComponent = definition.renderCall({ name }, plainTheme, ctx);
+		if (i === 0) narrowLeader = callComponent;
+		definition.renderResult(readResult(name, longTexts[i]!), { expanded: false }, plainTheme, ctx);
+	}
+	const narrow = narrowLeader!.render(34).map(plain);
+	assert.equal(narrow.length, 5, `标题 1 行 + 4 条正文，不得折行：${JSON.stringify(narrow)}`);
+	for (const line of narrow.slice(1)) {
+		assert.ok(visibleWidthOf(line) <= 34, `行宽不得超 34：${JSON.stringify(line)}`);
+		assert.ok(line.endsWith("…"), `超宽必须补 …：${JSON.stringify(line)}`);
+	}
+	resetForTesting();
+});
+
+test("memory_read 展开态（ctrl+o）沿用单条详细块：看完整 description 与正文", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const ctx = readContext({ name: "one" }, "expand-1", () => {}, true);
+	const result = readResult("one", "一句话说明", "body line");
+	const callComponent = definition.renderCall({ name: "one" }, plainTheme, ctx);
+	const expandedComponent = definition.renderResult(result, { expanded: true }, plainTheme, ctx);
+	const title = plain(callComponent.render(80)[0]!);
+	assert.equal(title, "• memory_read (project · 2026-12-15 00:00:00)", "展开态用原有标题，不显示组头");
+	const expanded = expandedComponent.render(80).map(plain);
+	const joined = expanded.join("\n");
+	assert.ok(joined.includes("name: one"), `展开态含 name：${joined}`);
+	assert.ok(joined.includes("description: 一句话说明"), `展开态含 description：${joined}`);
+	assert.ok(joined.includes("body line"), `展开态含正文：${joined}`);
+	resetForTesting();
+});
+
+test("未 armed 的单条 memory_read 也走组形态（本地单成员回退）", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const ctx = readContext({ name: "one" }, "standalone-1");
+	const callComponent = definition.renderCall({ name: "one" }, plainTheme, ctx);
+	definition.renderResult(readResult("one", "说明"), { expanded: false }, plainTheme, ctx);
+	assert.deepEqual(callComponent.render(80).map(plain), ["• Memory Read (1 memory)", "  └ 1. one: 说明"]);
+	resetForTesting();
+});
+
+test("message_end 重放接线：旁白会拆组，紧邻的 memory_read 仍合并", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const handlers = h.extension.handlers.get("message_end") ?? [];
+	assert.ok(handlers.length > 0, "memory 扩展必须注册 message_end 处理");
+	const emit = async (content: unknown[]) => {
+		for (const handler of handlers) await handler({ type: "message_end", message: { role: "assistant", content } }, {});
+	};
+
+	resetForTesting();
+	const m1 = readCall("a");
+	const m2 = readCall("b");
+	Object.assign(m1, { id: "msg-1" });
+	Object.assign(m2, { id: "msg-2" });
+	await emit([m1, { type: "text", text: "旁白" }, m2]);
+	const c1 = readContext({ name: "a" }, "msg-1");
+	const c2 = readContext({ name: "b" }, "msg-2");
+	const l1 = definition.renderCall({ name: "a" }, plainTheme, c1).render(80).map(plain);
+	const l2 = definition.renderCall({ name: "b" }, plainTheme, c2).render(80).map(plain);
+	assert.equal(l1[0], "• Memory Read (1 memory)");
+	assert.equal(l2[0], "• Memory Read (1 memory)", "旁白隔开的第二条必须另起一组");
+
+	resetForTesting();
+	const m3 = Object.assign(readCall("c"), { id: "msg-3" });
+	const m4 = Object.assign(readCall("d"), { id: "msg-4" });
+	await emit([m3, m4]);
+	const c3 = readContext({ name: "c" }, "msg-3");
+	const c4 = readContext({ name: "d" }, "msg-4");
+	const leader3 = definition.renderCall({ name: "c" }, plainTheme, c3).render(80).map(plain);
+	const follower4 = definition.renderCall({ name: "d" }, plainTheme, c4).render(80);
+	assert.equal(leader3[0], "• Memory Read (2 memories)");
+	assert.deepEqual(follower4, [], "同组非组长不另画块");
+	resetForTesting();
+});
+
+test("不带 name 的 memory_read 列表保持原有渲染，不参与分组", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	const ctx = readContext({}, "list-1");
+	const result = {
+		content: [{ type: "text", text: "- one (user) — first\n- two (user) — second" }],
+		details: { action: "list", count: 2 },
+	};
+	const title = plain(definition.renderCall({}, plainTheme, ctx).render(80)[0]!);
+	assert.equal(title, "• memory_read", "列表调用不走 Memory Read 组头");
+	const lines = definition.renderResult(result, { expanded: false }, plainTheme, ctx).render(80).map(plain);
+	assert.deepEqual(lines, ["  │ - one (user) — first", "  └ - two (user) — second"]);
+	resetForTesting();
+});
+
+test("连续 memory_read 经 pi 真组件渲染合并：组长画出全部行、非组长不画", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	const pi = (await import(pathToFileURL(piEntry as string).href)) as {
+		initTheme: (name?: string) => void;
+		ToolExecutionComponent: new (
+			toolName: string,
+			toolCallId: string,
+			args: unknown,
+			options: unknown,
+			toolDefinition: unknown,
+			ui: { requestRender(): void },
+			cwd: string,
+		) => {
+			setArgsComplete?: () => void;
+			markExecutionStarted: () => void;
+			updateResult: (result: unknown, isPartial?: boolean) => void;
+			render: (width: number) => string[];
+		};
+	};
+	pi.initTheme("dark");
+	const definition = h.extension.tools.get("memory_read")!.definition;
+	const make = (id: string, name: string, description: string) => {
+		const component = new pi.ToolExecutionComponent(
+			"memory_read",
+			id,
+			{ name },
+			{},
+			definition,
+			{ requestRender() {} },
+			h.projectDir,
+		);
+		component.setArgsComplete?.();
+		component.markExecutionStarted();
+		component.updateResult(readResult(name, description), false);
+		return component;
+	};
+	const first = make("real-1", "one", "第一条");
+	const second = make("real-2", "two", "第二条");
+	// 非组长自己的块一行不画；组长块包含整组两行。
+	assert.deepEqual(
+		second.render(80).map(plain).filter((line) => line.trim() !== ""),
+		[],
+		"同组非组长组件必须空",
+	);
+	const visible = first.render(80).map(plain).filter((line) => line.trim() !== "");
+	assert.deepEqual(
+		visible,
+		["• Memory Read (2 memories)", "  │ 1. one: 第一条", "  └ 2. two: 第二条"],
+		`经 pi 真组件渲染只能是组头 + 两行，不得回退成结果全文：${JSON.stringify(visible)}`,
+	);
+	resetForTesting();
+});
+
+test("连续 memory_write 合并成 Memory Write 组：逐行编号，展开态仍是原详细块", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	const definition = h.extension.tools.get("memory_write")!.definition as any;
+	const specs = [
+		["write-1", "w-one", "说明一", "project"],
+		["write-2", "w-two", "说明二", "feedback"],
+		["write-3", "w-three", "说明三", "reference"],
+	] as const;
+	let leaderComponent: { render(width: number): string[] } | undefined;
+	for (const [id, name, description, type] of specs) {
+		const args = { name, description, type, content: "body" };
+		const ctx = readContext(args, id);
+		const callComponent = definition.renderCall(args, plainTheme, ctx);
+		if (id === "write-1") leaderComponent = callComponent;
+		else assert.deepEqual(callComponent.render(80), [], `${id} 非组长折叠态不画`);
+		const result = {
+			content: [{ type: "text", text: `Updated memory "${name}" (${type}). Index: 4 memories.` }],
+			details: { action: "updated", name, type, modified: "2026-12-15T15:26:39.000Z", lints: [] },
+		};
+		assert.deepEqual(definition.renderResult(result, { expanded: false }, plainTheme, ctx).render(80), []);
+	}
+	assert.deepEqual(leaderComponent!.render(80).map(plain), [
+		"• Memory Write (3 memories)",
+		"  │ 1. w-one: 说明一",
+		"  │ 2. w-two: 说明二",
+		"  └ 3. w-three: 说明三",
+	]);
+
+	// 展开态（ctrl+o）：仍走原有单条详细块，不显示组头
+	const expandedArgs = { name: "w-one", description: "说明一", type: "project", content: "body line" };
+	const expandedCtx = readContext(expandedArgs, "write-expanded", () => {}, true);
+	const expandedCall = definition.renderCall(expandedArgs, plainTheme, expandedCtx);
+	const expandedResult = definition.renderResult(
+		{
+			content: [{ type: "text", text: 'Updated memory "w-one" (project). Index: 4 memories.' }],
+			details: { action: "updated", name: "w-one", type: "project", modified: "2026-12-15T15:26:39.000Z", lints: [] },
+		},
+		{ expanded: true },
+		plainTheme,
+		expandedCtx,
+	);
+	assert.equal(
+		plain(expandedCall.render(80)[0]!),
+		"• memory_write (project · 2026-12-15 15:26:39)",
+		"展开态用原标题，不显示组头",
+	);
+	const expandedText = expandedResult.render(80).map(plain).join("\n");
+	assert.ok(expandedText.includes("name: w-one"), `展开态含 name：${expandedText}`);
+	assert.ok(expandedText.includes("body line"), `展开态含 content：${expandedText}`);
+	resetForTesting();
+});
+
+test("read 与 write 混排严格断组；失败的 write 行尾显示错误原因", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	const handlers = h.extension.handlers.get("message_end") ?? [];
+	const emit = async (content: unknown[]) => {
+		for (const handler of handlers) await handler({ type: "message_end", message: { role: "assistant", content } }, {});
+	};
+	resetForTesting();
+	const readDef = h.extension.tools.get("memory_read")!.definition as any;
+	const writeDef = h.extension.tools.get("memory_write")!.definition as any;
+	const r1 = Object.assign(readCall("a"), { id: "mix-r1" });
+	const w1 = Object.assign({ type: "toolCall", name: "memory_write", arguments: { name: "b", description: "desc-b", type: "project", content: "c" } }, { id: "mix-w1" });
+	const w2 = Object.assign({ type: "toolCall", name: "memory_write", arguments: { name: "bad", description: "desc-bad", type: "project", content: "c" } }, { id: "mix-w2" });
+	await emit([r1, w1, w2]);
+	const readCtx = readContext({ name: "a" }, "mix-r1");
+	const w1Ctx = readContext({ name: "b", description: "desc-b", type: "project", content: "c" }, "mix-w1");
+	const w2Ctx = readContext({ name: "bad", description: "desc-bad", type: "project", content: "c" }, "mix-w2");
+	const readLines = readDef.renderCall({ name: "a" }, plainTheme, readCtx).render(80).map(plain);
+	const w1Call = writeDef.renderCall({ name: "b", description: "desc-b", type: "project", content: "c" }, plainTheme, w1Ctx);
+	const w2Call = writeDef.renderCall({ name: "bad", description: "desc-bad", type: "project", content: "c" }, plainTheme, w2Ctx);
+	assert.equal(readLines[0], "• Memory Read (1 memory)", "read 与 write 互插必须拆开");
+	writeDef.renderResult(
+		{
+			content: [{ type: "text", text: 'Saved memory "b" (project). Index: 3 memories.' }],
+			details: { action: "created", name: "b", type: "project", modified: "2026-12-15T15:26:39.000Z", lints: [] },
+		},
+		{ expanded: false },
+		plainTheme,
+		w1Ctx,
+	);
+	writeDef.renderResult(
+		{
+			content: [{ type: "text", text: 'Invalid memory name "bad": use short-kebab-case.' }],
+			details: { action: "rejected", name: "bad" },
+		},
+		{ expanded: false },
+		plainTheme,
+		w2Ctx,
+	);
+	assert.deepEqual(w1Call.render(80).map(plain), [
+		"• Memory Write (2 memories)",
+		"  │ 1. b: desc-b",
+		"  └ 2. bad: Invalid memory name \"bad\": use short-kebab-case.",
+	], "连续两条 write 合并，失败行用错误原因做行尾");
+	assert.deepEqual(w2Call.render(80), [], "同组非组长不画");
+	resetForTesting();
+});
+
+function visibleWidthOf(text: string): number {
+	let width = 0;
+	for (const ch of Array.from(text)) {
+		const code = ch.codePointAt(0) ?? 0;
+		const wide =
+			code >= 0x1100 &&
+			(code <= 0x115f ||
+				code === 0x2329 ||
+				code === 0x232a ||
+				(code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+				(code >= 0xac00 && code <= 0xd7a3) ||
+				(code >= 0xf900 && code <= 0xfaff) ||
+				(code >= 0xfe30 && code <= 0xfe6f) ||
+				(code >= 0xff00 && code <= 0xff60) ||
+				(code >= 0xffe0 && code <= 0xffe6) ||
+				(code >= 0x20000 && code <= 0x3fffd));
+		width += wide ? 2 : 1;
+	}
+	return width;
+}

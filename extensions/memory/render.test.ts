@@ -15,6 +15,8 @@ import {
 	BODY_INDENT,
 	GUTTER_WIDTH,
 	MEMORY_META_KEYS,
+	MEMORY_READ_GROUP_TITLE,
+	MEMORY_WRITE_GROUP_TITLE,
 	PREVIEW_MAX_LINES,
 	SEARCH_PREVIEW_MAX_LINES,
 	TREE_LAST,
@@ -23,6 +25,8 @@ import {
 	formatMemoryTime,
 	memoryListEntrySegments,
 	memoryMetaKeyLength,
+	memoryReadGroupCountText,
+	memoryReadGroupRowSegments,
 	memoryPreviewRows,
 	memoryReadBodyLines,
 	memoryReadHeaderLineCount,
@@ -242,6 +246,88 @@ describe("折叠态预览预算（读一条只到 description）", () => {
 		assert.deepEqual(memoryPreviewRows(3, 3), { visibleRows: 3, hiddenRows: 0 }, "只有头没正文：不裁、不出提示行");
 		assert.deepEqual(memoryPreviewRows(3, 0), { visibleRows: 3, hiddenRows: 0 });
 		assert.deepEqual(memoryPreviewRows(0, 0), { visibleRows: 0, hiddenRows: 0 });
+	});
+});
+
+describe("Memory Read / Memory Write 合并组行（1. name: description）", () => {
+	it("标题常量与单复数计数", () => {
+		assert.equal(MEMORY_READ_GROUP_TITLE, "Memory Read");
+		assert.equal(MEMORY_WRITE_GROUP_TITLE, "Memory Write");
+		assert.equal(memoryReadGroupCountText(1), " (1 memory)");
+		assert.equal(memoryReadGroupCountText(4), " (4 memories)");
+		assert.equal(memoryReadGroupCountText(0), " (0 memories)");
+		assert.equal(memoryReadGroupCountText(-3), " (0 memories)");
+	});
+
+	it("完整一行分四段：序号 muted、名字 syntaxKeyword、冒号 muted、描述 text", () => {
+		assert.deepEqual(memoryReadGroupRowSegments({ index: 2, name: "foo", description: "bar" }, 80), [
+			{ slot: "muted", text: "2. " },
+			{ slot: "syntaxKeyword", text: "foo" },
+			{ slot: "muted", text: ": " },
+			{ slot: "text", text: "bar" },
+		]);
+	});
+
+	it("描述超宽时保留完整名字、截描述并补 …，总宽不超预算", () => {
+		const segments = memoryReadGroupRowSegments(
+			{ index: 1, name: "alpha", description: "a very long description here" },
+			20,
+		);
+		assert.deepEqual(segments.slice(0, 3), [
+			{ slot: "muted", text: "1. " },
+			{ slot: "syntaxKeyword", text: "alpha" },
+			{ slot: "muted", text: ": " },
+		]);
+		const desc = segments[3]!;
+		assert.equal(desc.slot, "text");
+		assert.ok(desc.text.endsWith("…"), `截断以 … 收尾：${JSON.stringify(desc.text)}`);
+		const width = segments.reduce((sum, segment) => sum + visibleWidth(segment.text), 0);
+		assert.equal(width, 20, "正好用满预算不超宽");
+	});
+
+	it("名字本身都放不下时截整行并退回纯 text 段", () => {
+		const segments = memoryReadGroupRowSegments(
+			{ index: 1, name: "very-long-memory-name", description: "desc" },
+			10,
+		);
+		assert.equal(segments.length, 1);
+		assert.equal(segments[0]!.slot, "text");
+		assert.equal(visibleWidth(segments[0]!.text), 10);
+		assert.ok(segments[0]!.text.endsWith("…"));
+	});
+
+	it("description 为空时（失败 / 旧记录）行尾退到 fallback 首行", () => {
+		assert.deepEqual(
+			memoryReadGroupRowSegments(
+				{ index: 2, name: "bad", description: "", fallbackText: "Invalid memory name \"bad\"." },
+				80,
+			),
+			[
+				{ slot: "muted", text: "2. " },
+				{ slot: "syntaxKeyword", text: "bad" },
+				{ slot: "muted", text: ": " },
+				{ slot: "text", text: "Invalid memory name \"bad\"." },
+			],
+		);
+	});
+
+	it("没有 name 时用 fallback 首行兜底，同样截断", () => {
+		const segments = memoryReadGroupRowSegments({ index: 3, fallbackText: 'No memory named "x" at all.' }, 16);
+		assert.deepEqual(segments[0], { slot: "muted", text: "3. " });
+		assert.equal(segments[1]!.slot, "text");
+		const width = segments.reduce((sum, segment) => sum + visibleWidth(segment.text), 0);
+		assert.ok(width <= 16);
+		assert.ok(segments[1]!.text.endsWith("…"));
+	});
+
+	it("CJK 按可见宽度截断（中文记 2 列）", () => {
+		const segments = memoryReadGroupRowSegments(
+			{ index: 1, name: "cn", description: "这是一段很长很长很长的描述" },
+			18,
+		);
+		const width = segments.reduce((sum, segment) => sum + visibleWidth(segment.text), 0);
+		assert.ok(width <= 18, `宽度 ${width} 不得超预算`);
+		assert.ok(segments.at(-1)!.text.endsWith("…"));
 	});
 });
 

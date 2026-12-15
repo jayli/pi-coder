@@ -38,9 +38,18 @@
  * 列出几十条记忆时会平铺满屏。展开态（ctrl+o，`expanded`）不裁，与 bash / 后台任务块一致。
  * 截断按**折行之后**的视觉行数算（与树前缀同口径）。
  *
- * ## `memory_read` / `memory_write` 的简化形态（用户 2026-12-14 定）
+ * ## `memory_read` / `memory_write` 合并组（用户 2026-12-15 定）
  *
- * `memory_read` 读一条时，`type` 与 `modified` 不再占正文头两行，而是挪进标题右侧括号：
+ * `memory_read` 与 `memory_write` 折叠态不再画单条详细块，而是把连续读 / 写单条记忆的调用
+ * 各自合并成 `Memory Read` / `Memory Write` 组：标题 `• Memory Read (N memories)` /
+ * `• Memory Write (N memories)`，每行一条 `1. <name>: <description>`（不折行，超宽以 `…`
+ * 截断，不设行数上限）；`memory_write` 的回压 lints 紧跟在该条下面（同样单行截断）。
+ * 组的分组状态/断组在 `group.ts`；行分段由 `memoryReadGroupRowSegments` 定。展开态
+ * （ctrl+o）仍沿用下面这套单条详细形态。
+ *
+ * ## `memory_read` / `memory_write` 的简化形态（用户 2026-12-14 定，展开态沿用）
+ *
+ * `memory_read` 读一条时（展开态），`type` 与 `modified` 不再占正文头两行，而是挪进标题右侧括号：
  *
  * ```
  * • memory_read (feedback · 2026-10-28 13:40:21)
@@ -55,10 +64,10 @@
  * 与正文，类型 / 时间仍只在标题里（不重复画）。
  *
  * `memory_write`（`created` / `updated`）同形：标题右侧括号同样写 `(type · 时间)`，正文头
- * 显示 `name:` + 单行 `description:`，写入的正文（以及结果状态句）收起在折叠态的提示行后，
- * 展开态显示完整内容；回压 lints 折叠态也照旧可见（它们是警告，不能藏在 ctrl+o 里）。
+ * 显示 `name:` + 单行 `description:`，展开态显示完整内容与回压 lints（折叠态是上面的合并组，
+ * lints 紧跟组行可见）。
  *
- * 只对「读一条」与成功的写入生效。`memory_search` 的多条命中块（用户 2026-12-15 定）折叠态
+ * 只对「读一条」与成功的写入的展开态生效。`memory_search` 的多条命中块（用户 2026-12-15 定）折叠态
  * 只留 **3 行**（`SEARCH_PREVIEW_MAX_LINES`），其余收起在 `ctrl+o` 后；`memory_read` 不带 name
  * 时的列表与失败 / declined 结果仍维持老的 10 行平铺截断。
  *
@@ -109,6 +118,26 @@ export const PREVIEW_MAX_LINES = 10;
  * 命中块第一条一般是 `## name (type)` + description + snippet 首行；展开态（ctrl+o）不受此限。
  */
 export const SEARCH_PREVIEW_MAX_LINES = 3;
+
+/**
+ * 连续 `memory_read` / `memory_write` 合并组的标题（用户 2026-12-15 定）。计数挂在右侧
+ * muted 括号里：`Memory Read (4 memories)` / `Memory Write (3 memories)`。
+ */
+export const MEMORY_READ_GROUP_TITLE = "Memory Read";
+export const MEMORY_WRITE_GROUP_TITLE = "Memory Write";
+
+export function memoryGroupCountText(count: number): string {
+	const value = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+	return value === 1 ? " (1 memory)" : ` (${value} memories)`;
+}
+
+export function memoryReadGroupCountText(count: number): string {
+	return memoryGroupCountText(count);
+}
+
+export function memoryWriteGroupCountText(count: number): string {
+	return memoryGroupCountText(count);
+}
 
 /**
  * 一次工具调用的**展示结局**。
@@ -294,6 +323,74 @@ export function memorySearchHeadingSegments(line: string): MemoryRowSegment[] {
 		{ slot: "syntaxKeyword", text: match[1]! },
 		{ slot: "muted", text: ` ${match[2]!}` },
 	];
+}
+
+/** 合并组里一行的输入：序号（1 起）+ 名字 / 描述（或失败时首行兜底）。 */
+export interface MemoryReadGroupRowInput {
+	index: number;
+	name?: string;
+	description?: string;
+	fallbackText?: string;
+}
+
+/**
+ * 合并组里的一条 `1. <name>: <description>` 行分段（用户 2026-12-15 定：每行一条、不折行，
+ * 超宽以 `…` 收尾）。
+ *
+ * - 序号 `1. ` → `muted`
+ * - 名字 → `syntaxKeyword`
+ * - `: ` → `muted`
+ * - 描述 → `text`
+ *
+ * 放不下时优先截描述（名字保持完整）；名字本身都放不下才截整行并退回纯 `text` 段。
+ * 返回的是分段，调用方按段上色 —— 宽度计算全程在纯文本上做，ANSI 不参与。
+ */
+export function memoryReadGroupRowSegments(
+	entry: MemoryReadGroupRowInput,
+	maxWidth: number,
+): MemoryRowSegment[] {
+	if (maxWidth <= 0) return [];
+	const index = Number.isFinite(entry.index) ? Math.max(1, Math.floor(entry.index)) : 1;
+	const prefix = `${index}. `;
+	const name = entry.name?.trim() ?? "";
+	if (name !== "") {
+		const description = (entry.description ?? "").replace(/\s+/g, " ").trim();
+		// 拿不到 description（失败 / 旧记录）时用结果首行兜底，免得只剩一个光名。
+		const rawDescription =
+			description !== "" ? description : (entry.fallbackText ?? "").replace(/\s+/g, " ").trim();
+		const nameAndSep = `${prefix}${name}: `;
+		const full = rawDescription === "" ? `${prefix}${name}` : `${nameAndSep}${rawDescription}`;
+		if (visibleWidth(full) <= maxWidth) {
+			const segments: MemoryRowSegment[] = [
+				{ slot: "muted", text: prefix },
+				{ slot: "syntaxKeyword", text: name },
+			];
+			if (rawDescription !== "") {
+				segments.push({ slot: "muted", text: ": " }, { slot: "text", text: rawDescription });
+			}
+			return segments;
+		}
+		if (rawDescription !== "" && visibleWidth(nameAndSep) + 1 <= maxWidth) {
+			const remaining = maxWidth - visibleWidth(nameAndSep);
+			return [
+				{ slot: "muted", text: prefix },
+				{ slot: "syntaxKeyword", text: name },
+				{ slot: "muted", text: ": " },
+				{ slot: "text", text: truncateSingleLine(rawDescription, remaining) },
+			];
+		}
+		return [{ slot: "text", text: truncateSingleLine(full, maxWidth) }];
+	}
+	const fallback = (entry.fallbackText ?? entry.description ?? "").replace(/\s+/g, " ").trim();
+	const plain = fallback === "" ? `${prefix}(unknown)` : `${prefix}${fallback}`;
+	const truncated = truncateSingleLine(plain, maxWidth);
+	if (truncated.startsWith(prefix)) {
+		return [
+			{ slot: "muted", text: prefix },
+			{ slot: "text", text: truncated.slice(prefix.length) },
+		];
+	}
+	return [{ slot: "text", text: truncated }];
 }
 
 /** `memory_read` 读一条时，元信息头之后（第一个空行之后）的正文源行。 */
