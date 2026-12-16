@@ -209,10 +209,14 @@ export default function (pi: ExtensionAPI) {
 	/** 弹窗期间（`ui_prompt_start` → `ui_prompt_end`）暂停推帧，否则会把用户上翻的滚动位置拉回底部。 */
 	let lightPaused = false;
 	/**
-	 * 屏幕上现在是不是一条 Think 行（不是摘要行、不是滚动行）。
+	 * 屏幕上现在是不是有一条 live Think 行（正在流式思考的那条，不是摘要行、不是历史行）。
 	 *
-	 * 用户 2026-12-08 定：**只要有 Think 文字就有动画，不依赖流式** —— 所以推帧看的是这个，
-	 * 而不是 `thinkingStreaming`。transformer 每次被调都会更新它（定型的 Think 行也算）。
+	 * **只有 live 行**挂灯光标记：transformer 用 `context.isStreaming && thinkingStreaming` 判定，
+	 * 非 live 行（历史 / 恢复会话 / 定型后的摘要）一律不挂标记、不推帧。
+	 * 曾经「只要有 Think 文字就有动画，不依赖流式」——定型的 Think 行也挂标记，于是流式期间
+	 * 一次 resize（宽度变 ⇒ 所有 Markdown 缓存失效、历史重渲染）把所有历史 thinking 行都挂上
+	 * 灯标，灯光每帧改它们 ⇒ regular 模式下 `firstChanged < viewportTop` ⇒ `fullRender(true)`
+	 * 清屏重画整份 transcript（2026-12-16 实测每 ~0.7s 一次）。
 	 */
 	let lightRowOnScreen = false;
 	/**
@@ -619,8 +623,7 @@ export default function (pi: ExtensionAPI) {
 
 	// thinking 块的起止（段计时与摘要都在同一条边界上）。
 	//
-	// ⚠️ 这里**不碰灯光**：用户 2026-12-08 定「只要有 Think 文字就有动画，不依赖流式」——
-	// 推帧由 transformer 自己判（`lightRowOnScreen`），事件只管段计时与摘要。
+	// 这里**不碰灯光**：推帧由 transformer 自己按 live 行判（`lightRowOnScreen`），事件只管段计时与摘要。
 	pi.on("message_start", async (event) => {
 		if (event.message.role === "assistant") {
 			thinkingStreaming = false;
@@ -691,8 +694,8 @@ export default function (pi: ExtensionAPI) {
 			// （pi 自带的 pi-messages provider 实测一个都没有），不能让摘要一直等下去，
 			// 也不能让段的表一直开着。
 			//
-			// ⚠️ 这里**不停灯**：用户 2026-12-08 定「只要有 Think 文字就有动画」—— 收表后
-			// 查不到秒数时仍是 Think 行，必须继续扫。换成摘要那一刻由 transformer 停。
+			// 这里**不停灯**：收表后这一行下一次渲染会换成 `Thought for …` 摘要，transformer 在
+			// 那里停灯（查不到秒数时，非 live 行也不再挂标记/推帧）。
 			case "thinking_end":
 				thinkingStreaming = false;
 				if (typeof streamEvent.content === "string" && streamEvent.content.trim() !== "") {
@@ -753,15 +756,28 @@ export default function (pi: ExtensionAPI) {
 	pi.registerMarkdownTransformer((markdown, context) => {
 		if (context.messageType !== "assistant-thinking") return markdown;
 
-		// 收尾：thinking 已定型 + 查得到实测秒数 ⇒ 只留一行摘要。这是**唯一**的收尾形态
-		// （`/think-tail` 已删）。`!thinkingStreaming` 让摘要在 `thinking_end` 就换上来，
-		// 不必等整条消息；查不到秒数就不自造数字，退回当前模式的原形态。
-		if (!thinkingStreaming) {
+		// 「这一行是不是当前正在流式的那条思考行」**只认 `context.isStreaming`**（pi 逐组件给的：
+		// 只有正在流式那条消息的组件是 true，历史 / 恢复会话 / 已成型的组件永远是 false），
+		// 不能用全局 `thinkingStreaming`。否则流式期间窗口 resize（宽度变 ⇒ 所有 Markdown 缓存
+		// 失效、整份历史重渲染）会把**历史** thinking 行全当成 live：共用同一个 `liveSummaryKey`、
+		// 挂上灯光标记；灯光每 16ms 改它们 ⇒ regular 模式下 `firstChanged < viewportTop` ⇒
+		// `fullRender(true)` 清屏重画整份 transcript（2026-12-16 实测每 ~0.7s 一次）。
+		// 再并上 `thinkingStreaming`：thinking_end 到 message_end 之间 `isStreaming` 仍为 true，
+		// 但那一行已经该换成 `Thought for …` 摘要（用户 2026-10-26 定的口径：不等整条消息）。
+		const live = context.isStreaming && thinkingStreaming;
+
+		// 收尾：非 live + 查得到实测秒数 ⇒ 只留一行摘要。这是**唯一**的收尾形态
+		// （`/think-tail` 已删）。查不到秒数就不自造数字，退回下面。
+		if (!live) {
 			const elapsed = runDurationsByKey.get(thoughtRunKey(markdown));
 			if (elapsed !== undefined) {
-				// 摘要行不是 Think 文字 ⇒ 不挂标记、不扫
-				lightRowOnScreen = false;
-				stopLight();
+				// 摘要行不是 Think 文字 ⇒ 不挂标记、不扫。流式期间历史行重渲染也会走到这里，
+				// 只有确实没有 live Think 行在流（`!thinkingStreaming`）时才停灯，免得把同一帧里
+				// 排在后面的 live 行的灯提前停掉。
+				if (!thinkingStreaming) {
+					lightRowOnScreen = false;
+					stopLight();
+				}
 				return buildThoughtSummary(markdown, elapsed, context.availableWidth, visibleWidth);
 			}
 		}
@@ -789,11 +805,12 @@ export default function (pi: ExtensionAPI) {
 		// 标记必须挂在**行尾**：挂行首会被 marked 当正文吃掉，还会拆开 `_x_` / `~~x~~` 配对（实测）。
 		const budget = rowBudget(context.availableWidth, visibleWidth);
 
-		// 段键：流式期间必须是**稳定段键**（`liveSummaryKey`，不随 token 变）—— 用内容哈希的话
-		// 每个 token 一个新键，冷却状态每次从空开始、每帧都能换摘要。定型后的历史 / 恢复行
-		// 文本固定，继续用 `thoughtRunKey` 的内容哈希（与 `thought.ts` 的秒数表同一口径）。
+		// 段键：live 行必须是**稳定段键**（`liveSummaryKey`，不随 token 变）—— 用内容哈希的话
+		// 每个 token 一个新键，冷却状态每次从空开始、每帧都能换摘要。非 live 行（历史 / 恢复 /
+		// 定型但没有实测秒数）用内容哈希 `thoughtRunKey`（与 `thought.ts` 的秒数表同一口径），
+		// **任何时候都不能与 live 行共用键**——那样历史行会被显示成 live 的同一句摘要。
 		// 登记「段键 → 原文」：渲染补丁按标记里的键回来查这一段该显示什么。
-		const key = thinkingStreaming && liveSummaryKey !== undefined ? liveSummaryKey : thoughtRunKey(markdown);
+		const key = live && liveSummaryKey !== undefined ? liveSummaryKey : thoughtRunKey(markdown);
 		rememberSummaryText(key, markdown);
 
 		const state = summaryStates.get(key);
@@ -804,7 +821,17 @@ export default function (pi: ExtensionAPI) {
 		// 与 pi 给 thinking 块的默认斜体样式一致。
 		const line = writeSummaryLine(advanced.summary, fallback, budget.width);
 
-		// 屏幕上就是 Think 行 ⇒ 开灯（推帧由 `armLight` 负责，它看的是同一个「有没有 Think 行」）
+		// 非 live 行（历史 / 恢复 / 定型但没有实测秒数）：静态 Think 行，**不挂灯光标记、不推帧**。
+		// 挂了就会每帧变 ⇒ regular 模式下落在视口之上就是把整份 transcript 清屏重画一遍。
+		if (!live) {
+			if (!thinkingStreaming) {
+				lightRowOnScreen = false;
+				stopLight();
+			}
+			return line;
+		}
+
+		// 屏幕上就是 live Think 行 ⇒ 开灯（推帧由 `armLight` 负责，它看的是同一个「有没有 Think 行」）
 		lightRowOnScreen = true;
 		// 推帧定时器要拿扫描宽度算「这一趟还剩多久」—— 与标记里那个数是同一个（预算宽度）。
 		lightSweepCols = budget.width;

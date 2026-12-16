@@ -757,9 +757,9 @@ test("thinkflow off never wraps and never grows the line as tokens arrive", { sk
 	assert.equal(filled, plain(frames[59] ?? ""), `首行填满后正文不得再变：${JSON.stringify([filled, plain(frames[59] ?? "")])}`);
 });
 
-test("thinkflow off never emits a faint beat and keeps the mark on settled rows", { skip }, async () => {
-	// 用户 2026-12-08 定：去掉渐隐渐显，改成硬切 + 灯光扫过。而且**只要有 Think 文字就有灯**，
-	// 不依赖流式 —— 定型行（历史 / 恢复会话）也挂标记。
+test("thinkflow off never emits a faint beat and keeps the mark on live rows only", { skip }, async () => {
+	// 用户 2026-12-08 定：去掉渐隐渐显，改成硬切 + 灯光扫过。灯光只挂**正在流式的那条**
+	// Think 行（`context.isStreaming && thinkingStreaming`）——历史 / 恢复 / 定型后的行不挂。
 	const h = await loadSession({ thinkflow: false });
 	const chars = Array.from({ length: 25 }, (_, i) => String.fromCharCode(97 + i));
 	const frames = await streamChunks(h, chars, 20);
@@ -768,10 +768,15 @@ test("thinkflow off never emits a faint beat and keeps the mark on settled rows"
 		false,
 		`不得有任何 faint 拍：${JSON.stringify(frames.map(plain))}`,
 	);
+	assert.equal(
+		frames.some((frame) => frame.includes("\u001b_pi:thinklight=")),
+		true,
+		`live 行必须挂灯光标记：${JSON.stringify(frames.at(-1))}`,
+	);
 
-	// 定型行：仍挂标记（灯照旧扫），且**没有**出现摘要行（durationMs 未知时不自造秒数）
+	// 定型行（isStreaming: false，秒数未知）：保持 Think 行形态、不自造摘要，但**不挂**灯标
 	const settled = h.transform("a".repeat(30), { ...SETTLED, availableWidth: 20 });
-	assert.equal(settled.includes("\u001b_pi:thinklight="), true, `定型的行也要挂标记：${JSON.stringify(settled)}`);
+	assert.equal(settled.includes("\u001b_pi:thinklight="), false, `定型行不得挂标记：${JSON.stringify(settled)}`);
 	assert.equal(settled.includes("Thought for"), false, "秒数未知时不得自造摘要");
 });
 
@@ -831,9 +836,11 @@ test("summary switches only after the random cooldown and shows the latest cache
 	assert.equal(plain(after).includes("orphaned"), false, `不应切到较早的 B：${JSON.stringify(plain(after))}`);
 });
 
-test("the light keeps sweeping after thinking has settled", { skip }, async () => {
-	// 用户 2026-12-08 定：只要有 Think 文字就要有动画 —— 查不到实测秒数时不换摘要，仍是
-	// Think 行，灯光照旧扫。摘要行不是 Think 文字，不参与。
+test("the light only sweeps the live Think row (settled rows are static)", { skip }, async () => {
+	// 用户 2026-12-08 定「只要有 Think 文字就有动画」已在 2026-12-16 改成**只给 live 行**：
+	// 定型 / 历史 / 恢复的行没有灯——否则 regular 模式下 resize 让历史重渲染时，它们会
+	// 被挂上灯标、每帧变化 ⇒ `firstChanged < viewportTop` ⇒ `fullRender(true)` 清屏重画整份
+	// transcript。查不到实测秒数时也不自造摘要，只是静态的 `Think: …` 行。
 	//
 	// 注意 `thinking_end` 自己就会收表（`finishRun`）⇒ 有秒数 ⇒ 会换摘要。所以这里得用
 	// 「压根不发 thinking_end、也不发 message_end」的那种形态（后端不发 thinking_end）。
@@ -842,31 +849,12 @@ test("the light keeps sweeping after thinking has settled", { skip }, async () =
 	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
 	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
 	const streaming = h.transform("abc", STREAMING);
-	assert.equal(streaming.includes("\u001b_pi:thinklight="), true, "流式期间有标记");
+	assert.equal(streaming.includes("\u001b_pi:thinklight="), true, "live 行有标记");
 
-	// 不发 thinking_end / message_end ⇒ 没登记秒数 ⇒ 不换摘要 ⇒ 仍是 Think 行 ⇒ 必须有灯
+	// isStreaming 翻假（组件定型；没发 thinking_end / message_end，也没登记秒数）⇒ 不换摘要、不挂灯
 	const stillThinking = h.transform("abc", { ...SETTLED, availableWidth: 60 });
 	assert.equal(plain(stillThinking), "Think: abc", `应是 Think 行：${JSON.stringify(stillThinking)}`);
-	assert.equal(stillThinking.includes("\u001b_pi:thinklight="), true, `定型的 Think 行也要有灯：${JSON.stringify(stillThinking)}`);
-});
-
-test("the light sweep keeps running while a settled Think row is on screen", { skip }, async () => {
-	// 推帧不再看 `thinkingStreaming`：只要屏幕上还是 Think 行（不是摘要）就得继续推。
-	//
-	// 注意节奏（用户 2026-12-08 定）：两秒一趟，扫完之后**静止到下一趟** —— 静止段不推帧
-	// （否则每秒几十帧的重绘白烧两秒里的 3/4），但下一趟会被自己排上，所以长窗口里帧数仍会长。
-	const h = await loadSession({ thinkflow: false });
-	await h.emit("message_start", { message: { role: "assistant", content: [] } });
-	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
-	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "abc" } });
-	await new Promise((resolve) => setTimeout(resolve, 120));
-	const during = h.lightFrames();
-	assert.equal(during > 0, true, "流式期间必须有推帧");
-
-	// 收表但没 message_end ⇒ 仍是 Think 行 ⇒ 光斑会一直扫下去（跨过至少一个 2s 周期的边界）。
-	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "abc" } });
-	await new Promise((resolve) => setTimeout(resolve, 2_200));
-	assert.equal(h.lightFrames() > during, true, "收表后仍是 Think 行 ⇒ 下一趟要自己接上（帧数继续长）");
+	assert.equal(stillThinking.includes("\u001b_pi:thinklight="), false, `定型行不得有灯：${JSON.stringify(stillThinking)}`);
 });
 
 test("the mark never disturbs a bare URL at the end of the row", { skip }, async () => {
@@ -877,6 +865,9 @@ test("the mark never disturbs a bare URL at the end of the row", { skip }, async
 	// 所以这里用一段刚好放得下的宽终端。
 	const h = await loadSession({ thinkflow: false });
 	const tui = await loadTui();
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "curl https://user:pass@localhost:8002/x" } });
 	const text = "curl https://user:pass@localhost:8002/x";
 	const width = 100;
 	const transformed = h.transform(text, {
@@ -917,6 +908,9 @@ test("a row with no room for the mark's spacer is left unmarked", { skip }, asyn
 	const h = await loadSession({ thinkflow: false });
 	const tui = await loadTui();
 	const text = "a [label](http://x.dev) b";
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: text } });
 	const width = 34;
 	const transformed = h.transform(text, {
 		messageType: "assistant-thinking",
@@ -955,6 +949,9 @@ test("the light sweep keeps the rendered text and width byte-for-byte intact", {
 	const h = await loadSession({ thinkflow: false });
 	const tui = await loadTui();
 	const text = "alpha beta 看 [文档](https://example.com) `code` foo@bar.com ](x) $a+b$ <http://x.dev> 中文";
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: text } });
 	for (const width of [40, 60, 100]) {
 		const transformed = h.transform(text, {
 			messageType: "assistant-thinking",
@@ -994,6 +991,9 @@ test("the patched Markdown render lights streaming rows and leaves everything el
 	// 其它任何 Markdown 组件的输出逐字节不变（助手正文、用户消息、工具块都靠这条）。
 	const h = await loadSession({ thinkflow: false });
 	const tui = await loadTui();
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "alpha beta gamma" } });
 
 	const plainText = "普通的助手正文，不带标记";
 	const plainBefore = new tui.Markdown(plainText, 1, 0, MD_THEME, { color: identity, italic: false }, {}).render(60);
@@ -1055,15 +1055,59 @@ test("the rendered summary row keeps the Markdown left padding after a light-pas
 	assert.equal(italicStateOf(lines[0] ?? "", "The handler"), true, "摘要正文应是斜体");
 });
 
-test("the light sweeps only while thinking is streaming", { skip }, async () => {
-	// 历史消息 / 恢复会话的 Think 行：没有流式事件，但用户 2026-12-08 定「只要有 Think 文字
-	// 就要有动画」⇒ 照样挂标记、照样扫。摘要行（`Thought for Ns`）不是 Think 文字，不参与。
+test("a resize while thinking is streaming leaves history rows static and unmarked", { skip }, async () => {
+	// 2026-12-16 实测（tmux + PI_TUI_DEBUG_REDRAW=1）：regular 模式 + thinking 流式期间 resize
+	// → 宽度变 ⇒ pi 所有 Markdown 缓存失效、整份历史重渲染。曾经的 `thinkingStreaming` 全局
+	// 判据把所有历史 thinking 行都当 live：共用 `liveSummaryKey`、挂上灯标，灯光每 16ms
+	// 改它们 ⇒ `firstChanged < viewportTop` ⇒ `fullRender(true)` 清屏重画整份 transcript。
+	// 修法：live 只认 `context.isStreaming`（且 thinking 仍在流）——历史行永远走
+	// `thoughtRunKey`、不挂灯标，重复渲染逐字节一致。
+	const h = await loadSession({ thinkflow: false });
+	// 一条已定型、有实测秒数的历史 thinking（`Thought for …` 摘要）
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "old thought" } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "old thought" } });
+	await h.emit("message_end", {
+		message: { role: "assistant", content: [{ type: "thinking", thinking: "old thought" }], durationMs: 7_000 },
+	});
+	const historySummary = h.transform("old thought", { ...SETTLED, availableWidth: 60 });
+	assert.match(plain(historySummary), /^Thought for /);
+
+	// 另一条定型但查不到秒数的历史 thinking（静态 `Think: …` 行）
+	const historyPlain = h.transform("an uncached historical thought", { ...SETTLED, availableWidth: 60 });
+	assert.equal(plain(historyPlain), "Think: an uncached historical thought");
+
+	// 开始新的流式 thinking
+	await h.emit("message_start", { message: { role: "assistant", content: [] } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+	await h.emit("message_update", { assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "live thought" } });
+
+	// resize 让历史重渲染：两条历史行必须原样（逐字节相同、无灯标），不得借用 live 的键
+	const historySummaryAfter = h.transform("old thought", { ...SETTLED, availableWidth: 60 });
+	const historyPlainAfter = h.transform("an uncached historical thought", { ...SETTLED, availableWidth: 60 });
+	assert.equal(historySummaryAfter, historySummary, "历史摘要行在流式期间重渲染必须逐字节相同");
+	assert.equal(historyPlainAfter, historyPlain, "历史静态 Think 行在流式期间重渲染必须逐字节相同");
+	assert.equal(historySummaryAfter.includes("\u001b_pi:thinklight="), false, "历史摘要行不得挂灯标");
+	assert.equal(historyPlainAfter.includes("\u001b_pi:thinklight="), false, "历史静态 Think 行不得挂灯标");
+
+	// live 行照旧：挂灯标，且与历史行的键（thoughtRunKey）不同
+	const live = h.transform("live thought", STREAMING);
+	assert.equal(live.includes("\u001b_pi:thinklight="), true, "live 行必须挂灯标");
+	assert.notEqual(live, historyPlainAfter.replace("an uncached historical thought", "live thought"));
+});
+
+test("the light sweeps only the live thinking row (history stays static, no mark)", { skip }, async () => {
+	// 用户 2026-12-08 定「只要有 Think 文字就要有动画」在 2026-12-16 收窄成只给 live 行：
+	// 历史 / 恢复会话的行永远不挂灯光标记（没有灯标 ⇒ `Markdown.prototype.render` 补丁逐字节
+	// 原样返回 ⇒ regular 模式 resize 让历史重渲染时不会每帧变 ⇒ 不触 fullRender 清屏）。
+	// 摘要行（`Thought for Ns`）不是 Think 文字，同样不参与。
 	const h = await loadSession({ thinkflow: false });
 	const history = [
 		{ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "历史里的思考" }] } },
 	];
 	const settled = h.transform("历史里的思考", { ...SETTLED, availableWidth: 60 });
-	assert.equal(settled.includes("\u001b_pi:thinklight="), true, `历史 Think 行也要有灯：${JSON.stringify(settled)}`);
+	assert.equal(settled.includes("\u001b_pi:thinklight="), false, `历史 Think 行不该有灯标：${JSON.stringify(settled)}`);
 	assert.equal(plain(settled), "Think: 历史里的思考");
 	// 摘要行不挂
 	await h.emit("message_start", { message: { role: "assistant", content: [] } });
@@ -1198,8 +1242,9 @@ test("restored sessions without durationMs render the last row, not the rolling 
 	const text = plain(settled);
 	assert.equal(text.includes("\u2026"), true, `历史消息也是摘要行（预算内截断）：${JSON.stringify(text)}`);
 	assert.equal(settled.includes("\u001b[2m"), false, "历史消息不该有淡入淡出");
-	// 用户 2026-12-08 定：只要有 Think 文字就有动画 —— 历史 Think 行也扫
-	assert.equal(settled.includes("\u001b_pi:thinklight="), true, "历史 Think 行也要有灯");
+	// 历史消息没有流式事件：必须直接落在最后一行，绝不重放淡入淡出；也不挂灯光标记
+	// （只有正在流式的那一条 Think 行才有灯——见 2026-12-16 的 fullRender 修复）。
+	assert.equal(settled.includes("\u001b_pi:thinklight="), false, "历史 Think 行不该有灯");
 	assert.ok(text.length <= 20, `必须收在预算内：${JSON.stringify(text)}`);
 });
 
