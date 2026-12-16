@@ -2,22 +2,41 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
-## Unreleased
+## 2.6.6 — 2026-12-16
 
-Snapshot sync of the upstream `clients/pi` commits `43f978c` and `24cb067` (2026-12-16); no version bump, so 2.6.5 stays the package version. Extension count unchanged at **45**; suite **3121 → 3124** tests on the flagged runner (raw **3012 → 3015**, +3). The window makes a single `run_in_background` block use the merged grouping form and renames the `background_output` tool-block title.
+The **demo GIF** is re-captured. `assets/demo-server-https.gif` now shows a fresh 168 s session played at 2×: a GPU-timer ledger report (`docs/2026-12-11-gpu-timer-ledger-measurement-report.md`) being verified against its logs and corrected — a stream of `Run` bash checks whose truncated bodies report mismatch counts, an inline `Edit` diff patching the table, the `Explored` grouping folding read-only lookups, the thinking line narrating each step (including catching a fabricated p99 column), the closing three core conclusions, and the `✻ Flickering for 12m 31s · done 10:18 AM` turn marker. **No code change**: `package.json` moves 2.6.5 → **2.6.6**, the version every release bump carries. This release also folds in the previously unreleased `43f978c` / `24cb067` sync entry (recorded below), which rode along because 2.6.5 was already published to npm.
 
 ### Changed
+
+- **`assets/demo-server-https.gif`** — re-encoded from `新录屏.mov` (1918×1144, 167.87 s, H.264, no audio) at 2× playback: **1382 frames at 16.67 fps, 84.42 s, 1002×598, 13.59 MB** (was 38.04 s / 1002×690 / 7.03 MB). The source aspect (1.676) matches the 1002×598 frame's to within 0.1%, and content reaches the top and bottom edges of every sampled frame (rows 5–1143 of the source's 1144), so the frame follows the source: `scale=1002:598:flags=lanczos`, no crop, no pillarbox.
+- **Encoded in one ffmpeg pass, and the quality is measured** — `setpts=PTS/2,fps=100/6,scale=1002:598` into `palettegen(max_colors=256,stats_mode=diff)` + `paletteuse(dither=sierra2_4a,diff_mode=rectangle)` (18.3 MB), then `gifsicle -O3 --lossy=80` (**13.59 MB**). Time-aligned MAE against the pre-optimization encode is **1.14/255**, worst frame 1.22, p99 1.21. Alignment must be by timestamp: `-O3` merges duplicate frames (1407 → 1382), so an index-based comparison reports an error on a file whose content matches. One alternative measured and rejected: `--lossy=100` reaches 13.52 MB (only 75 KB smaller) while raising the error to 1.17/255.
+- **The capture is 13.6 MB at 1382 frames ≈ 9.8 KB per frame**, below the ~12 KB per frame the two earlier captures landed on; the bytes still exceed GitHub's 5 MiB camo limit, so the README keeps linking rather than embedding, and jsDelivr's 20 MB ceiling is not in play.
+- **`docs/development.md`** — the capture paragraph re-derived for this file: the frame geometry and why the aspect was followed, the ffmpeg command line, the rejected `--lossy=100`, and the timestamp-alignment caveat. The capture size in the camo-limit sentence follows 13.3 MB → 13.6 MB.
+- **`README.md`** — the "Watch it work" line described the outgoing recording (a "写一个 http js server" session entering `brainstorming` and finishing with a bash verification matrix), which this session does not contain. Re-derived from sampled frames of the new capture: the GPU-timer ledger report verification, the truncated `Run` bash checks reporting mismatch counts, the inline `Edit` diff (including a failed edit reporting `No changes made`), `Explored`, the closing three conclusions, and the `✻ Flickering for 12m 31s · done 10:18 AM` turn marker. Size follows 7.0 MB → 13.6 MB.
+- **`package.json`** — `version` 2.6.5 → **2.6.6**.
+
+### Notes
+
+- **Verified on the shipped file**: `gifsicle --info` reports 1382 images, logical screen **1002×598**, global colour table, `loop forever`, summed delays **84.42 s** against the 167.87 s source played at 2×. Sampled frames carry the full window — prompt line, input box, both statusline rows — with no black bars.
+- **`assets/` is not in the npm `files` list**, so the 13.6 MB lands on `main` and the CDN only; the tarball is unaffected. jsDelivr caches a branch pointer for 12 h, so the old capture can stay visible for a while — purge with `https://purge.jsdelivr.net/gh/jayli/pi-coder@main/assets/demo-server-https.gif` if needed.
+- **This release folds in the previously unreleased `43f978c` / `24cb067` syncs**, recorded below; 2.6.5 was already published to npm, so they rode along until this release.
+
+### Previously unreleased — the `43f978c` / `24cb067` syncs
+
+Snapshot sync of the upstream `clients/pi` commits `43f978c` and `24cb067` (2026-12-16). Extension count unchanged at **45**; suite **3121 → 3124** tests on the flagged runner (raw **3012 → 3015**, +3). The window makes a single `run_in_background` block use the merged grouping form and renames the `background_output` tool-block title.
+
+#### Changed
 
 - **`background-tasks/` single `run_in_background` blocks use the merged form** (upstream `43f978c`): a single task with a table snapshot now renders `• Run in background (1 tasks)`, the one-line `All 1 tasks in the background.` body and a one-row overview table instead of the three-line start/command/log body. Old blocks with no snapshot keep the byte-identical three-line form, and `ctrl+o` still expands to the full body. `taskCountSuffix` gains a `minCount` parameter (default 2; the merged single-task title passes 1) and `groupSummaryLine` returns the summary line from `count >= 1`.
 - **`background-tasks/` renames the `background_output` tool-block title to `Background output`** (upstream `24cb067`): the tool renderer now passes `title: "Background output"` (matching `Run in background` / `Background kill` / `Background wait`), with the test assertion and the handbook's title-word example updated. No test cases added.
 - **`docs/`** — `docs/handbook.zh.md` takes the matching handbook changes with the scrub preserved, and `README.md` / `docs/extensions.md` describe the single-task merged form, the renamed title and the updated test-file counts.
 
-### Notes
+#### Notes
 
 - **Privacy preserved without a re-scrub pass**: the two upstream commits touched only `background-tasks/` (not on the delta-7 scrub list) and three handbook lines; the extension files were copied directly and the handbook line merged with `git merge-file` (clean), so the standing delta-7 scrub was neither restored nor overwritten. Verified five ways: term sweep over `extensions/ config/ themes/ skills/ docs/handbook.zh.md` (**no hits**), per-term handbook `grep -c` (all zero), credential-shape token set-difference against `git archive HEAD` (**no additions**), hostname/IP/port set-difference against the previous handbook (**no new entries**), and real-user-path / e-mail set-difference (**no additions**).
 - **Measured on 2.6.5 + 43f978c against pi 1.10.0**, from outside the seatbelt boundary (a background task), with `PI_TEST_PI_ENTRY` at the real bundle and `--test-force-exit`: **3124 tests — 3102 pass / 2 fail / 0 cancelled / 20 skipped**; without the flag **3138 — 3116 pass / 2 fail / 0 cancelled / 20 skipped**. The **2 failures are the recorded `interrupt-marker.e2e.test.ts` baseline** and the **20 skipped** are the recorded `web-search-tree` (17) + `pi-tui-image-fix` (3) cases; the 14-test `bash-group/render.test.ts` registration drop persists unchanged. The **+3 raw** reconciles exactly: `background-tasks/group.test.ts` **47 → 49 (+2)** and `background-tasks/index.test.ts` **97 → 98 (+1)**.
 - **The extension tree loads with `errors: []` and `warnings: []`** through pi's own `discoverAndLoadExtensions` against **1.10.0**: **45 entries → 45 extension records**.
-- **Snapshot hygiene**: `diff -rq extensions` shows exactly delta 5 (`bash-command-collapse/render.test.ts`'s repo-root walk-up) plus the 21 delta-7 files; `docs/handbook.zh.md` differs from upstream only by the delta-7 scrub; `package.json` version unchanged.
+- **Snapshot hygiene**: `diff -rq extensions` shows exactly delta 5 (`bash-command-collapse/render.test.ts`'s repo-root walk-up) plus the 21 delta-7 files; `docs/handbook.zh.md` differs from upstream only by the delta-7 scrub; the sync left `package.json` at 2.6.5 (the 2.6.6 bump above comes from the GIF recapture).
 
 ## 2.6.5 — 2026-12-15
 
