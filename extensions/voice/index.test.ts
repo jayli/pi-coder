@@ -779,10 +779,7 @@ async function loadHarness(options: {
 	keystoreFile?: string;
 	/** 阿里云 TTS 端点覆盖（测试指向本地 http 服务）。 */
 	ttsEndpoint?: string;
-	configFile: string;
-	/** 模拟后台子代理进程（扩展在**加载时**读一次这个 env）。 */
-	subagentParentSession?: string;
-	/** ctx.mode（默认 tui；非 tui 不该装原始输入监听器）。 */
+	configFile: string;	/** ctx.mode（默认 tui；非 tui 不该装原始输入监听器）。 */
 	mode?: string;
 	/** 假会话模型：不传则 ctx.model 为 undefined（摘要应走兜底）。 */
 	modelId?: string;
@@ -819,11 +816,8 @@ async function loadHarness(options: {
 	const savedKeystore = process.env.LITELLM_ANY_APIKEY_PATH;
 	const savedEndpoint = process.env.PI_VOICE_TTS_ENDPOINT;
 	const savedVoice = process.env.PI_VOICE;
-	const savedSubagent = process.env.PI_SUBAGENT_PARENT_SESSION;
 	process.env.PI_VOICE_CONFIG = options.configFile;
 	process.env.PI_VOICE = "on";
-	if (options.subagentParentSession) process.env.PI_SUBAGENT_PARENT_SESSION = options.subagentParentSession;
-	else delete process.env.PI_SUBAGENT_PARENT_SESSION;
 	if (options.sayScript) process.env.PI_VOICE_SAY_BIN = options.sayScript;
 	else delete process.env.PI_VOICE_SAY_BIN;
 	if (options.afplayScript) process.env.PI_VOICE_AFPLAY_BIN = options.afplayScript;
@@ -846,7 +840,6 @@ async function loadHarness(options: {
 		restore("LITELLM_ANY_APIKEY_PATH", savedKeystore);
 		restore("PI_VOICE_TTS_ENDPOINT", savedEndpoint);
 		restore("PI_VOICE", savedVoice);
-		restore("PI_SUBAGENT_PARENT_SESSION", savedSubagent);
 	});
 
 	const loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], projectDir, agentDirPath, pi.createEventBus());
@@ -1031,9 +1024,9 @@ test("接线：settled 用 sessionManager 分支里的最后一条 assistant", {
 	assert.equal(voiceStatuses.at(-1), undefined, "播放结束后应清掉状态栏");
 });
 
-// 用户 2026-10-04 明确要求：结论一输出完就播报，不等 pi-subagents 的 watchdog。
-// watchdog 审查挂在 agent_end 处理器里（实测 7~17s），agent_settled 必须等它跑完 ——
-// 所以主触发点必须落在更早的 turn_end 上：这里只发 turn_end、不发 settled，看它出不出声。
+// 用户 2026-10-04 明确要求：结论一输出完就播报。
+// agent_settled 要等 agent_end 处理器跑完才发，所以主触发点必须落在更早的 turn_end 上：
+// 这里只发 turn_end、不发 settled，看它出不出声。
 test("接线：结论的 turn_end 立即发声（不等 agent_settled）", { skip }, async () => {
 	const dir = tempDir("pi-voice-cfg-");
 	const configFile = path.join(dir, "voice.json");
@@ -1047,7 +1040,7 @@ test("接线：结论的 turn_end 立即发声（不等 agent_settled）", { ski
 	const content = [{ type: "text", text: "已经改好了，重启一下就能用。" }];
 	branch.push(messageEntry("assistant", content, "stop"));
 
-	// 只发结论那一条 turn_end —— 此刻真实 pi 里 watchdog 还在 agent_end 里跑。
+	// 只发结论那一条 turn_end，不发 agent_settled。
 	await harness.fire("turn_end", { type: "turn_end", message: { role: "assistant", content, stopReason: "stop" }, toolResults: [] });
 	const args = await harness.waitForSayLog();
 
@@ -1110,26 +1103,6 @@ test("接线：aborted 的轮次不启动进程", { skip }, async () => {
 	await harness.fire("agent_settled");
 	await new Promise((resolve) => setTimeout(resolve, 200));
 	assert.equal(fs.existsSync(harness.sayLog), false, "aborted 不该发声");
-});
-
-test("接线：子代理进程里不发声（PI_SUBAGENT_PARENT_SESSION 标记）", { skip }, async () => {
-	const dir = tempDir("pi-voice-cfg-");
-	const configFile = path.join(dir, "voice.json");
-	const sayScript = path.join(dir, "fake-say.sh");
-	fs.writeFileSync(sayScript, `#!/bin/sh\nprintf 'spoke\\n' > "$0.log"\n`);
-	fs.chmodSync(sayScript, 0o755);
-
-	process.env.PI_SUBAGENT_PARENT_SESSION = "parent-session-id";
-	try {
-		const harness = await loadHarness({ configFile, sayScript, subagentParentSession: "parent-session-id" });
-		const branch = (harness as WireHarness & { branch: unknown[] }).branch;
-		branch.push(messageEntry("assistant", [{ type: "text", text: "子代理的结论。" }], "stop"));
-		await harness.fire("agent_settled");
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		assert.equal(fs.existsSync(harness.sayLog), false, "子代理进程不该发声");
-	} finally {
-		delete process.env.PI_SUBAGENT_PARENT_SESSION;
-	}
 });
 
 // =============================================================================
@@ -1294,30 +1267,6 @@ test("接线：被打断的摘要晚归时，不能把新一轮的 reporting 误
 		"reporting",
 		"A 的收尾不该把正在跑的 B 的指示误清",
 	);
-});
-
-test("接线：子代理进程发布 reporting", { skip }, async () => {
-	const dir = tempDir("pi-voice-cfg-");
-	const configFile = path.join(dir, "voice.json");
-	const sayScript = path.join(dir, "fake-say.sh");
-	fs.writeFileSync(sayScript, `#!/bin/sh\necho x\n`);
-	fs.chmodSync(sayScript, 0o755);
-
-	process.env.PI_SUBAGENT_PARENT_SESSION = "parent-session-id";
-	try {
-		const harness = await loadHarness({ configFile, sayScript, subagentParentSession: "parent-session-id" });
-		const branch = (harness as WireHarness & { branch: unknown[] }).branch;
-		branch.push(messageEntry("assistant", [{ type: "text", text: "子代理的结论。" }], "stop"));
-		await harness.fire("agent_settled");
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		assert.equal(
-			statusSequence(harness, "voice-reporting").length,
-			0,
-			"子代理进程不该发布 reporting（它不发声）",
-		);
-	} finally {
-		delete process.env.PI_SUBAGENT_PARENT_SESSION;
-	}
 });
 
 test("接线：/voice 无参数时给出状态，on/off 会落盘", { skip }, async () => {

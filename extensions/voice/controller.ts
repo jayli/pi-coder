@@ -284,7 +284,7 @@ export type Summarizer = (text: string, signal: AbortSignal) => Promise<string |
 export interface VoiceController {
 	/**
 	 * 判定 + 播报。调用点由 `index.ts` 决定：`turn_end` 的「结论那一条」是主触发
-	 * （立即播，不等 watchdog），`agent_settled` 是兜底（门槛漏掉的结尾形态）。
+	 * （立即播），`agent_settled` 是兜底（门槛漏掉的结尾形态）。
 	 * 返回是否在 **await 完成时**已经出声（测试用）。
 	 *
 	 * 需要摘要的长结论会先 await 一次模型调用再出声，所以这个 Promise 的 resolve 时间

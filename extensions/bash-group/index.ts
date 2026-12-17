@@ -3,7 +3,7 @@
  *
  * 这个文件只做接线，三件事：
  *
- *   1. **断组 + 登记** —— 按内容顺序重放 assistant 消息（thinking / 旁白 / user 消息夹在
+ *   1. **断组 + 登记** —— 按内容顺序重放 assistant 消息（旁白 / user 消息夹在
  *      哪里决定了分组边界，而 `tool_call` 只有 tool 的信息、看不到那个顺序关系）。
  *   2. **重放历史** —— `/resume` / `/fork` / `/reload` 时 pi **一个扩展事件都不发**，
  *      历史块只能从 `buildContextEntries()` 补上断组、登记、就绪位与成败。

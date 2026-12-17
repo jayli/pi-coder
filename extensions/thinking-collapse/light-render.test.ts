@@ -329,6 +329,32 @@ describe("createLightPaint", () => {
 		assert.equal(paint.dimOpen(), "\u001b[38;2;1;2;3m");
 	});
 
+	it("can take its base colour from a selected theme token", () => {
+		const theme: LightTheme = {
+			colors: { text: "#ffffff", thinkingText: "#9094a0" },
+			getColorMode: () => "truecolor",
+			fg: (_c, t) => t,
+		};
+		const seen: Array<string | number> = [];
+		const mixAmounts: number[] = [];
+		const ops = {
+			parseColor: (value: string | number) => {
+				seen.push(value);
+				return { kind: "rgb", r: 144, g: 148, b: 160 };
+			},
+			mixColors: (_first: unknown, _second: unknown, amount: number) => {
+				mixAmounts.push(amount);
+				return { kind: "rgb", r: 1, g: 2, b: 3 };
+			},
+			foregroundAnsi: () => "\u001b[38;2;1;2;3m",
+			rgbColor: (r: number, g: number, b: number) => ({ kind: "rgb", r, g, b }),
+		};
+		const paint = createLightPaint(theme, ops, "thinkingText", 0);
+		assert.ok(paint !== null);
+		assert.deepEqual(seen, ["#9094a0"]);
+		assert.equal(mixAmounts[0], 0, "dimAmount=0 时常态必须直接使用该主题色槽的原色");
+	});
+
 	it("returns null instead of throwing when the theme blows up", () => {
 		const broken = {
 			get colors(): Record<string, unknown> {

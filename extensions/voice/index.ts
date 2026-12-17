@@ -8,10 +8,9 @@
  * ## 触发点
  *
  * **主触发点：`turn_end` 里「结论那一条」**（`isConcludingMessage`：无工具调用的 `stop`
- * 且有文本）—— 结论一上屏就出声，**不等 pi-subagents 的 watchdog**（用户 2026-10-04 明确
- * 要求）。watchdog 审查挂在 `agent_end` 处理器里（实测 7~17s），而 pi 要等所有 `agent_end`
- * 处理器 settle 才发 `agent_settled` —— 只挂 settled 的话，开口会晚十几秒。`turn_end` 时
- * 这条消息已经落盘（pi 在 `message_end` 就 append 进 session），所以下面的分支扫描照常。
+ * 且有文本）—— 结论一上屏就出声（用户 2026-10-04 明确要求）。`agent_settled` 要等所有
+ * `agent_end` 处理器 settle 才发，只挂 settled 的话开口会晚。`turn_end` 时这条消息已经
+ * 落盘（pi 在 `message_end` 就 append 进 session），所以下面的分支扫描照常。
  *
  * `agent_settled`（pi 的「这轮真的结束了」事件，自动重试、自动压缩、排队续跑全部跑完之后
  * 才发）保留为**兜底**：主触发点门槛漏掉的少数结尾形态（`length` 截断后没有续跑、工具
@@ -19,8 +18,8 @@
  * 代价要说清楚：同一个 run 里要是发生续跑（steering / follow-up / 压缩续跑），前一条结论
  * 会先念、续跑的结论再顶掉它（播放器单槽）—— 这是「立即播报」换来的。
  *
- * 为什么不是 `agent_end`：watchdog 就挂在它的处理器里，同批 handler 按注册顺序依次 await，
- * 谁先谁后取决于扩展加载顺序，不能依赖。也用不了 `turn_start` / `message_update`：那还没说完。
+ * 为什么不是 `agent_end`：同批 handler 按注册顺序依次 await，谁先谁后取决于扩展加载
+ * 顺序，不能依赖。也用不了 `turn_start` / `message_update`：那还没说完。
  *
  * **为什么不缓存状态**：触发时从 `ctx.sessionManager.getBranch()` 里现取最后一条带文本的
  * assistant 消息（照 `recap/index.ts` 的 getLastExchange 同款做法）。缓存要在
@@ -31,12 +30,6 @@
  * settled 理论上每轮只发一次，但保险起见按「文本 + stopReason」指纹去重：同一份内容
  * 不会念两遍（主触发点与兜底触发点共用这份指纹），而模型重新生成出**不同**文本时
  * （真发生过的自动重试场景）会照常念。
- *
- * ## 子代理
- *
- * 后台子代理是独立的 pi 进程（`PI_SUBAGENT_PARENT_SESSION` 环境变量标记），前台子代理
- * 跑在父进程里但**不加载环境扩展**（pi-subagents 的 `ambientExtensions` 只在 host === "runner"
- * 时为真）—— 所以正常情况下本扩展不会在子会话里触发。进程级的 env 检查是第二道保险。
  *
  * ## 打断
  *
@@ -307,9 +300,6 @@ function textFromAssistant(message: unknown): string {
 // =============================================================================
 
 export default function voiceExtension(pi: ExtensionAPI): void {
-	// 第二道保险：后台子代理进程不该发声（前台子代理不加载环境扩展，这里是兜底）。
-	const inSubagentProcess = Boolean((process.env.PI_SUBAGENT_PARENT_SESSION ?? "").length);
-
 	let statusCtx: ExtensionContext | undefined;
 	/** 当前会话的原始输入监听器退订函数（重入防护：每次 session_start 先退旧的）。 */
 	let inputUnsubscribe: (() => void) | undefined;
@@ -406,14 +396,12 @@ export default function voiceExtension(pi: ExtensionAPI): void {
 	});
 
 	/**
-	 * 主触发点：结论那一条 `turn_end` —— 结论一上屏就播，不等 watchdog（见文件头）。
+	 * 主触发点：结论那一条 `turn_end` —— 结论一上屏就播（见文件头）。
 	 *
 	 * 门槛全在 `isConcludingMessage`（中间轮的 turn_end 一轮对话里几十条，不能都念）。
-	 * 与 settled 那条一样**不 await**：长结论的摘要是模型调用，await 会把后面的 turn_end
-	 * handler（pi-subagents 的 delta 缓冲）堵住。
+	 * 与 settled 那条一样**不 await**：长结论的摘要是模型调用，await 会堵住后面的 handler。
 	 */
 	pi.on("turn_end", async (event, ctx) => {
-		if (inSubagentProcess) return;
 		if (!isConcludingMessage(event.message)) return;
 		statusCtx = ctx;
 		const entries = (ctx.sessionManager?.getBranch?.() ?? []) as unknown[];
@@ -425,7 +413,6 @@ export default function voiceExtension(pi: ExtensionAPI): void {
 	 * 在真正的 settle 时补一次。指纹去重保证已被 turn_end 念过的内容不会重复。
 	 */
 	pi.on("agent_settled", async (_event, ctx) => {
-		if (inSubagentProcess) return;
 		statusCtx = ctx;
 		const entries = (ctx.sessionManager?.getBranch?.() ?? []) as unknown[];
 		// **不 await**：长结论的摘要是一次模型调用（最长 `summaryTimeoutMs`），
@@ -468,7 +455,7 @@ export default function voiceExtension(pi: ExtensionAPI): void {
 	function attachInputListener(ctx: ExtensionContext): void {
 		inputUnsubscribe?.();
 		inputUnsubscribe = undefined;
-		if (ctx.mode !== "tui" || inSubagentProcess) return;
+		if (ctx.mode !== "tui") return;
 		try {
 			inputUnsubscribe = ctx.ui.onTerminalInput((data) => {
 				if (!isSpeechInterruptKey(data) || !speaker.speaking) return undefined;

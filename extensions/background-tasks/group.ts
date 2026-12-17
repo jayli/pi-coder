@@ -43,7 +43,7 @@
  *   - **非空** `thinking` 块（空块不断 —— `deepseek-flash` 每轮都会开一个空 thinking 块）
  *   - `user` 消息
  *   - 任何**其它**工具调用（换一种可折叠工具也算：`run_in_background` / `background_output` /
- *     `background_kill` 各自成组；`bg_wait` / bash 等直接封口）
+ *     `background_kill` 各自成组；bash 等其它工具直接封口）
  *
  * 不在列表里的一律不断 —— 换了 assistant 消息也不断（模型常在一条消息里连起几个，也会
  * 分两条消息起：实测 mc-heavy 会话就是 `text | bg` 然后下一条消息 `bg`）。

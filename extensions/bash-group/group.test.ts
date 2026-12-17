@@ -104,7 +104,7 @@ test("可折叠非 bash 工具（Explored）不封口，不可折叠工具（edi
 	assert.deepEqual(groupOfBash("c")?.members, ["c"]);
 });
 
-test("非空 thinking 封口，空 thinking 不封", () => {
+test("thinking 不断组（2026-12-17 起：thinking 已在渲染前过滤，不在消息流里显示）", () => {
 	fresh();
 	replayMessage(assistant({ type: "thinking", thinking: "" }, bashCall("a", "npm test")));
 	replayMessage(assistant({ type: "thinking", thinking: "" }, bashCall("b", "npm run build")));
@@ -113,18 +113,16 @@ test("非空 thinking 封口，空 thinking 不封", () => {
 	fresh();
 	replayMessage(assistant({ type: "thinking", thinking: "想想" }, bashCall("c", "npm test")));
 	replayMessage(assistant({ type: "thinking", thinking: "再想想" }, bashCall("d", "npm run build")));
-	assert.equal(groupOfBash("d")?.leaderId, "d", "非空 thinking 应当断组");
+	assert.equal(groupOfBash("d")?.leaderId, "c", "非空 thinking 也不再断组（此前它曾经是断点）");
 });
 
-test("最后一格是空 thinking 时游标不前进（后续 delta 仍能断组）", () => {
+test("thinking 块先空后长字不拆组（游标直接跳过 thinking）", () => {
 	fresh();
 	replayMessage(assistant(bashCall("a", "npm test")));
-	// 空 thinking 停在最后一格
 	replayMessage(assistant(bashCall("a", "npm test"), { type: "thinking", thinking: "" }));
-	// 它长出正文 → 必须断组
 	replayMessage(assistant(bashCall("a", "npm test"), { type: "thinking", thinking: "推理" }));
 	replayMessage(assistant(bashCall("b", "npm run build")));
-	assert.equal(groupOfBash("b")?.leaderId, "b");
+	assert.equal(groupOfBash("b")?.leaderId, "a", "thinking 不再是断点，两条命令仍并进同一组");
 });
 
 test("旁白 text 封口，空 text 不封", () => {

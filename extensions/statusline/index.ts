@@ -1,9 +1,9 @@
 /**
  * statusline — 极简 statusline（替代 npm:@narumitw/pi-statusline）
  *
- * 只有一主行 + 一状态行（沿用原 pi-statusline 的两行结构），无配置文件、无 powerline 块、
- * 无 palette：颜色全走 `theme.fg(<语义色>)`，因此自动跟随当前主题（`theme` 是 pi 内部的
- * live Proxy 单例，`/theme` 换肤后下一次渲染即生效）。
+ * 一主行 + 一状态行 + 固定上下文行（读数 / Prompt / Tip），无配置文件、无 powerline 块、无 palette：
+ * 颜色全走 `theme.fg(<语义色>)`，因此自动跟随当前主题（`theme` 是 pi 内部的 live Proxy
+ * 单例，`/theme` 换肤后下一次渲染即生效）。
  *
  * 主行形态：
  *
@@ -104,6 +104,7 @@ export default function statusline(pi: ExtensionAPI) {
 		streaming: false,
 		activeTools: new Map<string, number>(),
 		diffStat: undefined,
+		tipIndex: 0,
 	};
 
 	// 冻结窗口要用的四样：TUI 根（找容器）、当前 footer 组件、它的容器、上一帧渲染出的行。
@@ -177,6 +178,8 @@ export default function statusline(pi: ExtensionAPI) {
 		state.streaming = false;
 		state.activeTools.clear();
 		state.diffStat = undefined;
+		state.tipIndex = 0;
+		state.promptAnchor = undefined;
 	};
 
 	/**
@@ -350,11 +353,13 @@ export default function statusline(pi: ExtensionAPI) {
 	pi.on("thinking_level_select", () => render());
 
 	pi.on("agent_start", () => {
+		if (!state.streaming) state.promptAnchor = undefined;
 		state.streaming = true;
 		render();
 	});
 
 	pi.on("turn_start", () => {
+		if (!state.streaming) state.promptAnchor = undefined;
 		state.streaming = true;
 		render();
 	});
@@ -369,6 +374,8 @@ export default function statusline(pi: ExtensionAPI) {
 	pi.on("agent_settled", () => {
 		state.streaming = false;
 		state.activeTools.clear();
+		state.tipIndex += 1;
+		state.promptAnchor = undefined;
 		render();
 	});
 

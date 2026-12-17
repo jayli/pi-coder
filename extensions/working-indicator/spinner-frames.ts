@@ -50,7 +50,7 @@
  * 调用方保持 pi 默认 spinner，不要装一张每帧长得都一样的「动画」表。
  */
 
-/** 只用到 `fg` 的主题接口 —— 沿用 `index.ts` 的 `WorkingMessageTheme` 形状，但不反向 import。 */
+/** 主题 `fg(token, text)` 的最小形状；本模块不反向 import `index.ts`。 */
 export type SpinnerColorize = (token: string, text: string) => string;
 
 /** pi 默认的十帧盲文（顺序即旋转方向）。帧表沿用它：动画读起来与改动前是同一族。 */

@@ -20,7 +20,7 @@
  *   - `PICKER_TAIL_RESERVE_ROWS`: what pi renders **below** the editor
  *     container, which is where the custom component lives — the footer
  *     (`🅼 model | Ctx …`), the extra statusline rows, and any
- *     `placement: belowEditor` widget such as pi-subagents' fleet line. Those
+ *     `placement: belowEditor` widget such as a fleet status line. Those
  *     rows are painted after the dialog and would otherwise cover its bottom.
  */
 

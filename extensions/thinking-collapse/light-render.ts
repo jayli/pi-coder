@@ -158,13 +158,20 @@ const LIT_AMOUNT = 0.85;
  * 任何一步拿不到都不猜）。**颜色运算一律包在 try/catch 里** —— 实测 pi-tui 的 `rgbToOklab`
  * 收到不认的值会抛 `Cannot destructure property 'r' of 'undefined'`，那个异常绝不能穿过
  * `Markdown.render()` 把整帧带崩。
+ *
+ * `colorToken` 选主题色槽；`dimAmount = 0` 表示常态保留该色槽原色，只让光斑向上提亮。
  */
-export function createLightPaint(theme: LightTheme, ops: ColorOps | null): LightPaint | null {
+export function createLightPaint(
+	theme: LightTheme,
+	ops: ColorOps | null,
+	colorToken = "text",
+	dimAmount = DIM_AMOUNT,
+): LightPaint | null {
 	if (ops === null) return null;
 	let base: unknown;
 	let mode: string;
 	try {
-		base = theme.colors.text;
+		base = theme.colors[colorToken];
 		mode = theme.getColorMode();
 	} catch {
 		return null;
@@ -208,7 +215,10 @@ export function createLightPaint(theme: LightTheme, ops: ColorOps | null): Light
 		}
 	};
 	// 两端的颜色：暗色（带外 / 带边缘）与峰值（带中心）。带内每一档在两者之间插值。
-	const dimColor = mix(parsed, black, DIM_AMOUNT);
+	const normalizedDimAmount = Number.isFinite(dimAmount)
+		? Math.min(1, Math.max(0, dimAmount))
+		: DIM_AMOUNT;
+	const dimColor = mix(parsed, black, normalizedDimAmount);
 	const peakColor = mix(parsed, white, LIT_AMOUNT);
 	const dimAnsi = ansi(dimColor);
 	if (dimAnsi === null) return null;

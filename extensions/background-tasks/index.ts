@@ -103,16 +103,6 @@
  *
  * `run_in_background` / `background_output` / `background_kill` 都传 `grouped: true`（用户
  * 2026-12-15 定），标题分别带 ` (N tasks)` / ` (N outputs)` / ` (N kills)`；三者各自成组、不混在一起。
- * 只有 `bg_wait` 不参与 —— 它属于 pi-subagents。
- *
- * ## 第四个块：`bg_wait`（别人注册的工具，只换渲染）
- *
- * `bg_wait` 是 pi-subagents 注册的后台等待工具，本扩展**没有**它的定义，也不能重注册。
- * 它原先走 pi 默认壳（`toolSuccessBg` 底色 + 上下各一行空行 + `bg_wait id="…"` 标题）——
- * 用户 2026-10-18 定：这个场景也改成本扩展三个工具那棵树（无底色、无上下空行）。
- * 实现走 `pi.registerToolRenderer`（只换渲染、不动工具，与 mcp-tree 同一条路）：
- * 名字是 `bg_wait` 就返回同一套 self 壳渲染器，其余工具原样交给 `next()`。
- * 它的 `details` 没有 `ok`，所以结局分类用 `classifyBgWaitOutcome`。
  */
 
 import fs from "node:fs";
@@ -161,7 +151,6 @@ import {
 	batchSummaryLine,
 	classifyBgNotificationOutcome,
 	classifyBgToolOutcome,
-	classifyBgWaitOutcome,
 	collapsedOutputHeaderLines,
 	fitLogLine,
 	groupSummaryLine,
@@ -239,8 +228,6 @@ function registerProbe(pi: ExtensionAPI, isPending: () => boolean): void {
 }
 
 const CUSTOM_TYPE = "background-task";
-/** pi-subagents 注册的后台等待工具名（本扩展只接管它的**渲染**，不注册工具）。 */
-const BG_WAIT_TOOL = "bg_wait";
 
 /** 默认给每个后台任务一份隔离工作区（`PI_BACKGROUND_TASKS_WORKTREE=off` 关掉）。 */
 function worktreeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -690,7 +677,7 @@ function bgToolRenderers(
 		 * 参与「连续调用折叠成一整块」（用户 2026-12-13 定，见 `group.ts`）。
 		 *
 		 * `run_in_background` / `background_output` / `background_kill` 打开（用户 2026-12-15 定）；
-		 * 三种工具各自成组，不混在一起。`bg_wait` 不参与。
+		 * 三种工具各自成组，不混在一起。
 		 */
 		grouped?: boolean;
 		/** 折叠分组的标题数量后缀；默认 `taskCountSuffix`（` (N tasks)`）。 */
@@ -703,8 +690,6 @@ function bgToolRenderers(
 		 * 10 行预览（不拿整段正文当 header 丢掉）。展开态不压。
 		 */
 		summarizeBody?: boolean;
-		/** 结局分类；默认读 `details.ok`（本扩展三个工具），`bg_wait` 传自己的（details 形状不同）。 */
-		classify?: (isError: boolean, details: unknown) => BgToolOutcome;
 		/** 标题上显示的名字（用户 2026-12-15 定）；不给就用工具名原文。 */
 		title?: string;
 	} = {},
@@ -754,7 +739,7 @@ function bgToolRenderers(
 			// isError 必须从 **context** 读：pi 传给 resultRenderer 的对象是
 			// `{ content, details }`，**没有 isError 字段**（它只在 getRenderContext() 里）。
 			if (context.state) {
-				context.state.outcome = (config.classify ?? classifyBgToolOutcome)(context.isError === true, result?.details);
+				context.state.outcome = classifyBgToolOutcome(context.isError === true, result?.details);
 			}
 			const expanded = options?.expanded === true;
 			// 分组登记也在这里做一次：结果比 `renderCall` 先到的路径（历史重建时有）否则会
@@ -1655,17 +1640,6 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 			invalidate() {},
 		};
 	});
-	//
-	// `bg_wait` 不在本扩展的工具表里（pi-subagents 注册），所以不能像上面三个工具那样
-	// 直接在定义里带 `renderShell`。`pi.registerToolRenderer` 是 pi 1.3.0 提供的
-	// 「只换渲染、不动工具」的钩子：解析器按加载顺序串联，`next()` 落到下一个解析器 /
-	// 已注册的工具定义。这里**不调 `next()`**（我们就是要盖过默认壳的底色与上下空行），
-	// 其余工具名原样交回去。
-	pi.registerToolRenderer((toolName, next) => {
-		if (toolName !== BG_WAIT_TOOL) return next();
-		return bgToolRenderers(BG_WAIT_TOOL, { classify: classifyBgWaitOutcome, title: "Background wait" });
-	});
-
 	// ── 生命周期：任务随会话生死 ───────────────────────────────────────────
 
 	pi.on("session_shutdown", () => {

@@ -5,10 +5,10 @@
  * 插入顺序依次 `addChild`（`interactive-mode.js` 的 `renderWidgetContainer`），
  * **两个 widget 之间没有任何间隔**；而 `setExtensionWidget` 是先 `map.delete(key)` 再
  * `set` —— 重新注册会把 widget 挪到末尾。simple-task 的 spinner 每 150ms 重注册一次
- * （见 index.ts 的 `ensureTimer`），于是清单通常落在最下面，pi-subagents 的
- * 「async subagent · background」块紧贴在它上面，两段内容糊成一片：
+ * （见 index.ts 的 `ensureTimer`），于是清单通常落在最下面，别的扩展 widget（例如
+ * 后台任务状态块）紧贴在它上面，两段内容糊成一片：
  *
- *     output: /var/folders/…/pi-subagents-ui…
+ *     output: /var/folders/…/some-widget-ui…
  *     ● 6 tasks (1 done, 1 in progress, 4 open)
  *
  * 为什么走组件树：扩展拿不到「别人注册了什么 widget」（`ctx.ui` 没有枚举接口），

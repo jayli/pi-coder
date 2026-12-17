@@ -27,6 +27,7 @@ import {
 	SPINNER_INTERVAL_MS,
 } from "./spinner-frames.ts";
 import { TURN_MARKER_ENTRY_TYPE, TURN_MARKER_VERBS } from "./turn-marker.ts";
+import { PROMPT_STATUS_KEY, WORKING_STATS_STATUS_KEY } from "./prompt-status.ts";
 
 /**
  * 摘要失败重试的延时（与下面写进 `PI_WORKING_SUMMARY_RETRY_MS` 的值一致）。用例靠它
@@ -39,17 +40,8 @@ const RETRY_DELAY_MS = 300;
 process.env.PI_WORKING_SUMMARY_RETRY_MS = String(RETRY_DELAY_MS);
 
 /**
- * watchdog 提示的触发延时（同样是模块级常量，必须在加载前设）。200ms 比默认 2s
- * 快一个数量级，用例里等它触发不用真等两秒。
- */
-const WATCHDOG_DELAY_MS = 200;
-process.env.PI_WORKING_INDICATOR_WATCHDOG_DELAY_MS = String(WATCHDOG_DELAY_MS);
-
-/**
- * 结束符前那次子代理探测的超时（同样是模块级常量，必须在加载前设）。
- *
- * 本文件里**只有一个**用例真的等它：`subagentBus(0, { reply: false })` 那一条
- * （"没对端时不卡住"）。其余用例喂的假总线都秒回，超时值对它们没影响。
+ * 结束符前那次后台任务探测的超时（同样是模块级常量，必须在加载前设）。
+ * 假总线都秒回，这里只是把最坏等待压短。
  */
 const PROBE_TIMEOUT_MS = 300;
 process.env.PI_TURN_MARKER_PROBE_TIMEOUT_MS = String(PROBE_TIMEOUT_MS);
@@ -61,7 +53,7 @@ process.env.PI_TURN_MARKER_PROBE_TIMEOUT_MS = String(PROBE_TIMEOUT_MS);
  * 0.65s 就飞过去了（剩下 1.35s 词上没影子）。那样用例取样时间一漂，「有没有影子」就变。
  *
  * 改成 **2 列/秒 + 带宽 20 列 + 60s 周期**后：
- *   - `Working`（7 列）要扫 (7+20)/2 = 13.5s，`Reading` 一样，整个用例（< 10s）都落在扫过段；
+ *   - `Working`（7 列）到 `Tools Calling`（13 列）都在 16.5s 内，整个用例（< 10s）落在扫过段；
  *   - 60s 周期远大于用例时长 ⇒ 不会回绕到下一趟，不存在相位问题；
  *   - 每列 500ms ⇒ 2.2s 窗口里仍有 4+ 帧，“逐列重绘”仍然可测。
  */
@@ -79,8 +71,7 @@ const SKIP = "找不到本机 pi 的库入口（装过 pi 才有）";
  * `# cmd-shim-target=<绝对路径>`；npm 在 Unix 上则是符号链接，两种都试），再退回
  * `~/.pi/agent/npm` 那份副本 —— 后者是**扩展包的安装根**，`pi update --extensions` 会用
  * `--config.auto-install-peers=false` 把自动装进去的 `@earendil-works/pi-*` 同伴包剪掉，
- * 于是那份副本只剩空壳（文件都在、import 报 `ERR_MODULE_NOT_FOUND`；2026-09 升
- * pi-subagents 0.68.0 时实测踩到）。
+ * 于是那份副本只剩空壳（文件都在、import 报 `ERR_MODULE_NOT_FOUND`；2026-09 实测踩到）。
  *
  * 判定方式是**能不能真 import**，不是路径存不存在 —— 只有真 import 一次才分得清空壳。
  * 全都不行就返回 undefined，调用方整体 skip（不假装通过）。
@@ -167,6 +158,9 @@ interface Recorder {
 	workingMessages: string[];
 	/** 无参 `setWorkingMessage()`（回合结束恢复默认）次数。 */
 	resets: number;
+	/** `ctx.ui.setStatus(key, value)` 的当前值；Prompt 与读数均已不再拼进 working message。 */
+	statuses?: Map<string, string>;
+	statusUpdates?: Array<{ key: string; value: string | undefined }>;
 }
 
 interface ContextOptions {
@@ -195,6 +189,8 @@ function promptTextOf(context: unknown): string {
 }
 
 function createContext(recorder: Recorder, options: ContextOptions = {}): unknown {
+	recorder.statuses ??= new Map();
+	recorder.statusUpdates ??= [];
 	return {
 		mode: "tui",
 		hasUI: true,
@@ -222,9 +218,24 @@ function createContext(recorder: Recorder, options: ContextOptions = {}): unknow
 				if (message === undefined) recorder.resets += 1;
 				else recorder.workingMessages.push(message);
 			},
+			setStatus: (key: string, value?: string) => {
+				recorder.statusUpdates.push({ key, value });
+				if (value === undefined) recorder.statuses.delete(key);
+				else recorder.statuses.set(key, value);
+			},
 			setWidget: (key: string, content?: unknown) => options.onWidget?.(key, content),
 		},
 	};
+}
+
+/** statusline 第三行拿到的原始 Prompt 摘要（working-indicator 不再把它塞回 spinner）。 */
+function promptStatusOf(recorder: Recorder): string {
+	return recorder.statuses?.get(PROMPT_STATUS_KEY) ?? "";
+}
+
+/** statusline 第三行左侧拿到的 token / 时长读数（无括号）。 */
+function workingStatsOf(recorder: Recorder): string {
+	return recorder.statuses?.get(WORKING_STATS_STATUS_KEY) ?? "";
 }
 
 function makeWorkspace(): { agentDir: string; projectDir: string; cleanup: () => void } {
@@ -264,9 +275,9 @@ interface ThemeLike {
 /**
  * 用 pi 自己的加载器加载本扩展（`./summary-request.ts` 等 import 也一起验证）。
  *
- * `bus` 是 pi 的事件总线：本扩展用它做「还有子代理在跑吗」的探测（`../recap/subagents.ts`）。
- * 不传就是 `createTestBus()` —— **没有对端应答**，正是「没装 pi-subagents」的形态；
- * 要摆出「有子代理在跑」就传一个会应答 `status` 的假总线（见下面的 `subagentBus`）。
+ * `bus` 是 pi 的事件总线：本扩展用它做「还有后台任务在跑吗」的探测
+ * （`../background-tasks/probe.ts`）。不传就是 `createTestBus()`（没有对端应答）；
+ * 要摆出某状态就传一个会应答 `status` 的假总线（见下面的 `backgroundBus`）。
  */
 async function loadExtension(
 	workspace: { agentDir: string; projectDir: string },
@@ -352,23 +363,19 @@ function entryRenderColors(extension: LoadedExtension, customType: string, data:
 }
 
 /**
- * 会应答子代理探测的假总线：收到 `status` 请求就按 `totalActive` 回一条 fleet 状态。
- * 频道名与回包形状照 `../recap/subagents.test.ts` 的 `fakeBus`（协议版本 1）。
+ * 会应答后台任务探测的假总线：收到 `status` 请求就按 `backgroundPending` 回一条。
+ * 频道名与回包形状照 `../background-tasks/probe.ts`（协议版本 1）。
  *
- * 顺带把请求记下来（`requests`），好用例断言「探测真的发过 / 压根没发」。
+ * 顺带把请求记下来（`backgroundRequests`），好用例断言「探测真的发过 / 压根没发」。
  */
-function subagentBus(
-	totalActive: number,
+function backgroundBus(
 	options: { reply?: boolean; delayMs?: number; backgroundPending?: boolean } = {},
 ): TestBus & {
-	requests: Array<Record<string, unknown>>;
 	backgroundRequests: Array<Record<string, unknown>>;
 } {
 	const handlers = new Map<string, Set<(data: unknown) => void>>();
-	const requests: Array<Record<string, unknown>> = [];
 	const backgroundRequests: Array<Record<string, unknown>> = [];
 	return {
-		requests,
 		backgroundRequests,
 		on(channel, handler) {
 			const set = handlers.get(channel) ?? new Set<(data: unknown) => void>();
@@ -379,33 +386,19 @@ function subagentBus(
 			};
 		},
 		emit(channel, data) {
-			if (channel === "background-tasks:rpc:v1:request") {
-				const request = data as Record<string, unknown>;
-				backgroundRequests.push(request);
-				const reply = {
-					version: 1,
-					requestId: request.requestId,
-					method: "status",
-					success: true,
-					data: { pending: options.backgroundPending === true },
-				};
-				const replyChannel = `background-tasks:rpc:v1:reply:${String(request.requestId)}`;
-				for (const handler of [...(handlers.get(replyChannel) ?? [])]) handler(reply);
-				return;
-			}
-			if (channel !== "subagents:rpc:v1:request") return;
+			if (channel !== "background-tasks:rpc:v1:request") return;
 			const request = data as Record<string, unknown>;
-			requests.push(request);
+			backgroundRequests.push(request);
 			if (options.reply === false) return;
 			const reply = {
 				version: 1,
 				requestId: request.requestId,
 				method: "status",
 				success: true,
-				data: { text: "…", fleet: { version: 1, entries: [], totalActive, omitted: 0 } },
+				data: { pending: options.backgroundPending === true },
 			};
 			const deliver = () => {
-				const replyChannel = `subagents:rpc:v1:reply:${String(request.requestId)}`;
+				const replyChannel = `background-tasks:rpc:v1:reply:${String(request.requestId)}`;
 				for (const handler of [...(handlers.get(replyChannel) ?? [])]) handler(reply);
 			};
 			// delayMs > 0：把回包推后，好把「探测进行中」那段窗口搬进用例。
@@ -418,27 +411,21 @@ function subagentBus(
 function handlersOf(extension: LoadedExtension): {
 	input: Handler;
 	agentStart: Handler;
-	agentEnd: Handler;
 	agentSettled: Handler;
 	agentBeforeSettle: Handler;
-	beforeCompact: Handler;
 	shutdown: Handler;
 } {
 	const input = extension.handlers.get("input")?.[0];
 	const agentStart = extension.handlers.get("agent_start")?.[0];
-	const agentEnd = extension.handlers.get("agent_end")?.[0];
 	const agentSettled = extension.handlers.get("agent_settled")?.[0];
 	const agentBeforeSettle = extension.handlers.get("agent_before_settle")?.[0];
-	const beforeCompact = extension.handlers.get("session_before_compact")?.[0];
 	const shutdown = extension.handlers.get("session_shutdown")?.[0];
 	assert.ok(input, "应该注册了 input");
 	assert.ok(agentStart, "应该注册了 agent_start");
-	assert.ok(agentEnd, "应该注册了 agent_end");
 	assert.ok(agentSettled, "应该注册了 agent_settled");
 	assert.ok(agentBeforeSettle, "应该注册了 agent_before_settle");
-	assert.ok(beforeCompact, "应该注册了 session_before_compact");
 	assert.ok(shutdown, "应该注册了 session_shutdown");
-	return { input, agentStart, agentEnd, agentSettled, agentBeforeSettle, beforeCompact, shutdown };
+	return { input, agentStart, agentSettled, agentBeforeSettle, shutdown };
 }
 
 /** 等谓词成立；超时把「在等什么」一并报出来。 */
@@ -461,7 +448,7 @@ const LONG_PROMPT = [
 	"而且这个请求要和主任务并行，不要互相影响",
 ].join("\n");
 
-test("长提示词异步请求一次摘要，回来后替换行尾原文；请求不阻塞主回合", { skip, timeout: 30_000 }, async () => {
+test("长提示词异步请求一次摘要，回来后更新 statusline 状态；spinner 不再携带 Prompt 摘要", { skip, timeout: 30_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
 		const extension = await loadExtension(workspace);
@@ -472,6 +459,12 @@ test("长提示词异步请求一次摘要，回来后替换行尾原文；请�
 		await input({ text: LONG_PROMPT, source: "interactive" }, ctx);
 		await agentStart({}, ctx);
 
+		assert.equal(workingStatsOf(recorder), "0m 0s", "回合一开始就以分秒格式发布时长读数");
+		assert.equal(
+			recorder.workingMessages.at(-1),
+			"Working (esc to interrupt)",
+			"spinner 不再携带读数或 Prompt",
+		);
 		assert.equal(recorder.completes.length, 1, "长提示词应该发一次摘要请求");
 		const call = recorder.completes[0];
 		assert.ok(call);
@@ -486,22 +479,33 @@ test("长提示词异步请求一次摘要，回来后替换行尾原文；请�
 		assert.ok((call.maxTokens ?? 0) >= 512, `maxTokens 应给 thinking 留足份额，实际 ${call.maxTokens}`);
 
 		// 摘要还没回来：先显示的是截断后的原文。
-		const before = recorder.workingMessages.at(-1) ?? "";
-		assert.match(before, /✦ /);
+		const before = promptStatusOf(recorder);
+		assert.ok(before.includes("帮我优化一下 working 行尾的提示词摘要"));
+		assert.ok(!before.includes("✦ "), "Prompt 状态只发布纯文本");
 		assert.ok(!before.includes("模型压缩"), "模型还没回包时不该凭空出现摘要");
 
 		call.resolve("把行尾长提示词交给模型压成一句话");
 
 		await waitFor(
-			() => (recorder.workingMessages.at(-1) ?? "").includes("把行尾长提示词交给模型压成一句话"),
-			"摘要替换成模型返回的一句话",
+			() => promptStatusOf(recorder).includes("把行尾长提示词交给模型压成一句话"),
+			"statusline 状态替换成模型返回的一句话",
 		);
-		const after = recorder.workingMessages.at(-1) ?? "";
-		assert.ok(after.includes("✦ "), "摘要仍带 `✦ ` 前缀");
+		const after = promptStatusOf(recorder);
+		assert.equal(after, "把行尾长提示词交给模型压成一句话");
 		assert.ok(!after.includes("希望超过可显示宽度时"), "摘要应该顶掉原文，而不是两者并存");
+		assert.ok(
+			!recorder.workingMessages.some((message) => message.includes("把行尾长提示词")),
+			"Prompt 摘要不能再出现在 spinner 行尾",
+		);
 
 		await agentSettled({}, ctx);
 		assert.equal(recorder.resets, 1, "回合结束应恢复 pi 默认文案");
+		assert.equal(recorder.statuses?.has(PROMPT_STATUS_KEY), false, "回合结束应清掉 Prompt 状态，让 statusline 回到 Tip");
+		assert.equal(
+			recorder.statuses?.has(WORKING_STATS_STATUS_KEY),
+			false,
+			"回合结束应清掉 token / 时长读数",
+		);
 		await shutdown({}, ctx);
 	} finally {
 		workspace.cleanup();
@@ -602,13 +606,13 @@ test("新提示词作废旧请求：旧摘要回来也不会顶掉新的", { ski
 		recorder.completes[0]?.resolve("第一条的摘要");
 		await delay(50);
 		assert.ok(
-			!recorder.workingMessages.some((message) => message.includes("第一条的摘要")),
+			!recorder.statusUpdates?.some((update) => update.value?.includes("第一条的摘要")),
 			"过期摘要绝不能显示",
 		);
 
 		recorder.completes[1]?.resolve("第二条的摘要");
 		await waitFor(
-			() => (recorder.workingMessages.at(-1) ?? "").includes("第二条的摘要"),
+			() => promptStatusOf(recorder).includes("第二条的摘要"),
 			"当前提示词的摘要",
 		);
 
@@ -618,7 +622,7 @@ test("新提示词作废旧请求：旧摘要回来也不会顶掉新的", { ski
 	}
 });
 
-test("摘要超长只截断、不追问：成功返回后不会二次请求", { skip, timeout: 30_000 }, async () => {
+test("摘要超长只发布一次、不追问：截断留给 statusline，成功返回后不会二次请求", { skip, timeout: 30_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
 		const extension = await loadExtension(workspace);
@@ -632,11 +636,9 @@ test("摘要超长只截断、不追问：成功返回后不会二次请求", { 
 		recorder.completes[0]?.resolve(overlong);
 
 		await waitFor(
-			() => (recorder.workingMessages.at(-1) ?? "").includes("…"),
-			"超长摘要被截断补省略号",
+			() => promptStatusOf(recorder).includes("这是一段远超可用宽度的模型摘要"),
+			"完整摘要发布给 statusline（截断由专用行负责）",
 		);
-		const message = recorder.workingMessages.at(-1) ?? "";
-		assert.ok(!message.includes("这是一段远超可用宽度的模型摘要这是一段"), "超长摘要应被截掉大半");
 		// 等过一个 1s tick，确认没有任何「第二次请求」。
 		await delay(1_200);
 		assert.equal(recorder.completes.length, 1, "回来的摘要再长也不重试");
@@ -661,8 +663,8 @@ test("首次失败静默退回截断后的原文，延时后自动重试一次�
 
 		// 重试还在延时里：这一格先退回截断后的原文（不空着、也不急着重新发）。
 		await delay(Math.floor(RETRY_DELAY_MS / 3));
-		const fallback = recorder.workingMessages.at(-1) ?? "";
-		assert.ok(fallback.includes("✦ "), "失败后仍显示摘要段（这里是截断后的原文）");
+		const fallback = promptStatusOf(recorder);
+		assert.ok(!fallback.includes("✦ "), "失败后状态仍是纯 Prompt 文本");
 		assert.ok(fallback.includes("帮我优化"), "原文前缀还在");
 		assert.equal(recorder.completes.length, 1, "延时未到不该重试");
 
@@ -670,7 +672,7 @@ test("首次失败静默退回截断后的原文，延时后自动重试一次�
 		assert.equal(recorder.completes[1]?.prompt, recorder.completes[0]?.prompt, "重试问的是同一个问题");
 		recorder.completes[1]?.resolve("把行尾长提示词交给模型压成一句话");
 		await waitFor(
-			() => (recorder.workingMessages.at(-1) ?? "").includes("把行尾长提示词交给模型压成一句话"),
+			() => promptStatusOf(recorder).includes("把行尾长提示词交给模型压成一句话"),
 			"重试回来的摘要上屏",
 		);
 
@@ -694,7 +696,7 @@ test("空回复（只出了 thinking、没有正文）也算失败：同样重�
 
 		await waitFor(() => recorder.completes.length === 2, "空回复后的自动重试");
 		assert.ok(
-			(recorder.workingMessages.at(-1) ?? "").includes("帮我优化"),
+			promptStatusOf(recorder).includes("帮我优化"),
 			"空回复什么都没换上，仍是截断后的原文",
 		);
 
@@ -720,7 +722,7 @@ test("重试也失败就彻底放弃：每个提示词最多两次请求", { ski
 
 		await delay(RETRY_DELAY_MS * 2);
 		assert.equal(recorder.completes.length, 2, "第二次失败后不再重试");
-		assert.ok((recorder.workingMessages.at(-1) ?? "").includes("帮我优化"), "仍显示截断后的原文");
+		assert.ok(promptStatusOf(recorder).includes("帮我优化"), "仍发布截断前的原文状态");
 
 		await shutdown({}, ctx);
 	} finally {
@@ -937,7 +939,10 @@ function createShadowTheme(): {
 	fg: (color: string, text: string) => string;
 } {
 	return {
-		colors: { text: { kind: "rgb", r: 248, g: 248, b: 242 } },
+		colors: {
+			text: { kind: "rgb", r: 248, g: 248, b: 242 },
+			thinkingText: { kind: "rgb", r: 144, g: 148, b: 160 },
+		},
 		getColorMode: () => "truecolor",
 		fg: (color, text) => `<${color}>${text}\u001b[39m`,
 	};
@@ -960,7 +965,7 @@ test("标签扫光：扫过段逐列压暗（多段真彩）、可见文本不�
 		// 列时长来自用例 env（2 列/秒 ⇒ 500ms/列，带宽 20 列 ⇒ 扫过段很长），见文件头。
 		await waitFor(() => recorder.workingMessages.length >= 3, "扫过段的逐列重绘", 8_000);
 
-		// 逐列重绘：影子位置每列都变 ⇒ 2.4s 里至少有 4 条新文案（而非只靠 1s 读秒 tick）。
+		// 逐列重绘：影子位置每列都变 ⇒ 2.4s 里至少有多条新文案（不依赖 1s 状态 tick）。
 		const beforeWindow = recorder.workingMessages.length;
 		await delay(2_400);
 		const window = recorder.workingMessages.slice(beforeWindow);
@@ -975,10 +980,10 @@ test("标签扫光：扫过段逐列压暗（多段真彩）、可见文本不�
 			all.some((message) => shadowedRunCount(message) >= 2),
 			`扫过时应该出现多段压暗，实际：${JSON.stringify(all.slice(-6))}`,
 		);
-		// 可见内容不变（只变色）：把 ANSI 与假主题的槽位标记剥掉后每帧都是 `Working (Ns)`。
+		// 可见内容不变（只变色）：把 ANSI 与假主题的槽位标记剥掉后每帧都是完整状态词 + esc 提示。
 		for (const message of all) {
 			const plain = message.replace(/\u001b\[[0-9;]*m/g, "").replace(/<[^>]+>/g, "");
-			assert.match(plain, /^Working \(\d+s\)/, `可见文本不该被扫光改写：${plain}`);
+			assert.equal(plain, "Working (esc to interrupt)", `可见文本不该被扫光改写：${plain}`);
 		}
 
 		await shutdown({}, ctx);
@@ -1025,12 +1030,12 @@ test("标签扫光：假主题只有 fg（拿不到具体色值）时退回静�
 function darkestColumnOf(message: string): number | null {
 	const runs = [...message.matchAll(/\u001b\[38;2;(\d+);(\d+);(\d+)m([^\u001b]*)/g)];
 	if (runs.length === 0) return null;
-	// 越暗 = RGB 分量越小；只取标签段（跳过 spinner 与统计段：它们也带真彩）。
+	// 越暗 = RGB 分量越小；只取标签段（跳过 Think 文本流：它也带真彩）。
 	let column = 0;
 	let best: { column: number; luminance: number } | null = null;
 	for (const run of runs) {
 		const text = run[4] ?? "";
-		if (!/^[A-Za-z ]+$/.test(text)) continue;
+		if (!/^[A-Za-z ]+…?$/.test(text)) continue;
 		const luminance = Number(run[1]) + Number(run[2]) + Number(run[3]);
 		if (text.trim() === "") continue;
 		if (best === null || luminance < best.luminance) best = { column, luminance };
@@ -1039,7 +1044,7 @@ function darkestColumnOf(message: string): number | null {
 	return best?.column ?? null;
 }
 
-test("标签扫光：Thinking / Editing / Writing 不扫，Tools Calling / Reading / Working 扫（用户 2026-12-05 定）", { skip, timeout: 40_000 }, async () => {
+test("标签扫光由 Think text flow 互斥控制：有 flow 只扫文本，无 flow 才扫标签", { skip, timeout: 40_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
 		const extension = await loadExtension(workspace);
@@ -1053,66 +1058,290 @@ test("标签扫光：Thinking / Editing / Writing 不扫，Tools Calling / Readi
 		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
 		const ctx = createContext(recorder, { themeOverride: createShadowTheme() });
 
-		const push = async (run: () => Promise<void>, ms: number): Promise<string[]> => {
-			const from = recorder.workingMessages.length;
-			await run();
-			await delay(ms);
-			return recorder.workingMessages.slice(from);
-		};
+		const visible = (value: string) =>
+			value
+				.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+				.replace(/<[^>]+>/g, "");
+		const latest = () => recorder.workingMessages.at(-1) ?? "";
 
 		await agentStart({}, ctx);
 
-		// —— 排除：Thinking + 两个编辑态 —— 1s 窗口（足够影子穿过任何标签）里一帧都不该有压暗段。
-		// 这些断言与相位无关：被排除时永远 0 段；没被排除时 1s 内必然出现 >0。
-		for (const toolName of ["edit", "write"]) {
-			const frames = await push(async () => {
-				await toolStart({ toolCallId: toolName, toolName }, ctx);
-			}, 1_000);
-			assert.ok(frames.length > 0, `${toolName} 应该有文案`);
-			for (const message of frames) {
-				assert.equal(shadowedRunCount(message), 0, `${toolName} 态不该扫光，实际：${message}`);
-			}
+		// —— 没有 Think text flow：显示完整状态词 + esc 提示，完整状态词由标签扫光接管 ——
+		for (const [toolName, label] of [
+			["bash", "Tools Calling"],
+			["read", "Reading"],
+			["write", "Writing"],
+			["edit", "Editing"],
+		] as const) {
+			await toolStart({ toolCallId: toolName, toolName }, ctx);
+			await waitFor(
+				() =>
+					visible(latest()) === `${label} (esc to interrupt)` &&
+					shadowedRunCount(latest()) >= 1,
+				`${label} 没有 Think flow 时扫光`,
+				6_000,
+			);
+			assert.ok(
+				latest().endsWith("<muted> (esc to interrupt)\u001b[39m"),
+				"esc 提示应保持 muted 静态，不参与标签扫光",
+			);
 			await toolEnd({ toolCallId: toolName, toolName }, ctx);
 		}
 
-		const thinkingFrames = await push(async () => {
-			await messageUpdate({ assistantMessageEvent: { type: "thinking_start" } }, ctx);
-		}, 1_000);
-		assert.ok(thinkingFrames.length > 0, "Thinking 应该有文案");
-		for (const message of thinkingFrames) {
-			assert.ok(
-				message.replace(/\u001b\[[0-9;]*m/g, "").replace(/<[^>]+>/g, "").startsWith("Thinking"),
-				`这一段应该是 Thinking 态：${message}`,
+		await messageUpdate({ assistantMessageEvent: { type: "thinking_start" } }, ctx);
+		await waitFor(
+			() => visible(latest()) === "Thinking (esc to interrupt)" && shadowedRunCount(latest()) >= 1,
+			"Thinking 没有 Think flow 时显示全称并扫光",
+			6_000,
+		);
+
+		// —— 有 Think text flow：不加任何前缀，直接显示文本流，只扫正文 ——
+		await messageUpdate(
+			{
+				assistantMessageEvent: {
+					type: "thinking_delta",
+					delta: "The handler returns undefined when no route matches.",
+				},
+			},
+			ctx,
+		);
+		const thinkingMessage = latest();
+		assert.ok(visible(thinkingMessage).startsWith("The handler"), `这一段应该是 Think flow：${thinkingMessage}`);
+		const thinkingBodyStart = thinkingMessage.indexOf("\u001b[3m");
+		assert.equal(thinkingBodyStart, 0, `Think flow 必须直接起于 spinner 后，无任何前缀：${thinkingMessage}`);
+		assert.match(
+			thinkingMessage.slice(thinkingBodyStart),
+			/\u001b\[38;2;\d+;\d+;\d+m/,
+			`Think 文本流应该扫光：${thinkingMessage}`,
+		);
+
+		await messageUpdate({ assistantMessageEvent: { type: "thinking_end" } }, ctx);
+		await toolStart({ toolCallId: "bash-with-residual", toolName: "bash" }, ctx);
+		const residualFrame = recorder.workingMessages.at(-1) ?? "";
+		assert.ok(visible(residualFrame).startsWith("The handler"), residualFrame);
+		const residualBodyStart = residualFrame.indexOf("\u001b[3m");
+		assert.equal(residualBodyStart, 0, residualFrame);
+		assert.match(residualFrame.slice(residualBodyStart), /\u001b\[38;2;\d+;\d+;\d+m/);
+		await toolEnd({ toolCallId: "bash-with-residual", toolName: "bash" }, ctx);
+
+		// 旁白清掉残影后，完整状态词 + esc 提示恢复，扫光重新接管状态词。
+		await messageUpdate({ assistantMessageEvent: { type: "text_start" } }, ctx);
+		await waitFor(
+			() => visible(latest()) === "Working (esc to interrupt)" && shadowedRunCount(latest()) >= 1,
+			"旁白清掉 Think flow 后标签恢复扫光",
+			6_000,
+		);
+
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("Think 文本直接作为 spinner 文本：暗色斜体、只给正文扫光，结束后残影仍保留", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	const savedNoColor = process.env.NO_COLOR;
+	delete process.env.NO_COLOR;
+	try {
+		const extension = await loadExtension(workspace);
+		const { agentStart, shutdown } = handlersOf(extension);
+		const messageUpdate = extension.handlers.get("message_update")?.[0];
+		assert.ok(messageUpdate);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder, { themeOverride: createShadowTheme() });
+		const visible = (value: string) =>
+			value
+				.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+				.replace(/<[^>]+>/g, "");
+
+		await agentStart({}, ctx);
+		await messageUpdate(
+			{
+				assistantMessageEvent: {
+					type: "thinking_delta",
+					delta: "The handler returns undefined when no route matches and the cache stays cold on the very first request after every restart.",
+				},
+			},
+			ctx,
+		);
+		const during = recorder.workingMessages.at(-1) ?? "";
+		assert.ok(visible(during).startsWith("The handler"), visible(during));
+		assert.ok(visible(during).endsWith("…"), "行尾正文超宽时从尾部补省略号");
+		assert.equal(during.includes("\u001b[3m"), true, "Think 正文应带斜体");
+		const bodyStart = during.indexOf("\u001b[3m");
+		assert.equal(bodyStart, 0, "Think 正文前不得有任何图标或前缀");
+		const body = during.slice(bodyStart);
+		assert.equal(
+			body.includes("\u001b[38;2;144;148;160m"),
+			true,
+			"Think 正文常态必须直接使用 thinkingText 原色，不能再混黑",
+		);
+		assert.match(body, /\u001b\[38;2;\d+;\d+;\d+m/, "扫光只作用在 Think 正文上");
+
+		await messageUpdate({ assistantMessageEvent: { type: "thinking_end" } }, ctx);
+		const afterStyled = recorder.workingMessages.at(-1) ?? "";
+		const after = visible(afterStyled);
+		assert.equal(after.startsWith("The handler"), true, after);
+		assert.equal(after.includes("Thought"), false, "结束后不得留下 Thought for …");
+		assert.equal(after.includes("The handler"), true, "Think 结束后行尾残影继续保留");
+		const residualBodyStart = afterStyled.indexOf("\u001b[3m");
+		assert.equal(residualBodyStart, 0, "Think 残影直接显示，无前缀");
+		assert.match(
+			afterStyled.slice(residualBodyStart),
+			/\u001b\[38;2;\d+;\d+;\d+m/,
+			"Think 残影仍沿用 thinkingText 配色与扫光",
+		);
+		await shutdown({}, ctx);
+	} finally {
+		if (savedNoColor === undefined) delete process.env.NO_COLOR;
+		else process.env.NO_COLOR = savedNoColor;
+		workspace.cleanup();
+	}
+});
+
+test("Think 残影贯穿工具参数流与执行阶段，旁白开始才消失，新 Think 会替换残影", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { agentStart, shutdown } = handlersOf(extension);
+		const messageUpdate = extension.handlers.get("message_update")?.[0];
+		const toolStart = extension.handlers.get("tool_execution_start")?.[0];
+		const toolEnd = extension.handlers.get("tool_execution_end")?.[0];
+		assert.ok(messageUpdate, "应该注册了 message_update");
+		assert.ok(toolStart, "应该注册了 tool_execution_start");
+		assert.ok(toolEnd, "应该注册了 tool_execution_end");
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+		const visible = (value: string) =>
+			value
+				.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+				.replace(/<[^>]+>/g, "");
+		const latest = () => visible(recorder.workingMessages.at(-1) ?? "");
+		const toolcallStart = (toolName: string) =>
+			messageUpdate(
+				{
+					assistantMessageEvent: {
+						type: "toolcall_start",
+						contentIndex: 0,
+						partial: { content: [{ type: "toolCall", name: toolName }] },
+					},
+				},
+				ctx,
 			);
-			assert.equal(shadowedRunCount(message), 0, `Thinking 态不该扫光，实际：${message}`);
+		const toolcallEnd = () =>
+			messageUpdate({ assistantMessageEvent: { type: "toolcall_end" } }, ctx);
+
+		await agentStart({}, ctx);
+		await messageUpdate(
+			{
+				assistantMessageEvent: {
+					type: "thinking_delta",
+					delta: "The handler returns undefined when no route matches.",
+				},
+			},
+			ctx,
+		);
+		await messageUpdate({ assistantMessageEvent: { type: "thinking_end" } }, ctx);
+		assert.match(latest(), /^The handler/);
+
+		for (const toolName of ["bash", "read", "write", "edit"] as const) {
+			await toolcallStart(toolName);
+			assert.ok(latest().startsWith("The handler"), `工具参数流中仍直接显示 Think 残影：${latest()}`);
+			assert.equal(latest().includes("The handler"), true, `${toolName} 参数流应保留 Think 残影`);
+
+			await toolcallEnd();
+			assert.equal(latest().includes("The handler"), true, `${toolName} 参数流结束后残影不漏掉`);
+
+			const toolCallId = `${toolName}-1`;
+			await toolStart({ toolCallId, toolName }, ctx);
+			assert.ok(latest().startsWith("The handler"), `工具执行中仍直接显示 Think 残影：${latest()}`);
+			assert.equal(latest().includes("The handler"), true, `${toolName} 执行阶段应保留 Think 残影`);
+
+			await toolEnd({ toolCallId, toolName }, ctx);
+			assert.equal(latest().includes("The handler"), true, `${toolName} 执行结束后残影继续保留`);
 		}
 
-		// —— 保留：Tools Calling / Reading 与 Working，必须看得到压暗段 ——
-		// 判据是「至少一段压暗」：`plain` 路径产生 0 个真彩段，`shaded` 至少 1 个。
-		// 窗口取 2.4s（> 一个 2s 周期），与相位无关：任何长度的标签在一趟里都会被扫到。
+		// 旁白一开始就撤掉残影；随后即使再次调用工具也不能把旧残影带回来。
+		await messageUpdate({ assistantMessageEvent: { type: "text_start" } }, ctx);
+		assert.equal(latest(), "Working (esc to interrupt)", "旁白开始后恢复完整状态词与 esc 提示");
+		await toolcallStart("read");
+		assert.equal(latest(), "Reading (esc to interrupt)", "后续工具调用不得复活旧残影");
+		await toolcallEnd();
+
+		// 新一段 Think 会替换旧残影；没有 text_start 时，text_delta 也必须能清掉它。
+		await messageUpdate(
+			{
+				assistantMessageEvent: {
+					type: "thinking_delta",
+					delta: "The cache is cold on the first request.",
+				},
+			},
+			ctx,
+		);
+		assert.match(latest(), /^The cache is cold/);
 		await messageUpdate({ assistantMessageEvent: { type: "thinking_end" } }, ctx);
-		await toolStart({ toolCallId: "bash-1", toolName: "bash" }, ctx);
-		const bashFrames = await push(async () => {}, 2_400);
-		assert.ok(
-			bashFrames.some((message) => shadowedRunCount(message) >= 1),
-			`Tools Calling 态应该扫光，实际：${JSON.stringify(bashFrames)}`,
-		);
-		await toolEnd({ toolCallId: "bash-1", toolName: "bash" }, ctx);
+		assert.ok(latest().startsWith("The cache is cold"), "新 Think 的残影应直接接管行尾");
+		assert.equal(latest().includes("cache is cold"), true);
+		await messageUpdate({ assistantMessageEvent: { type: "text_delta", delta: "Done." } }, ctx);
+		assert.equal(latest(), "Working (esc to interrupt)", "text_delta 也应立即撤掉残影");
 
-		await toolStart({ toolCallId: "read-1", toolName: "read" }, ctx);
-		const readingFrames = await push(async () => {}, 1_200);
-		assert.ok(
-			readingFrames.some((message) => shadowedRunCount(message) >= 1),
-			`Reading 态应该扫光，实际：${JSON.stringify(readingFrames)}`,
-		);
-		await toolEnd({ toolCallId: "read-1", toolName: "read" }, ctx);
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
 
-		const workingFrames = await push(async () => {}, 1_200);
-		assert.ok(
-			workingFrames.some((message) => shadowedRunCount(message) >= 1),
-			`Working 态应该扫光，实际：${JSON.stringify(workingFrames)}`,
+test("token / 时长读数发布到 statusline：无括号、随段更新，spinner 只留 Think 文本流或完整状态词", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { agentStart, agentSettled, shutdown } = handlersOf(extension);
+		const messageUpdate = extension.handlers.get("message_update")?.[0];
+		assert.ok(messageUpdate, "应该注册了 message_update");
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+		const visible = (value: string) =>
+			value
+				.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+				.replace(/<[^>]+>/g, "");
+		const latest = () => visible(recorder.workingMessages.at(-1) ?? "");
+
+		await agentStart({}, ctx);
+		assert.equal(workingStatsOf(recorder), "0m 0s");
+		assert.equal(latest(), "Working (esc to interrupt)");
+
+		await messageUpdate(
+			{ assistantMessageEvent: { type: "thinking_delta", delta: "abcdefgh" } },
+			ctx,
+		);
+		assert.match(workingStatsOf(recorder), /^0m \d+s · ↓ 2 tokens$/, "时间在前、token 在后，且从 0m 起显示");
+		assert.equal(latest(), "abcdefgh", "有 Think flow 时直接显示文本流，不加前缀");
+
+		await messageUpdate({ assistantMessageEvent: { type: "thinking_end" } }, ctx);
+		await messageUpdate(
+			{
+				assistantMessageEvent: {
+					type: "toolcall_start",
+					contentIndex: 0,
+					partial: { content: [{ type: "toolCall", name: "bash" }] },
+				},
+			},
+			ctx,
+		);
+		await messageUpdate(
+			{ assistantMessageEvent: { type: "toolcall_delta", delta: "abcdefgh" } },
+			ctx,
+		);
+		assert.match(workingStatsOf(recorder), /^0m \d+s · ↓ 2 tokens$/, "工具参数段的读数同步到 statusline");
+		assert.equal(latest(), "abcdefgh", "工具阶段仍直接显示 Think 残影，不加前缀");
+		assert.equal(
+			recorder.workingMessages.some((message) => /tokens|↓/.test(message)),
+			false,
+			"读数不得再出现在 spinner 文案里",
 		);
 
+		await agentSettled({}, ctx);
+		assert.equal(recorder.statuses?.has(WORKING_STATS_STATUS_KEY), false, "回合结束清空读数");
 		await shutdown({}, ctx);
 	} finally {
 		workspace.cleanup();
@@ -1132,17 +1361,17 @@ test("标签扫光跨状态连续：切标签时影子位置不重置到句首",
 		const ctx = createContext(recorder, { themeOverride: createShadowTheme() });
 
 		await agentStart({}, ctx);
-		// 无工具态 = `Working`（7 列）。等影子扫到中段（4 列/秒 ⇒ 第 2 列约在 0.6s）。
+		// 无工具态 = `Working`（7 列；esc 提示不参与扫光）。等影子扫到中段。
 		await waitFor(() => (darkestColumnOf(recorder.workingMessages.at(-1) ?? "") ?? 0) >= 2, "影子走到中段", 8_000);
 		const columnBefore = darkestColumnOf(recorder.workingMessages.at(-1) ?? "");
 		assert.ok(columnBefore !== null && columnBefore >= 2, `切换前应已有影子，实际 ${columnBefore}`);
 
-		// 切成 `Reading`（仍在扫光名单里）。真实现用的是**回合时钟**，所以同一时刻的
+		// 切成 `Reading`（没有 Think flow，完整状态词仍参与扫光）。真实现用的是**回合时钟**，所以同一时刻的
 		// 影子列位不变 —— 这就是用户要的「扫到一半换状态，接着从这个位置扫」。
 		await toolStart({ toolCallId: "r1", toolName: "read" }, ctx);
 		const afterSwitch = recorder.workingMessages.at(-1) ?? "";
 		const afterPlain = afterSwitch.replace(/\u001b\[[0-9;]*m/g, "").replace(/<[^>]+>/g, "");
-		assert.ok(afterPlain.startsWith("Reading"), `应该已换成 Reading 标签：${afterPlain}`);
+		assert.equal(afterPlain, "Reading (esc to interrupt)", `应该已换成 Reading：${afterPlain}`);
 		const columnAfter = darkestColumnOf(afterSwitch);
 		assert.ok(columnAfter !== null, "换标签后影子应该还在词上");
 		assert.ok(columnAfter >= columnBefore, `影子位置不能倒回去（之前 ${columnBefore}，之后 ${columnAfter}）`);
@@ -1177,10 +1406,19 @@ test("弹窗开始：spinner 冻结成单帧、读秒定时器停（1.2s 内无�
 		assert.equal(frozen.frames.length, 1, "单帧才能停掉 Loader 的 80ms 动画定时器");
 		assert.ok(frozen.frames[0].endsWith("⠿"), "冻结帧应是盲文全集字符");
 
-		// 定时器已停：等过一个 TICK（1s）也不该有新文案。
+		// 定时器已停：等过一个 TICK（1s）也不该再发布新的读数。
 		const countAtFreeze = recorder.workingMessages.length;
+		const statsAtFreeze = workingStatsOf(recorder);
+		const statsUpdatesAtFreeze =
+			recorder.statusUpdates?.filter((update) => update.key === WORKING_STATS_STATUS_KEY).length ?? 0;
 		await delay(1_200);
 		assert.equal(recorder.workingMessages.length, countAtFreeze, "弹窗期间读秒定时器不该再出文案");
+		assert.equal(workingStatsOf(recorder), statsAtFreeze, "弹窗期间读数不该继续跳秒");
+		assert.equal(
+			recorder.statusUpdates?.filter((update) => update.key === WORKING_STATS_STATUS_KEY).length ?? 0,
+			statsUpdatesAtFreeze,
+			"弹窗期间不该继续发布读数",
+		);
 
 		await agentSettled({}, ctx);
 		await shutdown({}, ctx);
@@ -1211,14 +1449,14 @@ test("弹窗结束：重装幻彩帧表、重启读秒、立即补刷一次", { 
 		await promptStart({}, ctx);
 		await promptEnd({}, ctx);
 
-		// 帧表重装成 1330 帧幻彩（覆盖掉单帧冻结帧）。恢复时的立即 refresh 受 lastMessage
-		// 去重保护：弹窗只持续几毫秒、文案没变就不重发 —— 那是设计行为，不是 bug。
+		// 帧表重装成 1330 帧幻彩（覆盖掉单帧冻结帧）。恢复时的立即 refresh 受 lastMessage /
+		// 读数去重保护：弹窗只持续几毫秒、内容没变就不重发 —— 那是设计行为，不是 bug。
 		const restored = calls.at(-1);
 		assert.equal((restored?.frames as string[] | undefined)?.length, 1330, "应重装完整幻彩帧表");
 
-		// 定时器重启：再过 1.2s 应继续出文案。
-		const countAfterResume = recorder.workingMessages.length;
-		await waitFor(() => recorder.workingMessages.length > countAfterResume, "恢复后读秒定时器继续走", 3_000);
+		// 定时器重启：再过 1s 左右，statusline 的时长读数应继续前进。
+		const statsAfterResume = workingStatsOf(recorder);
+		await waitFor(() => workingStatsOf(recorder) !== statsAfterResume, "恢复后读秒定时器继续走", 3_000);
 
 		await agentSettled({}, ctx);
 		await shutdown({}, ctx);
@@ -1246,156 +1484,8 @@ test("回合外的弹窗（无 agent_start）：冻结不崩、结束不起定�
 		// 不该凭空起读秒定时器：等过一个 TICK 也没有文案。
 		await delay(1_200);
 		assert.equal(recorder.workingMessages.length, 0, "回合外不该有读秒文案");
+		assert.equal(recorder.statuses?.has(WORKING_STATS_STATUS_KEY), false, "回合外不该发布读数");
 
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-// ---------------------------------------------------------------------------
-// watchdog 审查提示（agent_end 后阻塞窗口 → WATCHDOG_LABEL）
-// ---------------------------------------------------------------------------
-
-test("agent_end 后迟迟不 settle：文案切成 Subagent watchdog reviewing", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		const extension = await loadExtension(workspace);
-		const { input, agentStart, agentEnd, agentSettled, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await input({ text: "short prompt", source: "interactive" }, ctx);
-		await agentStart({}, ctx);
-		await agentEnd({}, ctx); // watchdog 开始阻塞（模拟）
-
-		await waitFor(
-			() => recorder.workingMessages.some((m) => m.includes("Subagent watchdog reviewing")),
-			"watchdog 文案出现",
-		);
-		// 文案就是用户指定的那一句，不带时长 / token 段
-		const last = recorder.workingMessages.at(-1) as string;
-		assert.equal(last.includes("tokens"), false, "watchdog 文案不该带 token 段");
-		assert.equal(/\d+s\)/.test(last), false, "watchdog 文案不该带时长");
-
-		// 回合结束：恢复默认（无参 setWorkingMessage）
-		await agentSettled({}, ctx);
-		assert.ok(recorder.resets >= 1, "settle 后应恢复默认文案");
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-test("agent_end 后立刻 settle：不显示 watchdog 文案（正常回合不误报）", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		const extension = await loadExtension(workspace);
-		const { input, agentStart, agentEnd, agentSettled, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await input({ text: "short prompt", source: "interactive" }, ctx);
-		await agentStart({}, ctx);
-		await agentEnd({}, ctx);
-		await agentSettled({}, ctx); // 毫秒级 settle：定时器还没到点就被清掉
-
-		await delay(WATCHDOG_DELAY_MS * 3);
-		assert.equal(
-			recorder.workingMessages.some((m) => m.includes("Subagent watchdog reviewing")),
-			false,
-			"正常回合不该出现 watchdog 文案",
-		);
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-test("agent_before_settle 到达：复位提示（不误标 verify-loop 的 /goal 评估）", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		const extension = await loadExtension(workspace);
-		const { input, agentStart, agentEnd, agentBeforeSettle, agentSettled, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await input({ text: "short prompt", source: "interactive" }, ctx);
-		await agentStart({}, ctx);
-		await agentEnd({}, ctx);
-		await waitFor(
-			() => recorder.workingMessages.some((m) => m.includes("Subagent watchdog reviewing")),
-			"watchdog 文案出现",
-		);
-
-		// verify-loop 的 /goal 评估发生在 agent_before_settle（watchdog 已结束）
-		await agentBeforeSettle({}, ctx);
-		const countAfterReset = recorder.workingMessages.length;
-		await delay(WATCHDOG_DELAY_MS * 3);
-		assert.equal(
-			recorder.workingMessages.length,
-			countAfterReset,
-			"agent_before_settle 之后不该再刷 watchdog 文案",
-		);
-		await agentSettled({}, ctx);
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-test("session_before_compact 到达：复位提示（不误标自动压缩）", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		const extension = await loadExtension(workspace);
-		const { input, agentStart, agentEnd, beforeCompact, agentSettled, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await input({ text: "short prompt", source: "interactive" }, ctx);
-		await agentStart({}, ctx);
-		await agentEnd({}, ctx);
-		await waitFor(
-			() => recorder.workingMessages.some((m) => m.includes("Subagent watchdog reviewing")),
-			"watchdog 文案出现",
-		);
-
-		await beforeCompact({}, ctx);
-		const countAfterReset = recorder.workingMessages.length;
-		await delay(WATCHDOG_DELAY_MS * 3);
-		assert.equal(recorder.workingMessages.length, countAfterReset, "压缩开始后不该再刷 watchdog 文案");
-		await agentSettled({}, ctx);
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-test("watchdog 提示显示中新回合开始：立刻复位，不残留到下一回合", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		const extension = await loadExtension(workspace);
-		const { input, agentStart, agentEnd, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await input({ text: "short prompt", source: "interactive" }, ctx);
-		await agentStart({}, ctx);
-		await agentEnd({}, ctx);
-		await waitFor(
-			() => recorder.workingMessages.some((m) => m.includes("Subagent watchdog reviewing")),
-			"watchdog 文案出现",
-		);
-
-		// 新回合开始（agent_start 复位）：之后不该再出现 watchdog 文案
-		await agentStart({}, ctx);
-		const countAfterReset = recorder.workingMessages.length;
-		await delay(WATCHDOG_DELAY_MS * 3);
-		assert.equal(
-			recorder.workingMessages.slice(countAfterReset).some((m) => m.includes("Subagent watchdog reviewing")),
-			false,
-			"新回合开始后不该再有 watchdog 文案",
-		);
 		await shutdown({}, ctx);
 	} finally {
 		workspace.cleanup();
@@ -1509,73 +1599,16 @@ test("无 UI（print / json 模式）不写结束符，也不注册进模型上�
 });
 
 /**
- * 有子代理在跑时不写结束符（用户 2026-10-08 要求）。
- *
- * 病根：异步子代理脱离回合，主回合结束那一刻它还在后台跑，而结束符那行 `· done 8:04 AM`
- * 恰好贴在 pi-subagents 的 `async subagent · background` 块下面 —— 它断言「这轮真做完了」，
- * 但并没有。判据是 `../recap/subagents.ts` 的进程内 RPC 探测（`fleet.totalActive`）。
- */
-test("还有子代理在跑：不写结束符（探测走 pi-subagents 的 RPC）", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		const bus = subagentBus(1);
-		const entries: Array<{ customType: string; data: unknown }> = [];
-		const extension = await loadExtension(workspace, bus, (customType, data) =>
-			entries.push({ customType, data }),
-		);
-		const { agentStart, agentBeforeSettle, agentSettled, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await agentStart({}, ctx);
-		await agentBeforeSettle({ outcome: "completed" }, ctx);
-		await agentSettled({}, ctx);
-
-		assert.equal(bus.requests.length, 1, "settle 时应真的问过一次「还有子代理吗」");
-		assert.equal(bus.requests[0]?.method, "status", "探测走 status 方法");
-		assert.equal(entries.length, 0, "子代理还在跑就不该写结束符（那行 done 此刻是假的）");
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-test("子代理都跑完了：照常写结束符", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		// totalActive = 0：对端在线但没活。
-		const bus = subagentBus(0);
-		const entries: Array<{ customType: string; data: unknown }> = [];
-		const extension = await loadExtension(workspace, bus, (customType, data) =>
-			entries.push({ customType, data }),
-		);
-		const { agentStart, agentBeforeSettle, agentSettled, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await agentStart({}, ctx);
-		await agentBeforeSettle({ outcome: "completed" }, ctx);
-		await agentSettled({}, ctx);
-
-		assert.equal(bus.requests.length, 1, "问过");
-		assert.equal(entries.length, 1, "没有活跃子代理时结束符照常写");
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-/**
  * 后台任务还在跑 / 终态通知尚未投递时不写结束符（2026-12-15）。
  *
  * 病根：`agent_settled` 之后后台任务的终态通知会 `triggerTurn` 再起一轮，若上一轮已经写了
  * 「· done HH:MM」，后面追加的通知与回答就把它顶进了内容流中间 —— 结束符断言的「这轮真做完了」
- * 并不成立。判据走 background-tasks 扩展的进程内 RPC 探测（与子代理探测并行）。
+ * 并不成立。判据走 background-tasks 扩展的进程内 RPC 探测。
  */
 test("还有后台任务在跑 / 通知待投递：不写结束符（探测走 background-tasks 的 RPC）", { skip, timeout: 30_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
-		const bus = subagentBus(0, { backgroundPending: true });
+		const bus = backgroundBus({ backgroundPending: true });
 		const entries: Array<{ customType: string; data: unknown }> = [];
 		const extension = await loadExtension(workspace, bus, (customType, data) =>
 			entries.push({ customType, data }),
@@ -1599,7 +1632,7 @@ test("还有后台任务在跑 / 通知待投递：不写结束符（探测走 b
 test("后台任务已收尾（pending=false）：照常写结束符", { skip, timeout: 30_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
-		const bus = subagentBus(0, { backgroundPending: false });
+		const bus = backgroundBus({ backgroundPending: false });
 		const entries: Array<{ customType: string; data: unknown }> = [];
 		const extension = await loadExtension(workspace, bus, (customType, data) =>
 			entries.push({ customType, data }),
@@ -1621,51 +1654,15 @@ test("后台任务已收尾（pending=false）：照常写结束符", { skip, ti
 });
 
 /**
- * fail-open（用户 2026-10-08 选的口径，与 recap / verify-loop 一致）：
- * 没装 pi-subagents（无人应答）时结束符照常出，且只等一次超时就返回 —— 不能因为探测把
- * 回合收尾卡住。pi 的事件总线没有 listenerCount，探不到对端时只能等满这一次超时。
- */
-test("没装 pi-subagents：探测超时后照常写结束符，且不卡住", { skip, timeout: 30_000 }, async () => {
-	const workspace = makeWorkspace();
-	try {
-		const bus = subagentBus(0, { reply: false });
-		const entries: Array<{ customType: string; data: unknown }> = [];
-		const extension = await loadExtension(workspace, bus, (customType, data) =>
-			entries.push({ customType, data }),
-		);
-		const { agentStart, agentBeforeSettle, agentSettled, shutdown } = handlersOf(extension);
-		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
-		const ctx = createContext(recorder);
-
-		await agentStart({}, ctx);
-		await agentBeforeSettle({ outcome: "completed" }, ctx);
-		const startedAt = Date.now();
-		await agentSettled({}, ctx);
-		const elapsed = Date.now() - startedAt;
-
-		assert.equal(bus.requests.length, 1, "探测发出去了（只是没人应答）");
-		assert.ok(
-			elapsed >= PROBE_TIMEOUT_MS - 50,
-			`应等满一次探测超时（等不到对端），实际 ${elapsed}ms`,
-		);
-		assert.ok(elapsed < PROBE_TIMEOUT_MS * 5, `不该无限等，实际 ${elapsed}ms`);
-		assert.equal(entries.length, 1, "探测不到对端 = 当作没有子代理，结束符照常写（fail-open）");
-		await shutdown({}, ctx);
-	} finally {
-		workspace.cleanup();
-	}
-});
-
-/**
  * 探测位置：放在 completed / startedAt 两道判断**之后**。
  *
  * 被打断 / 报错的回合本来就不写结束符，没必要为它白跑一次 RPC（更没必要让 ESC 之后多等
  * 一个超时）。
  */
-test("被打断 / 报错的回合不去探测子代理（探测在 completed 判断之后）", { skip, timeout: 30_000 }, async () => {
+test("被打断 / 报错的回合不去探测后台任务（探测在 completed 判断之后）", { skip, timeout: 30_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
-		const bus = subagentBus(0);
+		const bus = backgroundBus({ backgroundPending: false });
 		const extension = await loadExtension(workspace, bus);
 		const { agentStart, agentBeforeSettle, agentSettled, shutdown } = handlersOf(extension);
 		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
@@ -1677,7 +1674,7 @@ test("被打断 / 报错的回合不去探测子代理（探测在 completed 判
 			await agentSettled({}, ctx);
 		}
 
-		assert.equal(bus.requests.length, 0, "非 completed 的回合一次都不该问");
+		assert.equal(bus.backgroundRequests.length, 0, "非 completed 的回合一次都不该问");
 		await shutdown({}, ctx);
 	} finally {
 		workspace.cleanup();
@@ -1685,7 +1682,7 @@ test("被打断 / 报错的回合不去探测子代理（探测在 completed 判
 });
 
 /**
- * 探测是异步的（最多等一个超时），这段窗口里可能已经有**新回合**起来了 —— 子代理完成会
+ * 探测是异步的（最多等一个超时），这段窗口里可能已经有**新回合**起来了 —— 后台任务完成会
  * `triggerTurn` 唤醒一轮、用户也可能直接发下一句。
  *
  * 旧 widget 方案在这种情况下必须放弃绘制（否则结束符会盖在活 spinner 上方）；现在写的是
@@ -1695,8 +1692,8 @@ test("被打断 / 报错的回合不去探测子代理（探测在 completed 判
 test("探测窗口内起了新回合：结束符照常写入历史（条目不再让位给 spinner）", { skip, timeout: 30_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
-		// totalActive = 0（本该写），但回包推后 150ms —— 正好让新回合插进这段窗口。
-		const bus = subagentBus(0, { delayMs: 150 });
+		// pending = false（本该写），但回包推后 150ms —— 正好让新回合插进这段窗口。
+		const bus = backgroundBus({ backgroundPending: false, delayMs: 150 });
 		const entries: Array<{ customType: string; data: unknown }> = [];
 		const extension = await loadExtension(workspace, bus, (customType, data) =>
 			entries.push({ customType, data }),
@@ -1709,8 +1706,8 @@ test("探测窗口内起了新回合：结束符照常写入历史（条目不�
 		await agentBeforeSettle({ outcome: "completed" }, ctx);
 		const pending = agentSettled({}, ctx);
 		// 探测发出去了才动新回合，不然测的是另一件事。
-		await waitFor(() => bus.requests.length === 1, "探测发出");
-		await agentStart({}, ctx); // 新回合：子代理唤醒 / 用户发了下一句
+		await waitFor(() => bus.backgroundRequests.length === 1, "探测发出");
+		await agentStart({}, ctx); // 新回合：后台任务唤醒 / 用户发了下一句
 		await pending;
 
 		assert.equal(entries.length, 1, "上一轮的结束符仍应写进历史，不能因为新回合开始就丢掉");
@@ -1752,8 +1749,8 @@ test("延续短语带上上一回合的摘要重算：请求里有上一任务 +
 		await waitFor(() => recorder.completes.length === 1, "第一回合的摘要请求");
 		recorder.completes[0]?.resolve("优化 spinner 行尾的提示词摘要");
 		await waitFor(
-			() => (recorder.workingMessages.at(-1) ?? "").includes("优化 spinner 行尾的提示词摘要"),
-			"第一回合的摘要上屏",
+			() => promptStatusOf(recorder).includes("优化 spinner 行尾的提示词摘要"),
+			"第一回合的摘要进入 statusline 状态",
 		);
 		await agentBeforeSettle({ outcome: "completed" }, ctx);
 		await agentSettled({}, ctx);
@@ -1771,13 +1768,13 @@ test("延续短语带上上一回合的摘要重算：请求里有上一任务 +
 		assert.ok(call.prompt.includes("34 display columns"), "目标列数与渲染同一份数学");
 
 		// 等待期间先显示短语本身（与长提示词「先显示截断原文」同一套行为）。
-		const before = recorder.workingMessages.at(-1) ?? "";
-		assert.ok(before.includes("✦ 继续"), `摘要没回来前显示短语本身，实际 ${JSON.stringify(before)}`);
+		const before = promptStatusOf(recorder);
+		assert.equal(before, "继续", "摘要没回来前 statusline 显示短语本身");
 
 		call.resolve("继续优化提示词摘要的延续性");
 		await waitFor(
-			() => (recorder.workingMessages.at(-1) ?? "").includes("继续优化提示词摘要的延续性"),
-			"融合后的摘要替换掉短语",
+			() => promptStatusOf(recorder).includes("继续优化提示词摘要的延续性"),
+			"融合后的摘要替换 statusline 里的短语",
 		);
 
 		await agentBeforeSettle({ outcome: "completed" }, ctx);
@@ -1834,7 +1831,7 @@ test("没有任何上下文时退回现状：短语原样显示，不发请求",
 		await delay(50);
 
 		assert.equal(recorder.completes.length, 0, "没上下文可携带就不该白花一次请求");
-		assert.ok((recorder.workingMessages.at(-1) ?? "").includes("✦ 继续"), "短语原样显示（现状行为）");
+		assert.equal(promptStatusOf(recorder), "继续", "短语原样显示（现状行为）");
 
 		await shutdown({}, ctx);
 	} finally {
@@ -1857,8 +1854,8 @@ test("独立短指令不被误当延续：commit and push 既不融合也不请�
 			await delay(30);
 			assert.equal(recorder.completes.length, 0, `${JSON.stringify(text)} 是独立指令，不该发融合请求`);
 			assert.ok(
-				(recorder.workingMessages.at(-1) ?? "").includes(text),
-				`${JSON.stringify(text)} 应原样显示`,
+				promptStatusOf(recorder).includes(text),
+				`${JSON.stringify(text)} 应原样发布给 statusline`,
 			);
 			await shutdown({}, ctx);
 			await agentStart({}, ctx); // 复位，让下一条输入不被去重键吃掉
@@ -1883,8 +1880,8 @@ test("换会话后不延续：session_shutdown 清掉上一任务的摘要", { s
 		await waitFor(() => recorder.completes.length === 1, "第一回合的摘要请求");
 		recorder.completes[0]?.resolve("优化 spinner 行尾的提示词摘要");
 		await waitFor(
-			() => (recorder.workingMessages.at(-1) ?? "").includes("优化 spinner 行尾的提示词摘要"),
-			"摘要上屏",
+			() => promptStatusOf(recorder).includes("优化 spinner 行尾的提示词摘要"),
+			"摘要进入 statusline 状态",
 		);
 		await agentBeforeSettle({ outcome: "completed" }, ctx);
 		await agentSettled({}, ctx);
@@ -1896,7 +1893,7 @@ test("换会话后不延续：session_shutdown 清掉上一任务的摘要", { s
 		await delay(50);
 
 		assert.equal(recorder.completes.length, 1, "换会话后不该再拿旧摘要当上下文");
-		assert.ok((recorder.workingMessages.at(-1) ?? "").includes("✦ 继续"), "退回短语原样显示");
+		assert.equal(promptStatusOf(recorder), "继续", "退回短语原样显示");
 
 		await shutdown({}, ctx);
 	} finally {
@@ -1917,7 +1914,7 @@ test("本回合摘要没算成时沿用更早那次：延续链不会因为一�
 		await agentStart({}, ctx);
 		await waitFor(() => recorder.completes.length === 1, "回合 1 的请求");
 		recorder.completes[0]?.resolve("摘要 A");
-		await waitFor(() => (recorder.workingMessages.at(-1) ?? "").includes("摘要 A"), "摘要 A 上屏");
+		await waitFor(() => promptStatusOf(recorder).includes("摘要 A"), "摘要 A 进入 statusline 状态");
 		await agentBeforeSettle({ outcome: "completed" }, ctx);
 		await agentSettled({}, ctx);
 
@@ -1956,7 +1953,7 @@ test("被打断的回合也留存摘要：ESC 之后敲「继续」续的就是�
 		await agentStart({}, ctx);
 		await waitFor(() => recorder.completes.length === 1, "摘要请求");
 		recorder.completes[0]?.resolve("跑一遍全量测试");
-		await waitFor(() => (recorder.workingMessages.at(-1) ?? "").includes("跑一遍全量测试"), "摘要上屏");
+		await waitFor(() => promptStatusOf(recorder).includes("跑一遍全量测试"), "摘要进入 statusline 状态");
 
 		// 用户按 ESC 打断：outcome 是 aborted，结束符不画，但摘要要留着。
 		await agentBeforeSettle({ outcome: "aborted" }, ctx);

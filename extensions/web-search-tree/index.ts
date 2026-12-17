@@ -51,7 +51,6 @@
  * ```json
  * "packages": [
  *   { "source": "npm:pi-web-access", "extensions": [] },
- *   "npm:pi-subagents",
  *   "git:github.com/jayli/superpowers"
  * ]
  * ```

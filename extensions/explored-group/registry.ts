@@ -8,8 +8,8 @@
  * 行内按来源切段，见 `render.ts`），不影响分组边界。
  *
  * 2026-10-06 第二轮（用户实测后）：**跨消息也要合并**。旧实现把「家族不同」与「新的一条
- * assistant 消息」都当断组条件，于是实测下来满屏都是只有一行的 `Explored` 块。现在只保留
- * 用户列的那四条：旁白、Thinking、不可折叠工具、用户消息。
+ * assistant 消息」都当断组条件，于是实测下来满屏都是只有一行的 `Explored` 块。2026-12-17 起
+ * thinking 已被渲染前过滤、不再断组，剩下的断点是：旁白、不可折叠的**非 bash**工具、用户消息。
  *
  * ## 为什么是 `globalThis` 单例
  *
@@ -25,27 +25,31 @@
  *
  *   - **登记**放 `renderCall`（`ensureRegistered`）：本块第一次渲染时就确定自己的分组，
  *     当组长就画树、当成员就投 0 行 —— 不会「先按普通块渲染一帧再跳成分组」。
- *   - **断组**放事件（`replayMessage` / `noteToolCall`）：thinking、旁白、用户消息、
- *     不可折叠工具都得断，这些只在事件里看得到。
+ *   - **断组**放事件（`replayMessage` / `noteToolCall`）：旁白、用户消息、
+ *     不可折叠工具都得断，这些只在事件里看得到。thinking 已被 `thinking-collapse.ts` 在渲染前过滤掉、
+ *     不在消息流里显示，所以**不再断组**（用户 2026-12-17 确认）。
  *
  * 两条路都调 `register()`，而它是**幂等**的（id 已在 `byId` 里就返回同一个组），所以谁先跑
  * 结果都一样；登记顺序 == 内容顺序（两条路都按 content 数组顺序走），行序因此稳定。
  *
- * ## 断组规则（用户 2026-12-14 确认，2026-12-15 补充「Bash 不打断 Explored」）
+ * ## 断组规则（用户 2026-12-17 确认：去掉 thinking 断点）
  *
  * 一个分组 = **同一断点区间内**的全部只读探查（可跨 assistant 消息，也可跨 Bash 组）。
  * 区间里可以同时存在一个 Explored 组和一个 Bash 组：Explored / Bash 互相不打断，新到的
- * 同类动作就近并进本区间那个类别的组（没有才新建）。以下任一出现即封口（两个组都封）：
+ * 同类动作向上寻找该区间的同类组（可跨另一类组）并进它；找不到就新建。以下任一出现即封口
+ * （两个组都封），它们才是**不能跨越的展示区**：
  *
- *   - **非空** `thinking` 块（Thought；空块不断，见 `thinkingText`）
  *   - assistant 的**非空** `text`（**旁白**）
  *   - `user` 消息
  *   - **非 bash** 且不可折叠的 tool 调用（`edit` / `write` / 读 SKILL.md / 其他工具）
  *
- * 用户 2026-12-14 确认：旁白、Thought、非 Explored 的 tool call（包含 `edit` 与 `write`）
- * 都会打断归类。2026-12-15 用户补充：**非只读 `bash` 归 `Bash` 组，不再是 Explored 的边界**；
- * 只读 `bash` 本来就是 Explored 动作。Explored 与 Bash 交替出现时，新到的 Explored 动作
- * 向上越过 Bash 组并进同一区间里最近的 Explored 组（没有才新建）。
+ * thinking 块**不再断组**：`thinking-collapse.ts` 已在 `AssistantMessageComponent` 建树前把它
+ * 过滤掉，消息流里根本没有 Think 行 / Thought 行，所以它既不是展示区也不该把两侧的 Explorable
+ * 拆开（用户 2026-12-17 确认；此前 2026-12-14/15 的规则里它仍是断点）。
+ *
+ * 非只读 `bash` 归 `Bash` 组，不是 Explored 的边界；只读 `bash` 本来就是 Explored 动作。
+ * Explored 与 Bash 交替出现时，新到的 Explored 动作向上越过 Bash 组并进同一区间里最近的
+ * Explored 组（没有才新建）。
  *
  * **不在列表里的一律不断** —— 类别不同不断、工具名不同不断、换了 assistant 消息也不断、
  * 中间隔着 Bash 组也不断。
@@ -53,7 +57,7 @@
  * ## 幂等重放：靠**内容指纹**而非消息对象
  *
  * `message_update` 会随流式推进**反复**触发，内容数组是**追加**的。如果每次都从头重放，
- * 一个 `[thinking, toolCallA, toolCallB]` 的消息会在第三次更新时把 thinking 又断一次，
+ * 一个 `[text, toolCallA, toolCallB]` 的消息会在第三次更新时把 text 又断一次，
  * 于是 A 与 B 被拆成两组 —— 错。**pi 每个更新发的是 `{...partialMessage}`（新对象）**，
  * 所以不能拿消息对象当键（试过，永远命中不了 —— 那就是用户看到的「相邻两个 Explored」）。
  * 现在用**内容指纹**（`content.length` + 最后一个块的 id）推进游标，详见 `replayMessage`。
@@ -221,9 +225,9 @@ export function resetForTesting(): void {
 /**
  * 封口：当前分组到此为止，下一个只读块另开新组。
  *
- * 调用方（用户 2026-12-14 确认，2026-12-15 补充）：非空 `thinking`（Thought）、非空
- * `text`（旁白）、不可折叠的**非 bash** tool 调用（`edit` / `write` / 读 SKILL.md 等）、
- * `user` 消息。非只读 `bash` 归 `Bash` 组，不再封口 Explored。
+ * 调用方（用户 2026-12-17 确认）：非空 `text`（旁白）、不可折叠的**非 bash** tool
+ * 调用（`edit` / `write` / 读 SKILL.md 等）、`user` 消息。非只读 `bash` 归 `Bash` 组，
+ * 不再封口 Explored；thinking 块已被渲染前过滤掉、不在展示区里，也不再封口。
  *
  * 封口本身不需要重渲 —— 已画出来的行不受影响。
  */
@@ -589,19 +593,18 @@ export function noteToolCall(id: string, toolName: string, args: unknown): boole
  *
  * | 块 | 动作 |
  * |---|---|
- * | 非空 `thinking`（Thought） | `beginBreak()` |
- * | 空 `thinking` | 不断（停在游标上等下一个 delta） |
+ * | `thinking` | 不断（渲染前已过滤，不在消息流里显示；用户 2026-12-17 确认） |
  * | 非空 `text`（**旁白**） | `beginBreak()` |
  * | 可折叠 `toolCall` | `register()` + 叫醒组长 |
  * | 非只读 `bash`（归 `Bash` 组） | 不断（Explored 与 Bash 交替不打断） |
  * | 不可折叠的非 bash `toolCall`（`edit` / `write` / 读 SKILL.md） | `beginBreak()` |
  * | 参数未到齐的 `toolCall` | 停在游标上，等参数到齐再判 |
  *
- * ## 断组口径（用户 2026-12-14 确认，2026-12-15 补充）
+ * ## 断组口径（用户 2026-12-17 确认）
  *
- * 旁白、Thought、非 bash 且不可折叠的 tool call（包含 `edit` 与 `write`）、user 消息
+ * 旁白、非 bash 且不可折叠的 tool call（包含 `edit` 与 `write`）、user 消息
  * —— **都会打断归类**。Bash 组（非只读 bash）与 Explored 交替出现时**互不打断**：同一
- * 断点区间内新到的只读动作并进该区间已有的 Explored 组（没有才新建）。
+ * 断点区间内新到的只读动作并进该区间已有的 Explored 组（没有才新建）。thinking 不断组。
  *
  * 已知代价：未到齐时停住游标 ⇒ 下一帧**重看**同一个块（包括它前面那个 toolCall 的判定）。
  * `register` 是幂等的（id 已在 `byId` 里就返回原组），所以重看不会重复加成员。
@@ -610,9 +613,10 @@ export function noteToolCall(id: string, toolName: string, args: unknown): boole
  *
  * pi 在每一个 `message_update` 里发的是 `{...partialMessage}` —— **每次都是新对象**
  *（`dist/bundle` 的流式循环里那个 spread）。所以拿消息对象当键的 `WeakMap` 永远命中不了：
- * 第二次更新又被当成一条新消息，从 `content[0]` 重新跑一遍。而每个 assistant 消息都以一个
- * `thinking` 块开头，于是**每次 token 更新都会再断一次组** —— 屏幕上表现为`每个工具块自成
- * 一个 Explored`（用户 2026-10-06 报的第二、三个问题就是这个）。
+ * 第二次更新又被当成一条新消息，从 `content[0]` 重新跑一遍。旧实现里每个 assistant 消息都
+ * 以一个 `thinking` 块开头且 thinking 是断点，于是**每次 token 更新都会再断一次组** —— 屏幕上
+ * 表现为`每个工具块自成一个 Explored`（用户 2026-10-06 报的第二、三个问题就是这个）。现在
+ * thinking 不断组了，但去重/游标机制仍不能省（重复登记同样会打乱顺序）。
  *
  * 所以去重键用**内容指纹**而不是对象身份：`content.length + 最后一个块的 id`。同一个消息的
  * 后续更新只会**追加**块，指纹因此单调前进；换了新消息（不同 `last id`）就重新开始。
@@ -624,11 +628,6 @@ export function noteToolCall(id: string, toolName: string, args: unknown): boole
 /**
  * 内容指纹：长度 + 最后一个块的 id（工具块）或其类型（thinking / text）。
  *
- * thinking 块额外带上正文长度：一个**还没吐出第一个 delta** 的空 thinking 块会停在游标上
- * 等下一次更新（见 `replayMessage` 的 thinking 分支）。指纹不含长度的话，那次「空 → 有字」
- * 的更新跟上一帧一模一样，会被去重直接挡掉 —— 于是真 Think 到达时也不会断组，
- * 分组反而吞掉一段看得见的推理。
- *
  * toolCall 块额外带上**参数的 JSON 指纹**（2026-12-14）：`replayMessage` 现在对参数未到齐的
  * toolCall **停住不推进游标**（否则半截命令会被当终态而误断组），而停住就要求下一帧的指纹
  * 必须不同 —— 只算块 id 的话「空 args」与「args 到齐」两帧指纹相同，那一帧会被去重挡掉，
@@ -638,35 +637,21 @@ function contentKey(content: unknown[]): string {
 	const last = content[content.length - 1] as
 		| { type?: string; thinking?: unknown; id?: string; arguments?: unknown }
 		| undefined;
-	const thinkingSize = last?.type === "thinking" && typeof last.thinking === "string" ? `:${last.thinking.length}` : "";
 	// 只对 toolCall 加参数指纹（其它块没有 arguments）。用长度而不是整串 JSON：
 	// 这只是一道「变了没有」的闸，不需要可逆，也不需要稳定。
 	const argsSize =
 		last?.type === "toolCall" && last.arguments !== undefined ? `:${JSON.stringify(last.arguments)?.length ?? 0}` : "";
-	return `${content.length}:${blockKey(last)}${thinkingSize}${argsSize}`;
-}
-
-/**
- * thinking 块的正文。
- *
- * 真实消息里字段是 `thinking`（`{type:"thinking", thinking, thinkingSignature}`，pi-ai 的块形状）；
- * 测试夹具历史上写的是 `text`，两种都收 —— 这里只用来判空，取错字段的后果是「该断的组没断」。
- */
-function thinkingText(block: unknown): string {
-	const b = block as { thinking?: unknown; text?: unknown } | null | undefined;
-	const value = typeof b?.thinking === "string" ? b.thinking : b?.text;
-	return typeof value === "string" ? value : "";
+	return `${content.length}:${blockKey(last)}${argsSize}`;
 }
 
 /**
  * 单个块的身份：工具块用 id；thinking / text 用**类型 + 正文长度**。
  *
  * 为什么 thinking / text 不能只用类型：`sameMessage` 靠「第 `done - 1` 个块还是不是同一个」
- * 来区分「同一条消息又长长了」与「一条新消息」。只用类型的话，上一条消息恰好停在 thinking
- * 之后、而下一条消息也以 thinking 开头时，两者会被误认成同一条 —— 新消息开头那个 Thought
- * 的断组就被跳过了（`blockKey` 相同 ⇒ `sameMessage` 成立 ⇒ 从 `done` 开始而不是从 0）。
- * 带上正文长度后，只有**长度也恰好相同**才会撞，而 `contentKey` 本身已含 thinking 长度，
- * 两道闸叠起来实际撞不上。
+ * 来区分「同一条消息又长长了」与「一条新消息」。只用类型的话，上一条消息恰好停在 text
+ * 之后、而下一条消息也以同类型 text（或 thinking）开头时，两者会被误认成同一条 —— 新消息
+ * 里那个断组的块就被跳过了（`blockKey` 相同 ⇒ `sameMessage` 成立 ⇒ 从 `done` 开始而不是从 0）。
+ * 带上正文长度后，只有**长度也恰好相同**才会撞，实际撞不上。
  */
 function blockKey(block: unknown): string {
 	const b = block as { id?: string; type?: string; thinking?: unknown; text?: unknown } | undefined;
@@ -700,29 +685,16 @@ export function replayMessage(message: unknown, argsIncomplete = false): number 
 	let index = sameMessage ? prev!.done : 0;
 	const from = index;
 	// 新的一条 assistant 消息**不**断组：用户 2026-10-06 定，连续探查要跨消息合并
-	//（「只要没有被旁白、非折叠工具、Thinking 加塞，Explored 就都合并展示」）。
+	//（「只要没有被旁白、非折叠工具加塞，Explored 就都合并展示」；thinking 2026-12-17 起不断组）。
 	// `sameMessage` 本身仍然要算 —— 它管的是「流式重复更新不重复断组」，与分组边界无关。
 	for (; index < msg.content.length; index++) {
 		const block = msg.content[index] as { type?: string; name?: string; id?: string; arguments?: unknown; text?: string } | null;
 		if (!block) continue;
 		if (block.type === "thinking") {
-			// **空 thinking 块不断组**（2026-10-18）：`deepseek-flash` 走 DeepSeek 官方 anthropic
-			// 端点，开启 thinking 后**每一轮**都会开一个 thinking 块；没有推理时就是一个空块
-			//（实测该路由 583 条消息里 91 个空块，539 条工具轮 539/539 都带 thinking）。而 pi 对
-			// 「整段 thinking 全为空」一个组件都不画（`assistant-message.js` 的 `thinkingBlocks.length === 0`
-			// 直接 `continue`），于是这个看不见的块把组拆了 —— 用户看到的是「中间明明没有 Think，
-			// 相邻两个 Explored 却没合并」（2026-10-18 在 example-workspace 会话里复现：
-			// `read … limit:60` 那一轮的 thinking 是 0 字符）。口径与下面的 `text` 分支一致。
-			if (thinkingText(block).trim() === "") {
-				// 但**最后一块**可能只是还没吐出第一个 delta：pi 在 `content_block_start` 就把块塞进
-				// content（`thinking: ""`），文本随后才到一个 delta。这时停在它这里、**不把游标推过去**，
-				// 下一次更新带着文本回来再判 —— `contentKey` 含正文长度，那一帧不会被去重挡掉。
-				// 若它到结束都是空的（后面跟了别的块，或消息就此结束），游标最多落后一块，
-				// 下一帧重看一遍这个空块，无副作用。
-				if (index === msg.content.length - 1) break;
-				continue;
-			}
-			beginBreak();
+			// thinking 块**不断组**（用户 2026-12-17 确认）：`thinking-collapse.ts` 已在
+			// `AssistantMessageComponent.updateContent` 建树前把它过滤掉，消息流里根本不画
+			// Think 行 / Thought 行，所以它不是展示区、不该把两侧可合并的探查拆开。
+			// 空块同样跳过（不需要再停游标等正文）。
 			continue;
 		}
 		if (block.type === "text") {

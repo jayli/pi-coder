@@ -161,6 +161,24 @@ function readVerbIsBold(line: string): boolean {
 	return verbIsBold(line, "Read");
 }
 
+/** 1337 主题下行首动词两个着色槽的真实 ANSI 字节。 */
+const STRING_ANSI = "\u001b[38;2;251;227;191m"; // theme.fg("syntaxString", …) = vars.string = #fbe3bf
+const MDCODE_ANSI = "\u001b[38;2;99;168;248m"; // theme.fg("mdCode", …) = vars.mdCodeBlue = #63a8f8
+
+/** 该行里 `verb` 这个词是否被指定的前景色 SGR 紧包着（前一个字节就是那个颜色序列）。 */
+function verbHasColor(line: string, verb: string, ansi: string): boolean {
+	const at = line.indexOf(verb);
+	if (at < 0) return false;
+	return line.slice(0, at).endsWith(ansi);
+}
+
+/** 该行里 `verb` 这个词用的是哪个着色槽：`syntaxString` / `mdCode` / 无。 */
+function verbColorSlot(line: string, verb: string): "syntaxString" | "mdCode" | null {
+	if (verbHasColor(line, verb, STRING_ANSI)) return "syntaxString";
+	if (verbHasColor(line, verb, MDCODE_ANSI)) return "mdCode";
+	return null;
+}
+
 /**
  * 建一条 assistant 消息并重放（断组与登记的权威入口）。
  *
@@ -393,16 +411,20 @@ test("形态：Search/List/Git 同族各占一行，连续 read 合并成一行"
 	]);
 });
 
-test("断组：thinking 插在中间 → 两个独立 Explored 块", { skip }, () => {
+test("thinking 不断组（2026-12-17 起：thinking 已在渲染前过滤，不在消息流里显示）", { skip }, () => {
 	reset();
 	replay([
 		{ type: "toolCall", id: "k1", name: "bash", arguments: BASH("grep -n a f1.ts") },
 		{ type: "thinking", text: "hmm" },
 		{ type: "toolCall", id: "k2", name: "bash", arguments: BASH("grep -n b f2.ts") },
 	]);
-	assert.deepEqual(renderBlock("bash", "k1", BASH("grep -n a f1.ts")), [header(1), '  └ Search "a" in f1.ts']);
-	// k2 自己成了新组的组长 —— 两个块，各自一棵树
-	assert.deepEqual(renderBlock("bash", "k2", BASH("grep -n b f2.ts")), [header(1), '  └ Search "b" in f2.ts']);
+	// thinking 不再是断点：k2 并进 k1 的同一棵树
+	assert.deepEqual(renderBlock("bash", "k1", BASH("grep -n a f1.ts")), [
+		header(2),
+		'  └ Search "a" in f1.ts',
+		'    Search "b" in f2.ts',
+	]);
+	assert.equal(renderBlock("bash", "k2", BASH("grep -n b f2.ts")).length, 0, "k2 是同组成员，应隐身");
 });
 
 test("断组：空 thinking 块不算 Think（deepseek-flash 每轮都带一个空 thinking 块）", { skip }, () => {
@@ -432,12 +454,8 @@ test("断组：空 thinking 块不算 Think（deepseek-flash 每轮都带一个�
 	assert.equal(registry!.groupOf("e4")?.leaderId, "e3", "真实 thinking 字段为空时同样不断组");
 });
 
-test("断组：thinking 块先空后来字 —— 真文本到达时必须补断（去重不得吞掉）", { skip }, () => {
-	// pi 在 `content_block_start` 就把 thinking 块塞进 content（`thinking: ""`），正文随后才到。
-	// 空块不断组 + 游标停在它身上 + 内容指纹带上正文长度，两者缺一不可：
-	//   - 拿空块断组 → 用户看到「没有 Think 却拆了组」（上一条用例守的就是这个）；
-	//   - 空块不断却不退回游标/不带长度 → 「空 → 有字」那一帧和上一帧指纹相同而被去重挡掉，
-	//     于是**看得见的 Think 也断不了组**，分组反而吞掉一段推理。
+test("断组：thinking 块先空后来字也不再拆组（不再停游标等正文）", { skip }, () => {
+	// 2026-12-17 起 thinking 不断组：游标直接跳过 thinking 块，不存在「空→有字要把游标退回去」这回事。
 	reset();
 	replay([{ type: "toolCall", id: "v1", name: "bash", arguments: BASH("grep -n a f1.ts") }]);
 	replayStreaming([{ type: "thinking", thinking: "" }]);
@@ -446,7 +464,7 @@ test("断组：thinking 块先空后来字 —— 真文本到达时必须补断
 		{ type: "thinking", thinking: "hmm" },
 		{ type: "toolCall", id: "v2", name: "bash", arguments: BASH("grep -n b f2.ts") },
 	]);
-	assert.equal(registry!.groupOf("v2")?.leaderId, "v2", "非空 thinking 必须断组");
+	assert.equal(registry!.groupOf("v2")?.leaderId, "v1", "thinking 不再是断点，v2 并进 v1 的组");
 });
 
 test("断组：旁白（非空 text）插在中间同样拆开", { skip }, () => {
@@ -548,9 +566,12 @@ test("回归：流式反复更新不得拆组（pi 每次 message_update 都发�
 	replay([th, a, b]);
 	assert.equal(registry!.groupOf("A")?.leaderId, "A");
 	assert.equal(registry!.groupOf("B")?.leaderId, "A", "同一条消息里的第二个可折叠块必须并进同一组");
-	// 但**下一条** assistant 消息的 thinking 仍然断组（用户明确要求 Think 依断）
+	// 但**下一条** assistant 消息里的 thinking 也不再断组（2026-12-17 起 thinking 不断组）
 	replay([{ type: "thinking", text: "y" }, { type: "toolCall", id: "C", name: "bash", arguments: BASH("grep -n c f3.ts") }]);
-	assert.equal(registry!.groupOf("C")?.leaderId, "C", "新消息的 thinking 必须断组");
+	assert.equal(registry!.groupOf("C")?.leaderId, "A", "新消息的 thinking 不再断组");
+	// 而新消息里的**旁白**仍然断组
+	replay([{ type: "text", text: "接下来找 d。" }, { type: "toolCall", id: "D", name: "bash", arguments: BASH("grep -n d f4.ts") }]);
+	assert.equal(registry!.groupOf("D")?.leaderId, "D", "旁白仍然断组");
 });
 
 test("回归：组长块折叠态也不画自己的输出（整组都不看内容）", { skip }, () => {
@@ -676,10 +697,9 @@ test("回归：读 SKILL.md 既不断组也不入组，但要打断前后两个�
 	assert.deepEqual(renderBlock("bash", "Z3", BASH("grep -n c f3.ts")), [header(1), '  └ Search "c" in f3.ts']);
 });
 
-test("标记：原生 read 的 `Read` 加粗，bash 转义的 Read 不加粗（只加粗动词，路径不加粗）", { skip }, () => {
-	// 用户 2026-10-06 定：`cat f` 与原生 `read({path: f})` 短语一模一样，屏幕分不出 ——
-	// 所以只有**原生 read 工具**那一行的 `Read` 加粗。
-	// 只渲**原生 read** 组（家族规则保证同组内不可能混入 bash 转义的 Read）。
+test("标记：原生 read 的 `Read` 用字符串色且不加粗，bash 转义的 Read 用 mdCode 且不加粗", { skip }, () => {
+	// 用户 2026-12-17 定：原生动词（Read/Search/Find/List/Glob）改成字符串所用颜色 `syntaxString`、
+	// 不再加粗；bash 折叠出来的行首词用 markdown 行内代码色 `mdCode`、也不加粗。
 	reset();
 	replay([
 		{ type: "toolCall", id: "b1", name: "read", arguments: READ("/tmp/native.ts") },
@@ -687,17 +707,13 @@ test("标记：原生 read 的 `Read` 加粗，bash 转义的 Read 不加粗（�
 	]);
 	const nativeLines = renderBlockRaw("read", "b1", READ("/tmp/native.ts"));
 	const nativeRow = nativeLines.find((l) => l.includes("native.ts"))!;
-	assert.ok(readVerbIsBold(nativeRow), `原生 read 必须加粗：${JSON.stringify(nativeRow)}`);
-	// **路径不能加粗**：`Read` 词后紧跟着粗体关闭序列（否则路径也被包进去了）
+	assert.equal(verbColorSlot(nativeRow, "Read"), "syntaxString", `原生 read 的 Read 应为字符串色：${JSON.stringify(nativeRow)}`);
+	assert.equal(readVerbIsBold(nativeRow), false, `原生 read 不再加粗：${JSON.stringify(nativeRow)}`);
+	// **只给行首词上色**：`Read` 词后紧跟着色关闭序列（否则路径也被染进去了）
 	const afterVerb = nativeRow.slice(nativeRow.indexOf("Read") + "Read".length);
-	assert.ok(
-		afterVerb.startsWith("\u001b[22m"),
-		`粗体必须在 \`Read\` 之后立即关掉（路径不加粗）：${JSON.stringify(nativeRow)}`,
-	);
-	assert.ok(!afterVerb.includes("\u001b[1m"), `路径里不得再开粗体：${JSON.stringify(afterVerb)}`);
+	assert.ok(afterVerb.startsWith("\u001b[39m"), `颜色必须在 \`Read\` 之后立即关掉（路径不上色）：${JSON.stringify(nativeRow)}`);
 
-	// 同一个文件用 bash 的 `cat` 读 —— 形态一模一样，但 Read 不加粗。
-	// 两边都只读**一个**文件，去掉颜色后才应是逐字相同的字符串。
+	// 同一个文件用 bash 的 `cat` 读 —— 形态一模一样，但行首词走 mdCode
 	reset();
 	replay([{ type: "toolCall", id: "b1", name: "read", arguments: READ("/tmp/native.ts") }]);
 	const singleNativeRow = renderBlockRaw("read", "b1", READ("/tmp/native.ts")).find((l) => l.includes("native.ts"))!;
@@ -705,15 +721,15 @@ test("标记：原生 read 的 `Read` 加粗，bash 转义的 Read 不加粗（�
 	replay([{ type: "toolCall", id: "c1", name: "bash", arguments: BASH("cat /tmp/native.ts") }]);
 	const bashLines = renderBlockRaw("bash", "c1", BASH("cat /tmp/native.ts"));
 	const bashRow = bashLines.find((l) => l.includes("native.ts"))!;
-	assert.ok(!readVerbIsBold(bashRow), `bash 转义的 Read 不得加粗：${JSON.stringify(bashRow)}`);
-	// 两者去掉颜色后必须完全一致 —— 差别**只在**加粗这一个标记上
+	assert.equal(verbColorSlot(bashRow, "Read"), "mdCode", `bash 转义的 Read 应为 mdCode：${JSON.stringify(bashRow)}`);
+	assert.equal(readVerbIsBold(bashRow), false, `bash 转义的 Read 不得加粗：${JSON.stringify(bashRow)}`);
+	// 两者去掉颜色后必须完全一致 —— 差别只在行首词的着色槽上
 	assert.equal(plain(singleNativeRow).trim(), plain(bashRow).trim());
 });
 
-test("标记：原生 grep / find / ls 的动词加粗，bash 转义的 Search / Find / List 不加粗", { skip }, () => {
-	// 用户 2026-10-07 定：**加粗 = 原生 pi 工具，不加粗 = Bash 工具折叠出来的形态**。
-	// 与 read 同一个道理 —— `grep -n a f1.ts` 与 `grep({pattern:"a", path:"f1.ts"})` 的短语
-	// 一模一样，屏幕上只能靠加粗分开。
+test("标记：原生 grep / find / ls 的动词用字符串色且不加粗，bash 转义的 Search / Find / List 用 mdCode", { skip }, () => {
+	// 用户 2026-12-17 定：原生动词（Read/Search/Find/List/Glob）改成字符串所用颜色 `syntaxString`、
+	// 不再加粗；bash 折叠出来的行首词用 markdown 行内代码色 `mdCode`、也不加粗。
 	const NATIVE = [
 		{ type: "toolCall", id: "g1", name: "grep", arguments: { pattern: "a", path: "f1.ts" } },
 		{ type: "toolCall", id: "F1", name: "find", arguments: { pattern: "*.ts", path: "src" } },
@@ -728,17 +744,12 @@ test("标记：原生 grep / find / ls 的动词加粗，bash 转义的 Search /
 		"    Find *.ts in src",
 		"    List src",
 	]);
-	assert.ok(verbIsBold(nativeLines[1]!, "Search"), `原生 grep 的 Search 必须加粗：${JSON.stringify(nativeLines[1])}`);
-	assert.ok(verbIsBold(nativeLines[2]!, "Find"), `原生 find 的 Find 必须加粗：${JSON.stringify(nativeLines[2])}`);
-	assert.ok(verbIsBold(nativeLines[3]!, "List"), `原生 ls 的 List 必须加粗：${JSON.stringify(nativeLines[3])}`);
-	// **只加粗动词**：词后立刻关掉粗体，模式 / 路径不跟着变粗
 	for (const [row, verb] of [[nativeLines[1]!, "Search"], [nativeLines[2]!, "Find"], [nativeLines[3]!, "List"]] as const) {
-		const after = row.slice(row.indexOf(verb) + verb.length);
-		assert.ok(after.startsWith("\u001b[22m"), `粗体必须在 \`${verb}\` 之后立即关掉：${JSON.stringify(row)}`);
-		assert.ok(!after.includes("\u001b[1m"), `动词之后不得再开粗体：${JSON.stringify(row)}`);
+		assert.equal(verbColorSlot(row, verb), "syntaxString", `原生的 ${verb} 应为字符串色：${JSON.stringify(row)}`);
+		assert.equal(verbIsBold(row, verb), false, `原生的 ${verb} 不得加粗：${JSON.stringify(row)}`);
 	}
 
-	// 同样三件事用 bash 做 —— 去掉颜色后逐字相同，只是不加粗
+	// 同样三件事用 bash 做 —— 去掉颜色后逐字相同，只是行首词走 mdCode
 	const BASHED = [
 		{ type: "toolCall", id: "c1", name: "bash", arguments: BASH("grep -n a f1.ts") },
 		{ type: "toolCall", id: "c2", name: "bash", arguments: BASH("find src -name '*.ts'") },
@@ -747,11 +758,53 @@ test("标记：原生 grep / find / ls 的动词加粗，bash 转义的 Search /
 	reset();
 	replay(BASHED);
 	const bashLines = renderBlockRaw("bash", "c1", BASHED[0]!.arguments);
-	assert.equal(verbIsBold(bashLines[1]!, "Search"), false, `bash 的 Search 不得加粗：${JSON.stringify(bashLines[1])}`);
-	assert.equal(verbIsBold(bashLines[2]!, "Find"), false, `bash 的 Find 不得加粗：${JSON.stringify(bashLines[2])}`);
-	assert.equal(verbIsBold(bashLines[3]!, "List"), false, `bash 的 List 不得加粗：${JSON.stringify(bashLines[3])}`);
-	// 差别**只在**加粗这一个标记上
+	for (const [row, verb] of [[bashLines[1]!, "Search"], [bashLines[2]!, "Find"], [bashLines[3]!, "List"]] as const) {
+		assert.equal(verbColorSlot(row, verb), "mdCode", `bash 的 ${verb} 应为 mdCode：${JSON.stringify(row)}`);
+		assert.equal(verbIsBold(row, verb), false, `bash 的 ${verb} 不得加粗：${JSON.stringify(row)}`);
+	}
 	assert.deepEqual(bashLines.map(plain), nativeLines.map(plain));
+});
+
+test("颜色：bash 折叠行的行首动词用 mdCode 槽（用户 2026-12-17 定）", { skip }, () => {
+	// 用户说的「markdown 正文中的关键字的颜色」= markdown 渲染器给行内代码上色的 `mdCode` 槽
+	//（pi 没有 `mdKeyword`）：非加粗（bash 折叠）那几行的行首词 —— Search / Find / List / Size / Read / Git … ——
+	// 用这个蓝色，其余路径 / 模式仍是正文色。原生那一行仍只加粗。
+	pi!.initTheme("pi-coder-1337", false);
+	const KEYWORD = "\u001b[38;2;99;168;248m"; // pi-coder-1337 的 mdCode = vars.mdCodeBlue = #63a8f8
+	const OFF = "\u001b[39m";
+
+	// ① bash 折叠的 Search / Find / List / Size / Read 都只给行首词上色
+	reset();
+	const cmds = ["grep -n a f1.ts", "find src -name '*.ts'", "ls -la src", "du -sh src", "cat f1.ts"];
+	const expected = ["Search", "Find", "List", "Size", "Read"];
+	const calls = cmds.map((command, i) => ({ type: "toolCall", id: `k${i}`, name: "bash", arguments: BASH(command) }));
+	replay(calls);
+	const bashLines = renderBlockRaw("bash", "k0", BASH(cmds[0]));
+	bashLines.forEach((line, i) => {
+		const word = expected[i - 1];
+		if (!word) return; // 组头
+		assert.ok(plain(line).trimStart().replace(/^└ /, "").startsWith(word), `行首应是 ${word}：${JSON.stringify(plain(line))}`);
+		assert.ok(line.includes(`${KEYWORD}${word}${OFF}`), `bash 的 ${word} 应为 mdCode：${JSON.stringify(line)}`);
+		assert.equal(line.split(KEYWORD).length - 1, 1, `只有行首词上色：${JSON.stringify(line)}`);
+		assert.equal(verbIsBold(line, word), false, `bash 的 ${word} 仍不加粗：${JSON.stringify(line)}`);
+	});
+
+	// ② 原生那一行走字符串色、不加粗，且不上 mdCode 色（两个槽互斥）
+	reset();
+	const args = { pattern: "a", path: "f1.ts" };
+	replay([{ type: "toolCall", id: "n1", name: "grep", arguments: args }]);
+	const nativeLine = renderBlockRaw("grep", "n1", args)[1]!;
+	assert.equal(verbColorSlot(nativeLine, "Search"), "syntaxString", `原生 Search 应为字符串色：${JSON.stringify(nativeLine)}`);
+	assert.equal(verbIsBold(nativeLine, "Search"), false, `原生 Search 不得加粗：${JSON.stringify(nativeLine)}`);
+	assert.ok(!nativeLine.includes(KEYWORD), `原生行不该再上 mdCode 色：${JSON.stringify(nativeLine)}`);
+
+	// ③ 折行续行不重画动词 → 也不上色（只有首行带行首词）
+	reset();
+	const longArgs = { pattern: "x".repeat(48), path: "/Users/bachi/jaylli/litellm-any/clients/pi/extensions/explored-group/a-very-long-file-name.ts" };
+	replay([{ type: "toolCall", id: "w1", name: "bash", arguments: BASH(`grep -n ${longArgs.pattern} ${longArgs.path}`) }]);
+	const wrapped = renderBlockRaw("bash", "w1", BASH(`grep -n ${longArgs.pattern} ${longArgs.path}`), 30).slice(1);
+	assert.ok(wrapped.length >= 2, `应折成多行：${JSON.stringify(wrapped.map(plain))}`);
+	assert.equal(wrapped.filter((l) => l.includes(KEYWORD)).length, 1, `mdCode 色只落在首行：${JSON.stringify(wrapped.map(plain))}`);
 });
 
 test("颜色：Search 行里的 `in` 用 dim（原生与 bash 折叠的 Search 都一样）", { skip }, () => {
@@ -771,7 +824,8 @@ test("颜色：Search 行里的 `in` 用 dim（原生与 bash 折叠的 Search �
 	const bare = line.replace(`  ${DIM}└ ${OFF}`, "  └ ");
 	assert.ok(bare.includes(`${DIM}in${OFF}`), `原生 Search 的 in 应为 dim：${JSON.stringify(line)}`);
 	assert.equal(bare.split(DIM).length - 1, 1, `除结构符外 dim 只该落在 \`in\` 一处：${JSON.stringify(line)}`);
-	assert.ok(verbIsBold(line, "Search"), `动词仍应加粗：${JSON.stringify(line)}`);
+	assert.equal(verbColorSlot(line, "Search"), "syntaxString", `原生动词应为字符串色：${JSON.stringify(line)}`);
+	assert.equal(verbIsBold(line, "Search"), false, `原生动词不得加粗：${JSON.stringify(line)}`);
 
 	// bash 折叠出来的同一句话：`in` 一样是 dim，但动词不加粗
 	reset();
@@ -781,6 +835,7 @@ test("颜色：Search 行里的 `in` 用 dim（原生与 bash 折叠的 Search �
 	assert.equal(plain(bashLine), '  └ Search "auth" in proxy/');
 	const bashBare = bashLine.replace(`  ${DIM}└ ${OFF}`, "  └ ");
 	assert.ok(bashBare.includes(`${DIM}in${OFF}`), `bash 的 Search 同样该压暗 in：${JSON.stringify(bashLine)}`);
+	assert.equal(verbColorSlot(bashLine, "Search"), "mdCode", `bash 动词应为 mdCode：${JSON.stringify(bashLine)}`);
 	assert.equal(verbIsBold(bashLine, "Search"), false, `bash 的动词仍不加粗：${JSON.stringify(bashLine)}`);
 
 	// 模式里自带 ` in ` 时不认错分隔符（贪婪匹配最后一个 `" in `）
@@ -806,7 +861,8 @@ test("缩略：原生 Search 超宽时砍头保尾缩成一行，不再折行（
 	const body = lines.slice(1);
 	assert.equal(body.length, 1, `60 列下应缩成一行、不折行：${JSON.stringify(lines.map(plain))}`);
 	assert.equal(plain(body[0]!), '  └ Search "bashOutput" in …y-long-file-name-for-wrapping.ts');
-	assert.ok(verbIsBold(body[0]!, "Search"), `动词仍要加粗：${JSON.stringify(body[0])}`);
+	assert.equal(verbColorSlot(body[0]!, "Search"), "syntaxString", `动词仍走字符串色：${JSON.stringify(body[0])}`);
+	assert.equal(verbIsBold(body[0]!, "Search"), false, `动词不加粗：${JSON.stringify(body[0])}`);
 	// 模式段绝不动：缩它是改语义，不是排版
 	assert.ok(plain(body[0]!).includes('"bashOutput"'), "模式不得被缩");
 });
@@ -819,8 +875,8 @@ test("缩略：缩到地板仍装不下才折行，续行不重画动词", { ski
 	replay([{ type: "toolCall", id: "w2", name: "grep", arguments: args }]);
 	const body = renderBlockRaw("grep", "w2", args, 30).slice(1);
 	assert.ok(body.length >= 2, `超长模式 + 30 列应折成多行：${JSON.stringify(body.map(plain))}`);
-	// search / list 条目**不重画动词**（与 read 的续行相反），所以整块只该有一行带加粗动词
-	assert.equal(body.filter((l) => verbIsBold(l, "Search")).length, 1, `只有第一行该带加粗动词：${JSON.stringify(body.map(plain))}`);
+	// search / list 条目**不重画动词**（与 read 的续行相反），所以整块只该有一行带着色动词
+	assert.equal(body.filter((l) => verbColorSlot(l, "Search") === "syntaxString").length, 1, `只有第一行该带着色动词：${JSON.stringify(body.map(plain))}`);
 	for (const row of body.slice(1)) {
 		assert.ok(!plain(row).includes("Search"), `续行不得重画动词：${JSON.stringify(plain(row))}`);
 	}
@@ -872,7 +928,7 @@ test("缩略：单文件与后一个文件同行时，各自独立缩略、不�
 	assert.ok(!narrow.some((l) => /z, b\.ts/.test(l)), `不得出现 z, b.ts 缝合：${JSON.stringify(narrow)}`);
 });
 
-test("缩略：read 合并行里的多条路径相对平均地缩，续行的 Read 仍加粗", { skip }, () => {
+test("缩略：read 合并行里的多条路径相对平均地缩，续行的 Read 仍走字符串色", { skip }, () => {
 	// 用户 2026-10-27 定：一行里多个文件时**相对平均**地缩这多条路径，直到不折行。
 	reset();
 	const long = (n: string): string => `/Users/bachi/jaylli/litellm-any/clients/pi/extensions/explored-group/a-very-long-file-name-${n}.ts`;
@@ -884,7 +940,8 @@ test("缩略：read 合并行里的多条路径相对平均地缩，续行的 Re
 	const lines = renderBlockRaw("read", "l1", READ(long("a")), 80);
 	const readRows = lines.filter((l) => plain(l).includes("Read "));
 	assert.equal(readRows.length, 1, `80 列下三个长名应缩成一行：${JSON.stringify(lines.map(plain))}`);
-	assert.ok(readVerbIsBold(readRows[0]!), `Read 要加粗：${JSON.stringify(plain(readRows[0]!))}`);
+	assert.equal(verbColorSlot(readRows[0]!, "Read"), "syntaxString", `Read 要带字符串色：${JSON.stringify(plain(readRows[0]!))}`);
+	assert.equal(readVerbIsBold(readRows[0]!), false, `Read 不再加粗：${JSON.stringify(plain(readRows[0]!))}`);
 	const paths = plain(readRows[0]!).replace("  └ Read ", "").split(", ");
 	assert.equal(paths.length, 3, `三个文件都要在：${JSON.stringify(paths)}`);
 	for (const p of paths) assert.ok(p.startsWith("…"), `每条都该缩略：${JSON.stringify(p)}`);
@@ -892,12 +949,13 @@ test("缩略：read 合并行里的多条路径相对平均地缩，续行的 Re
 	const widths = paths.map((p) => p.length);
 	assert.ok(Math.max(...widths) - Math.min(...widths) <= 2, `三条应被压到相近长度：${JSON.stringify(widths)}`);
 
-	// 窄到必须分行时：每个文件一行，每行的 Read 都要加粗
+	// 窄到必须分行时：每个文件一行，每行的 Read 都走字符串色
 	const narrow = renderBlockRaw("read", "l1", READ(long("a")), 20);
 	const narrowRows = narrow.filter((l) => plain(l).includes("Read "));
 	assert.equal(narrowRows.length, 3, `20 列下应一行一个文件：${JSON.stringify(narrow.map(plain))}`);
 	for (const row of narrowRows) {
-		assert.ok(readVerbIsBold(row), `每一行的 Read 都要加粗：${JSON.stringify(plain(row))}`);
+		assert.equal(verbColorSlot(row, "Read"), "syntaxString", `每一行的 Read 都要带字符串色：${JSON.stringify(plain(row))}`);
+		assert.equal(readVerbIsBold(row), false, `每一行的 Read 都不加粗：${JSON.stringify(plain(row))}`);
 	}
 });
 
@@ -941,7 +999,8 @@ test("回归：回放历史（resume / fork）也要断组，不得整段并成�
 		{ type: "thinking", text: "a" },
 		{ type: "toolCall", id: "H1", name: "bash", arguments: BASH("grep -n a f1.ts") },
 		{ type: "toolCall", id: "H2", name: "read", arguments: READ("/a/one.ts") },
-		// 下一条 assistant 消息：thinking 断组
+		// 下一条 assistant 消息：旁白断组（thinking 2026-12-17 起不再断组）
+		{ type: "text", text: "换个方向查 b。" },
 		{ type: "thinking", text: "b" },
 		{ type: "toolCall", id: "H3", name: "bash", arguments: BASH("grep -n b f2.ts") },
 	];
@@ -949,7 +1008,7 @@ test("回归：回放历史（resume / fork）也要断组，不得整段并成�
 	replay(history.slice(0, 3));
 	replay(history.slice(3));
 	assert.equal(registry!.groupOf("H2")?.leaderId, "H1", "同一条消息里的 Search 与 Read 合一块");
-	assert.equal(registry!.groupOf("H3")?.leaderId, "H3", "下一条消息的 thinking 必须断组（不得整段并一块）");
+	assert.equal(registry!.groupOf("H3")?.leaderId, "H3", "历史里的旁白必须断组（不得整段并一块）");
 });
 
 test("混来源：同一块里原生 Read 与 bash 转义 Read 分行，加粗只落在原生那行", { skip }, () => {
@@ -973,11 +1032,12 @@ test("混来源：同一块里原生 Read 与 bash 转义 Read 分行，加粗�
 		"    Read /a/second.ts, /a/third.ts", // 两个原生 read 合并
 		"    Read /a/fourth.ts", // 又回到 bash：换行重新写动词
 	]);
-	// 加粗只落在原生那一行（第二行），bash 的两行都不加粗
+	// 着色只落在原生那一行（第二行）：syntaxString；bash 的两行走 mdCode
 	const lines = renderBlockRaw("bash", "c1", content[0]!.arguments);
-	assert.equal(readVerbIsBold(lines[1]!), false, "第一行是 bash 转义，不该加粗");
-	assert.equal(readVerbIsBold(lines[2]!), true, "第二行是原生 read，应加粗");
-	assert.equal(readVerbIsBold(lines[3]!), false, "第三行又是 bash 转义，不该加粗");
+	assert.equal(verbColorSlot(lines[1]!, "Read"), "mdCode", "第一行是 bash 转义，应为 mdCode");
+	assert.equal(verbColorSlot(lines[2]!, "Read"), "syntaxString", "第二行是原生 read，应为字符串色");
+	assert.equal(verbColorSlot(lines[3]!, "Read"), "mdCode", "第三行又是 bash 转义，应为 mdCode");
+	for (const row of lines.slice(1)) assert.equal(readVerbIsBold(row), false, `列内都不再靠加粗区分：${JSON.stringify(plain(row))}`);
 });
 
 test("家族已取消：原生 read 与 bash 转义 Read 现在同组（旧规则的反向断言）", { skip }, () => {
@@ -1287,7 +1347,7 @@ test("回归：只给 offset / 只给 limit 时行号也得看得见（对齐 pi
 	}
 });
 
-test("render：glob 的行首动词是加粗的 Glob（原生工具）", { skip }, () => {
+test("render：glob 的行首动词是字符串色的 Glob（原生工具）", { skip }, () => {
 	// 不直接 import `render.ts` 的 `nativeVerbFor`：它 import 了 pi-tui，从 `node --test`
 	// 里解析不到（loader alias 只在 pi 的加载器里生效）。改为走真实渲染路径断言结果。
 	reset();
@@ -1295,7 +1355,8 @@ test("render：glob 的行首动词是加粗的 Glob（原生工具）", { skip 
 	const raw = renderBlockRaw("glob", "b", { pattern: "**/*.ts", path: "clients/pi" });
 	const row = raw.find((line) => plain(line).includes("Glob"))!;
 	assert.ok(row, `没找到 Glob 行：${JSON.stringify(raw.map(plain))}`);
-	assert.ok(verbIsBold(row, "Glob"), `Glob 应当加粗：${JSON.stringify(plain(row))}`);
+	assert.equal(verbColorSlot(row, "Glob"), "syntaxString", `Glob 应为字符串色：${JSON.stringify(plain(row))}`);
+	assert.equal(verbIsBold(row, "Glob"), false, `Glob 不再加粗：${JSON.stringify(plain(row))}`);
 });
 
 test("render：连续 glob + grep 并进同一个 Explored，且 glob 不切断分组", { skip }, () => {
@@ -1520,18 +1581,19 @@ test("回归：同一条消息里 [只读, edit, 只读] 仍要断开（流式�
 
 test("回归：两条都以 thinking 开头的消息不得被误认成同一条", { skip }, () => {
 	// `sameMessage` 靠「第 done-1 个块还是不是同一个」认「同一条消息的追加」。
-	// 旧 `blockKey` 对 thinking / text 只取类型 ⇒ 上条停在 thinking 之后、下一条也以 thinking
-	// 开头时会被误认成同一条，新消息开头那个 Thought 的断组就被跳过了。
+	// 旧 `blockKey` 对 text 只取类型 ⇒ 上条停在 text 之后、下一条也以同类型 text 开头时会被误认成
+	// 同一条，新消息里那个断组的块就被跳过了。2026-12-17 起 thinking 不再断组，所以用**旁白 text**
+	// 来守同一条闸（blockKey 带正文长度，长度不同才能区分开）。
 	reset();
 	replay([
 		{ type: "thinking", thinking: "第一段思考" },
-		{ type: "toolCall", id: "H1", name: "read", arguments: READ("/a.ts") },
+		{ type: "text", text: "第一句" },
 	]);
 	replay([
-		{ type: "thinking", thinking: "第二段思考，长度不同" },
+		{ type: "text", text: "第二句更长一些的话" },
 		{ type: "toolCall", id: "H2", name: "read", arguments: READ("/b.ts") },
 	]);
-	assert.equal(registry!.groupOf("H2")?.leaderId, "H2", "新消息的 Thought 必须断组");
+	assert.equal(registry!.groupOf("H2")?.leaderId, "H2", "新消息里第一条就是旁白，必须被重放到并断组");
 });
 
 test("回归：重放再次经过已登记的块时，open 组必须跟着它走", { skip }, () => {

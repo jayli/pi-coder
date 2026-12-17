@@ -15,6 +15,7 @@ import { STATUS_KEY as BACKGROUND_DOCK_STATUS_KEY } from "../background-tasks/st
 import { REPORTING_LABEL, REPORTING_STATUS_KEY } from "../voice/status.ts";
 // rewind 的保留 status key：有后台任务在跑时，这条（`◆ N checkpoints`）从第二行让位（用户 2026-12-05 定）。
 import { STATUS_KEY as REWIND_STATUS_KEY } from "../rewind/status.ts";
+import { PROMPT_STATUS_KEY, WORKING_STATS_STATUS_KEY } from "../working-indicator/prompt-status.ts";
 
 /** pi 的 Theme.fg 子集（方法声明双变，真实 Theme 可直接赋值）。 */
 export interface StatuslineTheme {
@@ -60,6 +61,14 @@ export interface StatuslineState {
 	activeTools: Map<string, number>;
 	/** undefined = 还没读到 / 不在 git 仓库。 */
 	diffStat: DiffStat | undefined;
+	/** 空闲占位 Tip 的轮换序号；任务结束后由 index.ts 递增。 */
+	tipIndex: number;
+	/**
+	 * 本轮 Prompt 已确定的起点（0 起始的可见列号）、当时的终端宽度与文本。
+	 * 文本不变时（计时 / token 读数变化）位置粘住，只在读数撞上时右移、读数缩短不回跳；
+	 * 文本变化时（如异步摘要替换了较长的原文）按新文本宽度重新贴右。
+	 */
+	promptAnchor?: { width: number; column: number; text: string };
 }
 
 export const SEPARATOR = " | ";
@@ -111,8 +120,44 @@ export const MODEL_ICON = "\u{1f17c}";
 export const BRANCH_ICON = "\u15cc";
 /** 行首缩进：整行不顶格。 */
 export const LEADING_INDENT = " ";
+/**
+ * 第三行的固定树形缩进：`   └ `（一格公共缩进 + 两格树枝缩进）。
+ * 无论任务是运行中、空闲 Tip，还是只有 Prompt，第三行都保留这个层级标识。
+ */
+export const CONTEXT_TREE_PREFIX = `${LEADING_INDENT}  └ `;
 /** 本扩展自己的 setStatus key（清残留用，渲染时也跳过）。 */
 export const STATUSLINE_KEY = "statusline";
+export const PROMPT_LABEL = "Prompt:";
+export const TIP_LABEL = "Tip:";
+/** working-stats 只有时间时的前缀图标（用户 2026-12-17 定：从 `⏲` U+23F2 换成 `◴` U+25F4）。 */
+export const WORKING_TIME_ICON = "\u25f4";
+/** working-stats 带 token 读数时的前缀图标（用户 2026-12-17 定：从 `⚡︎` U+26A1+VS15 换成 `ϟ` U+03DF）。 */
+export const WORKING_TOKEN_ICON = "\u03df";
+
+/**
+ * 空闲时第三行的英文短提示。都指向本仓库真实注册的命令；每次任务结束轮换一条，首屏固定展示
+ * 第一条。数组内容刻意保持短句，窄终端由统一出口从尾部补 `…`，绝不折行。
+ */
+export const STATUS_TIPS = [
+	"Save time on follow-ups: /recap summarizes the current conversation.",
+	"Keep experiments isolated with /worktree new <name>.",
+	"Mistyped a direction? /rewind restores an earlier prompt and its code state.",
+	"Let a completion condition drive the work with /goal <condition>.",
+	"Review long-running work with /background, then inspect or stop one task.",
+	"Plan risky changes before editing with /plan.",
+	"Use /tasks to inspect or clear the current task list.",
+	"Pre-approve a safe delete scope with /sandbox-boundary allow <path>.",
+	"Hear concise turn summaries with /voice on.",
+	"Check the active permission mode with /plan-status.",
+	"Running low on context? /compact shrinks it; /compact <focus> steers what stays.",
+	"Let /init analyze the repo and write or refresh its memory file.",
+	"Inspect or toggle auto-memory with /memory.",
+	"Switch models on the fly with /model, or reasoning depth with /thinking.",
+	"Branch the conversation with /fork, /tree, or /clone without losing the original.",
+	"Pick up an earlier conversation with /resume.",
+	"Save a session as markdown or jsonl with /export.",
+	"Forget a shortcut? /hotkeys lists them all.",
+] as const;
 /**
  * 强制排在最前面的 status key，按这个数组的顺序排；不在表里的按注册顺序跟在后面。
  *
@@ -152,13 +197,18 @@ export function formatMainLine(
 }
 
 /**
- * footer 的完整输出：一个主行（+ 可选状态行 + 可选后台任务 dock 行），行首恒缩进一格，
- * 超长只截断省略、绝不折行。`truncate` / `measure` 由 index.ts 注入 pi-tui 的
+ * footer 的完整输出：主行 + 可选状态行 + 固定的上下文第三行，行首恒缩进一格，超长只
+ * 截断省略、绝不折行。`truncate` / `measure` 由 index.ts 注入 pi-tui 的
  * `truncateToWidth` / `visibleWidth`（ANSI / 宽字符安全），这样这条关键约定也能在单测里直接断言。
  *
  * dock 行（background-tasks 的保留键）**不再独占最后一行**（用户 2026-12-05 定）：它接在第二行
  * 尾巴上（`<状态区> | ⚙ bg_1 running 12s · <命令>`）一直顶到行尾，超宽部分由行尾的 `…` 折叠。
- * 所以 footer 恒两行，不再占第三行区域。段间用 ` | `（与主行同一套，用户 2026-12-13 定的）。
+ * dock 仍接在第二行尾。第三行固定以树形前缀 `   └ ` 开头（用户 2026-12-17 定）：任务运行时
+ * 左侧显示时长 · token 读数（无括号、muted，如 `◴ 0m 23s` / `ϟ 0m 23s · ↓ 4550 tokens`），
+ * 右侧显示 `Prompt: …`（标签 accent、正文 dim；正文末尾恒有一个 `…`）；空闲时显示
+ * 左对齐的英文 `Tip: …`。Prompt 文本沿用原先 spinner 摘要的半屏上限；文本不变时位置粘住，
+ * 左侧读数增长到撞上时才右移、读数缩短不回跳；文本变化（如异步摘要替换较长的原文）后按新
+ * 正文宽度重新贴右；所有内容都在本行内从尾部截断。
  *
  * **有 dock 时 `rewind` 的 `◆ N checkpoints` 让位**（用户 2026-12-05 定的规则：有任务就隐藏）：
  * 它是最能掉的那段信息（数值随时可看 `/rewind`），位置直接给 dock。
@@ -191,16 +241,116 @@ export function composeFooterLines(
 	// 行宽计算会当成超宽行报错。行内缩进是发布侧的，这里只补 LEADING_INDENT。
 	//（background-tasks 的 dock 现在恒为单行，这条分支保留给带多行的发布值。）
 	for (const row of dockRows.slice(1)) lines.push(`${LEADING_INDENT}${row}`);
+	lines.push(formatContextLine(theme, git, state, width, truncate, measure));
 	// 主行已经由 `renderMainLine` 收到宽度内（且已按需把计数钉到右边界），不能再截一道 ——
 	// 截两道会把 `…` 盖在计数上，正好是本轮要消灭的行为。
 	return lines.map((line, index) => (index === 0 ? line : truncate(line, width, ELLIPSIS)));
 }
 
 /**
+ * 第三行：固定以 `   └ ` 树形前缀开头。有回合在跑时，左侧展示 working-indicator 发布的
+ * 时长 · token 读数（无括号、muted），右侧展示 Prompt 摘要（标签 accent、正文 dim、靠右）；
+ * 空闲时展示一条命令 Tip（标签 accent、正文 dim）。
+ *
+ * Prompt 仍受半屏上限约束（沿用原 spinner 行尾摘要的长度口径），首次出现时靠右；之后
+ * 文本不变时位置粘住：左侧读数增长到撞上时才右移，读数缩短不回跳；文本变化（如异步摘要
+ * 替换较长的原文）后按新正文宽度重新贴右。正文末尾恒有一个 `…`，没有语法上的右侧留白。
+ * Tip 可用整行余宽并保持左对齐。所有内容都先收进行宽，再由 `composeFooterLines` 的出口
+ * 兜底一次，因而永远不会折行。
+ */
+function formatContextLine(
+	theme: StatuslineTheme,
+	git: StatuslineGitSource,
+	state: StatuslineState,
+	width: number,
+	truncate: (text: string, width: number, ellipsis: string) => string,
+	measure: (text: string) => number,
+): string {
+	const statuses = git.getExtensionStatuses();
+	const prompt = singleLine(statuses.get(PROMPT_STATUS_KEY) ?? "");
+	const workingStats = singleLine(statuses.get(WORKING_STATS_STATUS_KEY) ?? "");
+	const tip = STATUS_TIPS[Math.abs(Math.floor(state.tipIndex ?? 0)) % STATUS_TIPS.length] ?? STATUS_TIPS[0];
+	const treePrefix = CONTEXT_TREE_PREFIX.replace("└", () => dim(theme, "└"));
+	if (!state.streaming) state.promptAnchor = undefined;
+	if (state.streaming) {
+		const prefix = `${theme.fg("accent", PROMPT_LABEL)} `;
+		const prefixWidth = measure(`${PROMPT_LABEL} `);
+		// 左侧永远是树形前缀 +（可选）读数；读数前带状态图标、无括号、整段 muted。
+		const statsText =
+			workingStats === ""
+				? ""
+				: `${workingStats.includes("tokens") ? WORKING_TOKEN_ICON : WORKING_TIME_ICON} ${workingStats}`;
+		const leftContent =
+			statsText === "" ? treePrefix : `${treePrefix}${theme.fg("muted", statsText)}`;
+		const leftWidth = measure(leftContent);
+		const bodyMaxWidth = Math.max(0, Math.floor(width / 2));
+		const existingAnchor =
+			state.promptAnchor?.width === width && state.promptAnchor.text === prompt
+				? state.promptAnchor.column
+				: undefined;
+		// 没记录锚点时，按 Prompt 自己的宽度靠右定一个初始位置；它刻意不计入左侧读数，
+		// 所以计时 / token 的常规变化不会影响起点。无 Prompt 的占位帧不记锚点，等真实文本
+		// 到来时再定，避免恢复会话里占位 `…` 把长 Prompt 永久挤在最右一列。
+		const initialBodyBudget = Math.min(bodyMaxWidth, Math.max(0, width - prefixWidth));
+		const initialBody = formatPromptBody(prompt, initialBodyBudget, truncate, measure);
+		const preferredStart = Math.max(
+			0,
+			width - prefixWidth - (prompt === "" ? 1 : measure(initialBody)),
+		);
+		const promptStart = Math.min(
+			width,
+			Math.max(existingAnchor ?? preferredStart, leftWidth + 1),
+		);
+		// 至少给 Prompt 留 `Prompt: ` + 末尾那一个 `…`；连这个都放不下时左侧读数优先。
+		const minPromptWidth = prefixWidth + 1;
+		if (promptStart + minPromptWidth > width) {
+			return truncate(leftContent, width, ELLIPSIS);
+		}
+		if (prompt !== "" || existingAnchor !== undefined) {
+			state.promptAnchor = { width, column: promptStart, text: prompt };
+		}
+		// 正文继续受原 spinner 摘要的半屏上限约束。它始终以 `…` 收尾：没超宽时主动补一个，
+		// 被截断时由 truncate 留下一个，绝不叠成 `……`。末尾不再补任何右侧空白。
+		const bodyBudget = Math.min(bodyMaxWidth, Math.max(0, width - promptStart - prefixWidth));
+		const fitted = formatPromptBody(prompt, bodyBudget, truncate, measure);
+		const content = `${prefix}${dim(theme, fitted)}`;
+		const gap = " ".repeat(Math.max(1, promptStart - leftWidth));
+		return `${leftContent}${gap}${content}`;
+	}
+
+	const prefix = `${treePrefix}${theme.fg("accent", TIP_LABEL)} `;
+	const available = Math.max(0, width - measure(prefix));
+	// Tip 没有半屏上限，但保留第三行固定的树形缩进与层级标识。
+	const fitted = available > 0 ? truncate(tip, available, ELLIPSIS) : "";
+	return truncate(`${prefix}${dim(theme, fitted)}`, width, ELLIPSIS);
+}
+
+/**
+ * Prompt 正文的显示值。行尾恒有一个 `…`；放得下时主动补，放不下时让注入的 `truncate`
+ * 留下一个。先清掉原文自带的尾部省略号，避免模型摘要以 `…` 结尾时叠出 `……`。
+ */
+function formatPromptBody(
+	text: string,
+	maxWidth: number,
+	truncate: (text: string, width: number, ellipsis: string) => string,
+	measure: (text: string) => number,
+): string {
+	if (maxWidth <= 0) return "";
+	const tailed = `${text.replace(/(?:…)+$/u, "")}${ELLIPSIS}`;
+	if (measure(tailed) <= maxWidth) return tailed;
+	return truncate(tailed, maxWidth, ELLIPSIS);
+}
+
+/** footer 发布值来自别的扩展；先折成单行，保证一个换行也不会把固定行数撑大。 */
+function singleLine(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
+/**
  * 把 dock 值拆成 footer 行：空值 / 全空白 → 空数组（发布侧停表前的最后一帧），否则去掉纯空行。
  *
  * 值可以带**一个换行**（发布侧多行的兼容；background-tasks 的 dock 现在恒为单行）。
- * inline 之后第一行并进第二行、剩下的行各自成行；其余时候 footer 恒两行。
+ * inline 之后第一行并进第二行、剩下的行各自成行；这些兼容行都排在固定 Prompt/Tip 行之前。
  */
 function readDockRows(value: string | undefined): string[] {
 	if (value === undefined) return [];
@@ -263,11 +413,13 @@ function pinDiffStat(
 
 /**
  * 第二行：其它扩展 `ctx.ui.setStatus()` 的文本（模式指示 / cwd / rewind checkpoint …）。
- * 自带 ANSI 的原样渲染（那些扩展已经自己配过色），没色的统一给 muted。
+ * 自带 ANSI 的原样渲染（那些扩展已经自己配过色），没色的统一给 muted；cwd 的路径正文例外，
+ * 走与代码字符串相同的 `syntaxString`，图标仍保持 muted。
  *
  * 顺序：先按 `STATUS_PRIORITY`（模式指示排行首），其余按注册顺序。
  *
- * 三个保留键在这里被**跳过**：后台任务 dock 由 `composeFooterLines` 接在第二行尾部
+ * 五个保留键在这里被**跳过**：后台任务 dock 由 `composeFooterLines` 接在第二行尾部，
+ * Prompt 摘要与时长 · token 读数独占第三行（`formatContextLine`）——
  * （所以不占 5 条预算、也不在自己那行里被 cwd 挤掉），口播的 `reporting` 由主行
  * 末段渲染（`formatStateSegment`）—— 不跳过它们就会同一件事显示两遍。
  *
@@ -284,6 +436,8 @@ export function formatExtensionStatuses(
 			key !== STATUSLINE_KEY &&
 			key !== BACKGROUND_DOCK_STATUS_KEY &&
 			key !== REPORTING_STATUS_KEY &&
+			key !== PROMPT_STATUS_KEY &&
+			key !== WORKING_STATS_STATUS_KEY &&
 			!(options.hideRewind && key === REWIND_STATUS_KEY) &&
 			value.trim().length > 0,
 	);
@@ -298,13 +452,31 @@ export function formatExtensionStatuses(
 		.sort((a, b) => rank(a.entry[0]) - rank(b.entry[0]) || a.index - b.index)
 		.map((wrapped) => wrapped.entry);
 
-	const visible = ordered.slice(0, MAX_STATUS_ITEMS).map(([, value]) => {
+	const visible = ordered.slice(0, MAX_STATUS_ITEMS).map(([key, value]) => {
 		// 预着色的文案不碰（它自己定了版式）；纯文本先缩 home 再上色。
 		if (hasAnsi(value)) return value;
 		const text = abbreviateHome(value.trim(), options.home);
+		if (key === "cwd") return formatCwdStatus(theme, text);
 		return theme.fg("muted", text);
 	});
 	return visible.join(dim(theme, SEPARATOR));
+}
+
+/** cwd status 的图标继续走 muted，路径正文改用代码字符串色 `syntaxString`。 */
+function formatCwdStatus(theme: StatuslineTheme, text: string): string {
+	if (text === "") return text;
+	// 没有图标时（PI_CWD_ICON=""）整段就是路径；不要按空白把带空格的目录名切坏。
+	if (text.startsWith("/") || text.startsWith("~") || text.startsWith(".")) {
+		return theme.fg("syntaxString", text);
+	}
+	const separator = text.search(/\s/);
+	if (separator === -1) return theme.fg("muted", text);
+	const icon = text.slice(0, separator);
+	const rest = text.slice(separator);
+	const path = rest.trimStart();
+	if (path === "") return theme.fg("muted", text);
+	const spacing = rest.slice(0, rest.length - path.length);
+	return `${theme.fg("muted", icon)}${spacing}${theme.fg("syntaxString", path)}`;
 }
 
 /** `formatExtensionStatuses` 的可选项（两个都是用户 2026-12-05 要的行为）。 */

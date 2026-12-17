@@ -9,7 +9,7 @@
  *     不可能（清除并记录失败）。
  *   - 防呆：连续几轮模型只用文字回应、不调任何工具 = 无进展 → 停循环、警告、
  *     **goal 保留**（"stops the loop, prints a warning, and returns control to you
- *     with the goal still set"）；后台有子代理/后台命令在跑 → 本轮跳过评估。
+ *     with the goal still set"）。
  *   - resume 恢复 goal 但**重置轮数计时**；`/goal clear` 清除；`/clear` 新会话清除。
  *   - 条件上限 4000 字符。
  *
@@ -149,11 +149,7 @@ export function countNoProgressStreak(messages: readonly GateMessage[]): number 
 }
 
 /**
- * 本轮要不要评估。
- *
- * 后台子代理在跑的跳过判定放在 index.ts —— 那需要问 pi-subagents 的 RPC，
- * 不是纯函数能做的（CC："If a subagent or a background shell command is still
- * running when a turn ends, Claude Code skips the evaluation for that turn"）。
+ * 本轮要不要评估（纯函数）。
  */
 export function decideGoalGate(state: GoalState, messages: readonly GateMessage[], config: GoalConfig): GoalGateAction {
 	if (!hasGoal(state)) return { action: "none" };

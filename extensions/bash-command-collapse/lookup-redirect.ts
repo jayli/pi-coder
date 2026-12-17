@@ -328,15 +328,6 @@ function splitPipeline(segment: string): string[] {
 		// 它刚被拦下的那条路上原地挪了一步。剩下能到 `find` 的只有 `fd`、以及带 `-iname` /
 		// `-type d` 这些 glob 表达不了的形态。
 		//
-		// 子代理会话不用在这里防：`bash-command-collapse.ts` 的 gate 在调 `detectBashLookup`
-		// **之前**就用 `isSubagentSession(env, sessionFileOf(ctx))` 把子会话整个跳过了。
-		// 跳过的依据是历史实测（2026-10-23 super-dingding 会话）：12 个 worker 子代理
-		// 被拦 64 次，每次白烧一轮（worker 均 9.6s）却没改用原生工具 —— 只会说一句
-		// 「我改」再重试。注意这**不是**因为它们读不到规则：白名单里的 `core-rules`
-		// 会注入 AGENTS.core.md，Tool choice 段它们读得到（2026-10-24 实测子会话的
-		// custom_message 含该段）。
-		// （2026-10-24 起 `subagents.defaultExtensions` 已把 `glob-tool/` 加进白名单，
-		// 子代理的工具集里有 `glob`；但 gate 跳过子会话的口径不变。）
 		if (verb === "find" && hasName && onlyFiles) {
 			const nameIdx = args.findIndex((t) => t === "-name");
 			const pattern = nameIdx >= 0 ? globPatternFromName(unquote(args[nameIdx + 1] ?? "")) : undefined;
@@ -588,53 +579,4 @@ export function renderLookupRedirect(redirect: LookupRedirect): string {
 		`（这条闸门可用 \`PI_BASH_LOOKUP_GATE=off\` 关闭；复合探查、变换器、写操作、测试命令都不会被拦。）`,
 	);
 	return lines.join("\n");
-}
-
-/**
- * 会话文件路径是否属于 pi-subagents 的子会话。
- *
- * 形状差异（2026-10-23 实测两条路径一致）：
- *   父会话  `sessions/<proj>/<ts>_<id>.jsonl`
- *   子会话  `sessions/<proj>/<ts>_<id>/<runId>/run-N/session.jsonl`
- * 即带 `run-<N>` 目录段、文件名是 `session.jsonl`。
- */
-export function isSubagentSessionFile(sessionFile: unknown): boolean {
-	if (typeof sessionFile !== "string" || sessionFile.length === 0) return false;
-	// 两段一起判，避免把恰好名字叫 session.jsonl 的父会话误判成子会话。
-	return /(^|\/)run-\d+\/session\.jsonl$/.test(sessionFile.replace(/\\/g, "/"));
-}
-
-/**
- * 是否跑在 pi-subagents 的子会话里。
- *
- * 两个判据，任一成立即是子会话：
- *
- * 1. **`PI_SUBAGENT_CHILD=1`** —— pi-subagents 的 async runner 在自己的进程上设
- *    （`runs/background/subagent-runner.js`），其后代进程同样继承。
- * 2. **会话文件落在嵌套子目录** —— 前台派发（`async: false`）的子会话跑在**父进程内**，
- *    没有独立 runner，`PI_SUBAGENT_CHILD` 实测为空（2026-10-23 实测确认）。这时
- *    也不能读 `process.env.PI_SESSION_FILE`：扩展与父会话共用同一个 `process.env`，
- *    读到的是**父会话**的值。必须用 `tool_call` 的 `ctx.sessionManager.getSessionFile()`
- *    （它是绑定到子会话的）—— 所以 `bash-command-collapse.ts` 传的是 ctx 的会话文件，
- *    `env` 只用于单元测试与无 ctx 的调用方。
- *
- * 为什么子会话要关掉单一探查闸：这条闸是给**交互会话**定的规则（用户 2026-10-06
- * 要求「该用原生工具时就用」），但子代理的 `tools` 白名单由它自己的 agent 定义
- * （`reviewer` / `researcher` 根本没有 bash）。注意子代理**并非读不到这条规则**：
- * 它们不继承全局 AGENTS.md（`inheritGlobalContext: false`），但白名单里的 `core-rules`
- * 会注入 AGENTS.core.md 的蒸馏版，Tool choice 段在里面（2026-10-24 实测子会话的
- * custom_message 含该段）。实测
- * （2026-10-23 的 super-dingding 兜底画像化会话）：12 个 worker 子代理被这条闸拦了
- * 64 次，每次白烧一个 turn（worker 均 9.6s）。拦下来得到的不是「它改用原生工具」，
- * 而是「它再花一轮说抱歉」。
- */
-export function isSubagentSession(
-	env: NodeJS.ProcessEnv = process.env,
-	sessionFile?: unknown,
-): boolean {
-	if (env.PI_SUBAGENT_CHILD === "1") return true;
-	if (isSubagentSessionFile(sessionFile)) return true;
-	// 没传 ctx 的会话文件时（单测 / 无 ctx 调用方）退回 env：async 子进程的 bash
-	// 拿到的是注入过的 env，所以 shape 在这里仍然可信。
-	return isSubagentSessionFile(env.PI_SESSION_FILE);
 }

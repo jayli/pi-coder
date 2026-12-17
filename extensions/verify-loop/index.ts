@@ -21,8 +21,8 @@
  * 此后每次回合结束把「条件 + 到目前为止的对话」发给**小快模型**（默认 Haiku，
  * **无工具权限**，"It doesn't run commands or read files independently"）。三裁决：
  * 未达成（继续干，reason 当指导）/ 达成（清除并记录）/ 不可能（清除并记录失败）。
- * 防呆：连续几轮无工具调用 = 无进展 → 停循环、警告、**goal 保留**；后台子代理在跑 →
- * 本轮跳过评估；resume 恢复 goal 但重置轮数计时；`/clear` 新会话清除；条件上限 4000 字符。
+ * 防呆：连续几轮无工具调用 = 无进展 → 停循环、警告、**goal 保留**；
+ * resume 恢复 goal 但重置轮数计时；`/clear` 新会话清除；条件上限 4000 字符。
  *
  * ## pi 落点（源码核实，pi 0.87.1）
  *
@@ -34,7 +34,6 @@
  * | reason 用户可见（"Stop hook feedback"） | 同一条目 `display:true` + `registerMessageRenderer`（`interactive-mode.js:3046` 只对 display 为真的 custom 消息建组件） |
  * | `stop_hook_active` + 8 次上限 | 数投影里已注入的同类消息条数（见下「为什么不用内存计数器」） |
  * | abort / StopFailure 分流 | `event.outcome !== "completed"` 一律跳过（`agent-session.js:333` 按 stopReason 置值） |
- * | 后台任务未结束跳过评估 | 复用 `recap/subagents.ts` 的 `hasActiveSubagentWork(pi.events)`（pi-subagents 进程内 RPC） |
  * | 小快模型评估器 | 一次独立 `ctx.modelRegistry.complete()`，不带工具（recap / working-indicator 已验证的模式） |
  * | 对话序列化 | `serializeConversation(convertToLlm(投影消息))`，两者均从 pi 包根导出 |
  * | goal 跨 resume 保留 | `pi.appendEntry` + `session_start` 从 `getBranch()` 重建（simple-task / plan-mode 同款） |
@@ -85,7 +84,6 @@ import type { AgentBeforeSettleEvent, ExtensionAPI, ExtensionContext, Theme } fr
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
-import { hasActiveSubagentWork } from "../recap/subagents.ts";
 import {
 	buildEvaluatorPrompt,
 	DEFAULT_CONTEXT_CHARS,
@@ -387,10 +385,6 @@ export default function verifyLoop(pi: ExtensionAPI): void {
 			return { entries: [...event.entries, customDraft("goal-halted", renderHaltMessage(goal, gate.streak))] };
 		}
 
-		// CC："If a subagent or a background shell command is still running when a turn
-		// ends, Claude Code skips the evaluation for that turn."
-		if (await subagentsBusy()) return undefined;
-
 		const verdict = await evaluate(ctx, messages, goal.condition);
 		if (verdict === undefined) {
 			// fail-open：评估器坏了不拦回合（CC 的 hook 失败同样不拦）。
@@ -425,14 +419,6 @@ export default function verifyLoop(pi: ExtensionAPI): void {
 			display: true,
 			details: { kind, at: Date.now() } satisfies VerifyLoopDetails,
 		};
-	}
-
-	async function subagentsBusy(): Promise<boolean> {
-		try {
-			return await hasActiveSubagentWork(pi.events);
-		} catch {
-			return false;
-		}
 	}
 
 	async function evaluate(

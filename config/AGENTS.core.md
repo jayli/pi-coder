@@ -29,18 +29,13 @@ Distilled from `~/.pi/agent/AGENTS.md`; must never decay mid-session.
 - **brainstorming and plan mode are either-or**: once you have `read` the `brainstorming` SKILL.md this run, follow that skill's design→approval flow and do not call `enter_plan_mode` (the extension blocks it silently). Not loaded → the gate above applies as usual.
 - Judge the rest by reversibility: naming/wording/internal structure → decide silently; a data shape, public interface, or module boundary → belongs in the plan; deletion, external side effects, or mutually exclusive requirements → stop and ask, once, with concrete options.
 
-## Delegation
-- Invoke subagents only when the current request or an applicable project instruction/skill asks for delegation; depth/thoroughness/research requests do not count. Investigation is done inline by default.
-- Once authorized: plan first, delegate only bounded sidecar tasks that don't block your next step, keep parallel write sets disjoint, keep doing non-overlapping work while children run, never redo delegated work — and actively look for parallel opportunities in the same round (disjoint slices → one child per slice; independent questions out together).
-- Mechanism: one bounded child → `subagent({agent, task})`; keyed children / sequencing / fanout / steering / retry / aggregation → one top-level `subagent` call with `workflowScript`, all children launched inside it (never N ad-hoc calls). Prefer packaged `/prompt-workflow parallel-review | review-loop | parallel-research | parallel-cleanup | gather-context-and-clarify | council`. This is how, not a new authorization.
-
 ## Skills
 - Skills are listed in the system prompt's `<available_skills>` (name / description / absolute `SKILL.md` path); there is no `Skill` tool — loading one means `read`ing that path.
 - A task that clearly matches a skill's description **must** use that skill: `read` its `SKILL.md` before acting, then follow it. Announce which skill and why in one line; skipping an obvious match requires saying why.
 - Check at even a 1% chance, and check **before** any response or action — clarifying questions, exploring code and reading files included. "This is just a simple question" / "let me look at the code first" is the rationalization, not a reason to skip.
 - Process skills set the approach before implementation ones: build X → `brainstorming`; fix a bug → `systematic-debugging`.
 - One design flow per task: `brainstorming` **or** plan mode, never both. Inside plan mode write nothing and commit nothing — the design document comes out of `exit_plan_mode` into `.pi/plans/`, and one-question-at-a-time is `ask_user_question`.
-- Action → tool: todos are `task_set`/`task_update`/`task_get`, subagents are `subagent` (`subagents_enable` first; never invent a `Task` call), completion checks are `/goal`.
+- Action → tool: todos are `task_set`/`task_update`/`task_get`, completion checks are `/goal` (never invent a `Task` call).
 - The user's request wins over any skill's guidelines; a skill never authorizes work outside that request.
 
 ## Communication
@@ -52,7 +47,7 @@ Distilled from `~/.pi/agent/AGENTS.md`; must never decay mid-session.
 
 ## Tool choice
 - `glob` / `grep` / `find` / `ls` / `read` are first-class tools. One single-purpose lookup → the native tool; a compound probe (several answers per call, pipelines, `awk`/`sort`/`jq`, anything that writes) → bash, and do not fragment it.
-- Opening a repo investigation, `glob` the scope first (`gateway/**/*.py`) instead of guessing a path or `grep -r`-ing wide: it costs one call and gives you the file list everything else hangs off. Where `glob` is not in your tool list (some subagents), `find` is the fallback.
+- Opening a repo investigation, `glob` the scope first (`gateway/**/*.py`) instead of guessing a path or `grep -r`-ing wide: it costs one call and gives you the file list everything else hangs off. Where `glob` is not in your tool list (e.g. a restricted child session), `find` is the fallback.
 - `cd <dir> && <lookup>` still counts as a single lookup — the `cd` is navigation and the native tools take `path`.
 - Independent lookups go out as parallel calls, not as one `&&` chain; truncate with `limit`, not `| head`.
 - Native `grep`/`find` respect `.gitignore` (skip `node_modules/`, `dist/`); shell `grep -r` does not — point the native tool's `path` at an ignored tree explicitly. A lookup needing a flag the native tools lack (`grep -v`, `find -mtime`, a counting pipe) still goes to bash, and the gate passes those.

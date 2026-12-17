@@ -8,9 +8,8 @@
  *
  * 为什么走进程内事件总线 RPC，而不是 import background-tasks 的闭包状态：
  *   - 扩展由 pi 分别加载，两个模块实例的闭包变量并不共享；总线由宿主统一提供，是唯一可靠
- *     的跨扩展通道（与 `../recap/subagents.ts` 的 pi-subagents RPC 同一套模式）。
- *   - 本文件**不 import pi**（总线按接口注入），照着 `../recap/subagents.test.ts` 的假总线
- *     就能 `node --test` 直跑；对端在 `../background-tasks/index.ts` 注册应答。
+ *   - 本文件**不 import pi**（总线按接口注入），`node --test` 可直接跑；对端在
+ *     `./index.ts` 注册应答。
  *   - 失败一律当「没有」：扩展没装 / 协议变了 / 回包不认 / 超时 / 抛异常 —— 全部返回 false
  *     （fail-open）。结束符只是装饰，不能因为探测把回合收尾卡住。
  */

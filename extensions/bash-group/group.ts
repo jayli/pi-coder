@@ -9,10 +9,12 @@
  * 类别的组（没有才新建）。以下任一出现才封口（与 `explored-group` / `background-tasks`
  * 同一套断组语言，两个组都封）：
  *
- *   - **非空** `thinking` 块（空块不断，理由见 `replayMessage`）
  *   - assistant 的**非空** `text`（旁白）
  *   - `user` 消息
  *   - 不可折叠的**非 bash** 工具调用（`edit` / `write` / 读 SKILL.md / 其它）
+ *
+ * thinking 块**不再封口**（用户 2026-12-17 确认）：`thinking-collapse.ts` 已在渲染前把它过滤掉、
+ * 不在消息流里显示，所以它不是展示区。
  *
  * 只读 bash 归 `Explored`（`classifyBash(...).kind !== null`）；`read` / `grep` / `find` /
  * `ls` / `glob` 这些可折叠的 Explored 工具也**不**打断 Bash 组。
@@ -44,7 +46,7 @@
  * `message_update` 每次发 `{...partialMessage}` —— **每次都是新对象**，拿对象当键的
  * `WeakMap` 永远命中不了，于是每个 token 更新都会重新从 `content[0]` 跑一遍、每轮再断一次组
  *（用户实测表现为「每个工具块自成一组」）。所以游标用**内容指纹**：
- * `content.length + 最后一个块的身份`（thinking 块额外带正文长度，见 `contentKey`）。
+ * `content.length + 最后一个块的身份`（toolCall 带参数指纹，见 `contentKey`）。
  *
  * 纯逻辑、零 pi 依赖（只 import 两个 explored-group 纯函数），`node --test` 直跑。
  */
@@ -412,10 +414,6 @@ function blockKey(block: unknown): string {
 /**
  * 内容指纹：长度 + 最后一个块的身份。
  *
- * thinking 块额外带上正文长度：还没吐出第一个 delta 的空 thinking 块会停在游标上等下一次
- * 更新（见 `replayMessage`）。指纹不含长度的话那次「空 → 有字」的更新跟上一帧一模一样，
- * 会被去重直接挡掉 —— 于是真 Think 到达时不断组，分组反而吞掉一段看得见的推理。
- *
  * toolCall 块额外带上**参数的 JSON 指纹**（2026-12-13 实现时由用例发现）：工具参数是流式
  * 一片片到达的，只算块 id 的话「空命令」与「命令到齐」两帧的指纹相同，第二帧会被去重挡掉、
  * 那个成员永远不会登记（真实流程里 `tool_call` / `renderCall` 会补上，但那时分组顺序已经
@@ -425,22 +423,13 @@ function contentKey(content: unknown[]): string {
 	const last = content[content.length - 1] as
 		| { type?: string; thinking?: unknown; id?: string; arguments?: unknown }
 		| undefined;
-	const thinkingSize =
-		last?.type === "thinking" && typeof last.thinking === "string" ? `:${last.thinking.length}` : "";
 	// 只对 toolCall 加参数指纹（其它块没有 arguments）。用长度而不是整串 JSON：
 	// 这只是一道「变了没有」的闸，不需要可逆，也不需要稳定。
 	const argsSize =
 		last?.type === "toolCall" && last.arguments !== undefined
 			? `:${JSON.stringify(last.arguments)?.length ?? 0}`
 			: "";
-	return `${content.length}:${blockKey(last)}${thinkingSize}${argsSize}`;
-}
-
-/** thinking 块的正文（真实字段是 `thinking`；测试夹具历史上也写过 `text`，两种都收）。 */
-function thinkingText(block: unknown): string {
-	const b = block as { thinking?: unknown; text?: unknown } | null | undefined;
-	const value = typeof b?.thinking === "string" ? b.thinking : b?.text;
-	return typeof value === "string" ? value : "";
+	return `${content.length}:${blockKey(last)}${argsSize}`;
 }
 
 /**
@@ -448,7 +437,7 @@ function thinkingText(block: unknown): string {
  *
  * | 块 | 动作 |
  * |---|---|
- * | `thinking` | 非空 → 封口；空的停在游标上（见下） |
+ * | `thinking` | 不断（渲染前已过滤，不在消息流里显示；用户 2026-12-17 确认） |
  * | 非空 `text` | 封口 |
  * | bash 且只读 | 不断（归 `Explored`；若曾有流式前缀入组则移出） |
  * | bash 且参数未到齐 | 什么都不做（既不断也不登记） |
@@ -456,14 +445,7 @@ function thinkingText(block: unknown): string {
  * | 可折叠的非 bash toolCall（`read` / `grep` / `find` / `ls` / `glob`） | 不断（归 `Explored`） |
  * | 不可折叠的非 bash toolCall（`edit` / `write` / 读 SKILL.md / …） | 封口 |
  *
- * **空 thinking 不断组**（与 `explored-group` 逐字一致，用户 2026-10-18 定）：`deepseek-flash`
- * 这类路由每轮都会开一个 thinking 块，没有推理时就是一个空块；它把组拆了就会表现为
- *「中间明明没有 Think，相邻两个分组却没合并」。同理 `text` 也只有 `trim()` 非空才断。
- *
- * **最后一格是空 thinking 时停在那里、不推进游标**：pi 在 `content_block_start` 就把块塞进
- * content（`thinking: ""`），正文随后才到一个 delta。停住 + `contentKey` 含正文长度 ⇒ 那一帧
- * 不会被去重挡掉，下一次更新带着文本回来再判。它若到结束都是空的，游标最多落后一块，
- * 下一帧重看一遍，无副作用。
+ * `text` 只有 `trim()` 非空才断。
  */
 export function replayMessage(message: unknown, argsIncomplete = false): number {
 	const msg = message as { role?: string; content?: unknown } | null | undefined;
@@ -488,11 +470,9 @@ export function replayMessage(message: unknown, argsIncomplete = false): number 
 			| null;
 		if (!block) continue;
 		if (block.type === "thinking") {
-			if (thinkingText(block).trim() === "") {
-				if (index === msg.content.length - 1) break;
-				continue;
-			}
-			beginBreak();
+			// thinking 块**不断组**（用户 2026-12-17 确认）：`thinking-collapse.ts` 已在
+			// `AssistantMessageComponent` 建树前把它过滤掉，消息流里根本不画 Think / Thought 行，
+			// 所以它不是展示区。空块也直接跳过（不再停游标等正文）。
 			continue;
 		}
 		if (block.type === "text") {

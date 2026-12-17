@@ -38,9 +38,9 @@ describe("widgetGaps", () => {
 		assert.deepEqual(widgetGaps(tui, self, 80), { above: false, below: false });
 	});
 
-	it("adds a leading blank line when the async-subagent block sits directly above", () => {
+	it("adds a leading blank line when another extension's widget sits directly above", () => {
 		const self = widget(["● 6 tasks (1 done, 1 in progress, 4 open)", "  ✶ #2 …"]);
-		const above = widget(["async subagent · background  ", "  ⠧ reviewer · running  ", "  output: /var/folders/…  "]);
+		const above = widget(["background task widget  ", "  ⠧ reviewer · running  ", "  output: /var/folders/…  "]);
 		const tui = container([container([spacer, above, self])]);
 		assert.deepEqual(widgetGaps(tui, self, 80), { above: true, below: false });
 	});
@@ -54,7 +54,7 @@ describe("widgetGaps", () => {
 
 	it("adds a trailing blank line when the other widget sits below the list", () => {
 		const self = widget(["● 3 tasks (3 open)"]);
-		const below = widget(["async subagent · background", "  ⠧ reviewer · running"]);
+		const below = widget(["background task widget", "  ⠧ reviewer · running"]);
 		const tui = container([container([spacer, self, below])]);
 		assert.deepEqual(widgetGaps(tui, self, 80), { above: false, below: true });
 	});
@@ -68,7 +68,7 @@ describe("widgetGaps", () => {
 
 	it("adds both gaps when wedged between two widgets", () => {
 		const self = widget(["● 3 tasks (3 open)"]);
-		const above = widget(["async subagent · background"]);
+		const above = widget(["background task widget"]);
 		const below = widget(["✦ Recap: 上一轮摘要"]);
 		const tui = container([container([spacer, above, self, below])]);
 		assert.deepEqual(widgetGaps(tui, self, 80), { above: true, below: true });
@@ -76,7 +76,7 @@ describe("widgetGaps", () => {
 
 	it("finds itself in a deeply nested tree", () => {
 		const self = widget(["● 1 task (1 open)"]);
-		const above = widget(["async subagent · background"]);
+		const above = widget(["background task widget"]);
 		const tui = container([container([container([container([spacer, above, self])])])]);
 		assert.deepEqual(widgetGaps(tui, self, 80), { above: true, below: false });
 	});
@@ -84,7 +84,7 @@ describe("widgetGaps", () => {
 	it("forwards the render width to the neighbours (pi renders a container at one width)", () => {
 		const widths: number[] = [];
 		const self = widget(["● 1 task (1 open)"]);
-		const above = widget(["async subagent · background"], widths);
+		const above = widget(["background task widget"], widths);
 		const tui = container([container([spacer, above, self])]);
 		widgetGaps(tui, self, 123);
 		assert.deepEqual(widths, [123]);
@@ -100,7 +100,7 @@ describe("widgetGaps", () => {
 
 	it("treats an ANSI-only trailing line as blank (colour reset is not content)", () => {
 		const self = widget(["● 1 task (1 open)"]);
-		const above = widget(["async subagent · background", "\x1b[2m\x1b[0m"]);
+		const above = widget(["background task widget", "\x1b[2m\x1b[0m"]);
 		const tui = container([container([spacer, above, self])]);
 		assert.deepEqual(widgetGaps(tui, self, 80), { above: false, below: false });
 	});
@@ -125,7 +125,7 @@ describe("widgetGaps", () => {
 
 	it("adds nothing when the tree does not contain the component", () => {
 		const self = widget(["● 1 task (1 open)"]);
-		const other = widget(["async subagent · background"]);
+		const other = widget(["background task widget"]);
 		const tui = container([container([spacer, other])]);
 		assert.deepEqual(widgetGaps(tui, self, 80), { above: false, below: false });
 	});

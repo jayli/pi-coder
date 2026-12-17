@@ -307,7 +307,7 @@ export default function simpleTaskExtension(pi: ExtensionAPI): void {
 		try {
 			ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => {
 				// 自引用：render 时要用组件自己的身份，去编辑器上方的 widget 容器里定位自己，
-				// 从而判断上下是否还挨着别的 widget（pi-subagents 的 async 块、recap 摘要…）
+				// 从而判断上下是否还挨着别的 widget（其它扩展状态块、recap 摘要…）
 				// 并补一行空行。细节与理由见 gap.ts 的文件头。
 				const component = {
 					render(width: number): string[] {

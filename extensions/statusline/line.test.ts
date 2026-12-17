@@ -17,9 +17,15 @@ import {
 	type StatuslineState,
 	type StatuslineTheme,
 	BRANCH_ICON,
+	CONTEXT_TREE_PREFIX,
 	DOCK_SEPARATOR,
 	LEADING_INDENT,
 	MODEL_ICON,
+	PROMPT_LABEL,
+	STATUS_TIPS,
+	TIP_LABEL,
+	WORKING_TIME_ICON,
+	WORKING_TOKEN_ICON,
 	abbreviateHome,
 	composeFooterLines,
 	ELLIPSIS,
@@ -28,6 +34,7 @@ import {
 	formatExtensionStatuses,
 	formatMainLine,
 } from "./line.ts";
+import { PROMPT_STATUS_KEY, WORKING_STATS_STATUS_KEY } from "../working-indicator/prompt-status.ts";
 // 跨目录相对 import：模式指示的 status key 住在 plan-mode 那边，这里只用它锁住
 // `STATUS_PRIORITY` 没写错字（两份字面量一旦漂移，排序会静默失效、没有任何报错）。
 // 与 `recap` → `simple-task/gap.ts` 同一套取舍：同仓库、同目录树、一起安装。
@@ -88,7 +95,7 @@ function gitOf(
 }
 
 function stateOf(overrides: Partial<StatuslineState> = {}): StatuslineState {
-	return { streaming: false, activeTools: new Map(), diffStat: undefined, ...overrides };
+	return { streaming: false, activeTools: new Map(), diffStat: undefined, tipIndex: 0, ...overrides };
 }
 
 describe("BRANCH_ICON", () => {
@@ -482,7 +489,7 @@ describe("formatExtensionStatuses", () => {
 		);
 	});
 
-	it("keeps pre-coloured status text verbatim and mutes plain text", () => {
+	it("keeps pre-coloured status text verbatim and uses the cwd path color for plain text", () => {
 		const esc = String.fromCharCode(27);
 		const coloured = `${esc}[2m` + "◆ " + "checkpoints" + `${esc}[0m`;
 		const statuses = new Map([
@@ -491,14 +498,31 @@ describe("formatExtensionStatuses", () => {
 		]);
 		const rendered = formatExtensionStatuses(painted, gitOf("main", statuses));
 		assert.ok(rendered.startsWith(coloured + "dim( | )"), rendered);
-		assert.ok(rendered.endsWith("muted(📁 /tmp/repo)"), rendered);
+		assert.ok(rendered.endsWith("muted(📁) syntaxString(/tmp/repo)"), rendered);
 	});
 
-	it("skips blank values, its own statusline key, and the reporting key", () => {
+	it("paints only the cwd path with syntaxString and keeps its icon muted", () => {
+		const rendered = formatExtensionStatuses(
+			painted,
+			gitOf("main", new Map([["cwd", " 📁 /Users/example/ttt/a"]])),
+			{ home: "/Users/example" },
+		);
+		assert.equal(rendered, "muted(📁) syntaxString(~/ttt/a)");
+
+		const withoutIcon = formatExtensionStatuses(
+			painted,
+			gitOf("main", new Map([["cwd", " /tmp/my repo"]])),
+		);
+		assert.equal(withoutIcon, "syntaxString(/tmp/my repo)");
+	});
+
+	it("skips blank values and reserved statusline / reporting / prompt / stats keys", () => {
 		const statuses = new Map([
 			["statusline", "stale"],
 			["retry", "   "],
 			[REPORTING_STATUS_KEY, REPORTING_LABEL],
+			[PROMPT_STATUS_KEY, "must stay in the dedicated third line"],
+			[WORKING_STATS_STATUS_KEY, "24m 21s · ↓ 13744 tokens"],
 			["cwd", " 📁 /tmp/repo"],
 		]);
 		assert.equal(formatExtensionStatuses(plain, gitOf("main", statuses)), "📁 /tmp/repo");
@@ -571,8 +595,9 @@ describe("composeFooterLines", () => {
 		return { calls, truncate };
 	}
 
-	it("indents every line by exactly one space and never wraps", () => {
+	it("keeps the first two lines on one-space indent and pins the tree prefix on the third", () => {
 		const { truncate } = recorder();
+		assert.equal(CONTEXT_TREE_PREFIX, "   └ ", "第三行固定三格缩进 + 树枝符号");
 		const statuses = new Map([["cwd", " 📁 /tmp/repo"]]);
 		const lines = composeFooterLines(
 			plain,
@@ -583,19 +608,21 @@ describe("composeFooterLines", () => {
 			truncate,
 			measure,
 		);
-		assert.equal(lines.length, 2);
-		for (const line of lines) {
+		assert.equal(lines.length, 3);
+		for (const line of lines.slice(0, 2)) {
 			assert.ok(line.startsWith(" "), JSON.stringify(line));
 			assert.ok(!line.startsWith("  "), JSON.stringify(line));
-			assert.equal(line.includes("\n"), false);
 		}
+		assert.ok(lines[2]?.startsWith(`${CONTEXT_TREE_PREFIX}${TIP_LABEL} `), lines[2]);
+		for (const line of lines) assert.equal(line.includes("\n"), false);
 		assert.ok(lines[0]?.includes(`${DOC} | \u15cc main (+0 -0)`), lines[0]);
 		assert.equal(lines[1], " 📁 /tmp/repo");
 	});
 
-	it("emits a single line when no other extension set a status", () => {
+	it("keeps the context line when no other extension set a status", () => {
 		const lines = composeFooterLines(plain, sourceOf(), gitOf("main"), stateOf(), 200, (t) => t, measure);
-		assert.equal(lines.length, 1);
+		assert.equal(lines.length, 2);
+		assert.ok(lines[1]?.startsWith(`${CONTEXT_TREE_PREFIX}${TIP_LABEL} `), lines[1]);
 	});
 
 	it("truncates an over-long line and leaves a short one intact", () => {
@@ -610,7 +637,6 @@ describe("composeFooterLines", () => {
 			truncate,
 			measure,
 		);
-		assert.equal(calls.length, 2);
 		assert.equal(calls[0]?.width, 20);
 		assert.equal(calls[0]?.ellipsis, ELLIPSIS);
 		assert.equal([...(lines[0] ?? "")].length, 20, lines[0]);
@@ -624,6 +650,369 @@ describe("composeFooterLines", () => {
 			composeFooterLines(plain, sourceOf(), gitOf("main"), stateOf(), 0, (t) => t, measure),
 			[],
 		);
+	});
+});
+
+describe("composeFooterLines — Prompt/Tip third line", () => {
+	const WORKING_STATS = "24m 21s · ↓ 13744 tokens";
+	const WORKING_STATS_WITH_TOKEN_ICON = `${WORKING_TOKEN_ICON} ${WORKING_STATS}`;
+	const PAINTED_TREE_PREFIX = CONTEXT_TREE_PREFIX.replace("└", "dim(└)");
+	const measurePainted = (text: string) =>
+		measure(text.replace(/\w+\(/g, "").replace(/\)/g, ""));
+	const truncatePainted = (text: string, width: number, ellipsis: string) =>
+		measurePainted(text) <= width ? text : truncateByCodePoint(text, width, ellipsis);
+
+	it("shows the published prompt while a task is running and ends it with one ellipsis", () => {
+		const content = `${PROMPT_LABEL} Fix the statusline tests${ELLIPSIS}`;
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", new Map([[PROMPT_STATUS_KEY, "Fix the statusline tests"]])),
+			stateOf({ streaming: true }),
+			120,
+			truncateByCodePoint,
+			measure,
+		);
+		const line = lines.at(-1) ?? "";
+		assert.ok(line.startsWith(CONTEXT_TREE_PREFIX), line);
+		assert.ok(line.endsWith(content), line);
+		assert.equal(measure(line), 120, "Prompt 初始靠右，末尾不再额外留两列空白");
+		assert.equal(line, line.trimEnd(), "不能在 Prompt 后面补行尾空格");
+	});
+
+	it("does not append blank columns after Prompt", () => {
+		// 宽字符挤不进最后一个预算列时，截断结果会短于一整行；行尾不能补空格凑满宽度。
+		const width = 40;
+		const measureWide = (text: string) => [...text].reduce((sum, ch) => sum + (ch.codePointAt(0)! > 0x2e80 ? 2 : 1), 0);
+		const truncateWide = (text: string, max: number, ellipsis: string) => {
+			let out = "";
+			let used = 0;
+			for (const ch of [...text]) {
+				const w = ch.codePointAt(0)! > 0x2e80 ? 2 : 1;
+				if (used + w > max) break;
+				out += ch;
+				used += w;
+			}
+			return used === max ? out : `${[...out].slice(0, Math.max(0, [...out].length - 1)).join("")}${ellipsis}`;
+		};
+		const line =
+			composeFooterLines(
+				plain,
+				sourceOf(),
+				gitOf("main", new Map([[PROMPT_STATUS_KEY, "汉汉汉汉汉汉"], [WORKING_STATS_STATUS_KEY, WORKING_STATS]])),
+				stateOf({ streaming: true }),
+				width,
+				truncateWide,
+				measureWide,
+			).at(-1) ?? "";
+		assert.equal(line, line.trimEnd(), line);
+		assert.ok(measureWide(line) <= width, `不得超过行宽：${line}`);
+	});
+
+	it("re-anchors Prompt to the right edge when the text is replaced by a shorter summary", () => {
+		const statuses = new Map([[PROMPT_STATUS_KEY, "a".repeat(60)]]);
+		const state = stateOf({ streaming: true });
+		const render = () =>
+			composeFooterLines(
+				plain,
+				sourceOf(),
+				gitOf("main", statuses),
+				state,
+				120,
+				truncateByCodePoint,
+				measure,
+			).at(-1) ?? "";
+		render();
+		// 首帧是原始长提示词（被半屏上限截断），锚点落在屏幕中间；异步摘要短得多，
+		// 到达后应重新贴齐右边界，而不是沿用旧锚点留下整段空白。
+		statuses.set(PROMPT_STATUS_KEY, "Fix the statusline tests");
+		const line = render();
+		assert.equal(measure(line), 120, line);
+		assert.ok(line.endsWith(`${PROMPT_LABEL} Fix the statusline tests${ELLIPSIS}`), line);
+	});
+
+	it("puts working stats on the left and Prompt on the right of the same row", () => {
+		const prompt = "Fix the statusline tests";
+		const statuses = new Map([
+			[PROMPT_STATUS_KEY, prompt],
+			[WORKING_STATS_STATUS_KEY, WORKING_STATS],
+		]);
+		const line =
+			composeFooterLines(
+				plain,
+				sourceOf(),
+				gitOf("main", statuses),
+				stateOf({ streaming: true }),
+				120,
+				truncateByCodePoint,
+				measure,
+			).at(-1) ?? "";
+		assert.ok(line.startsWith(`${CONTEXT_TREE_PREFIX}${WORKING_STATS_WITH_TOKEN_ICON}`), line);
+		assert.ok(line.endsWith(`${PROMPT_LABEL} ${prompt}${ELLIPSIS}`), line);
+		assert.equal(measure(line), 120, "Prompt 首次出现时仍靠右，但不再额外保留右侧空白");
+		assert.ok(
+			line.indexOf(PROMPT_LABEL) > measure(CONTEXT_TREE_PREFIX + WORKING_STATS_WITH_TOKEN_ICON),
+			"两者之间至少留一格",
+		);
+
+		const paintedLine =
+			composeFooterLines(
+				painted,
+				sourceOf(),
+				gitOf("main", statuses),
+				stateOf({ streaming: true }),
+				160,
+				truncatePainted,
+				measurePainted,
+			).at(-1) ?? "";
+		assert.ok(
+			paintedLine.startsWith(`${PAINTED_TREE_PREFIX}muted(${WORKING_STATS_WITH_TOKEN_ICON})`),
+			paintedLine,
+		);
+		assert.ok(paintedLine.endsWith(`accent(${PROMPT_LABEL}) dim(${prompt}${ELLIPSIS})`), paintedLine);
+	});
+
+	it("shows the timer icon for time-only stats and switches to the token icon when tokens stream", () => {
+		assert.equal(WORKING_TIME_ICON, "\u25f4");
+		assert.equal(WORKING_TOKEN_ICON, "\u03df");
+
+		const timeOnly = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", new Map([[WORKING_STATS_STATUS_KEY, "2m 18s"]])),
+			stateOf({ streaming: true }),
+			60,
+			truncateByCodePoint,
+			measure,
+		).at(-1) ?? "";
+		assert.ok(timeOnly.startsWith(`${CONTEXT_TREE_PREFIX}${WORKING_TIME_ICON} 2m 18s`), timeOnly);
+		assert.equal(timeOnly.includes(WORKING_TOKEN_ICON), false, timeOnly);
+
+		const withTokens = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", new Map([[WORKING_STATS_STATUS_KEY, WORKING_STATS]])),
+			stateOf({ streaming: true }),
+			120,
+			truncateByCodePoint,
+			measure,
+		).at(-1) ?? "";
+		assert.ok(
+			withTokens.startsWith(`${CONTEXT_TREE_PREFIX}${WORKING_STATS_WITH_TOKEN_ICON}`),
+			withTokens,
+		);
+		assert.equal(withTokens.includes(WORKING_TIME_ICON), false, withTokens);
+	});
+
+	it("keeps Prompt anchored as stats change, and only moves it right when stats actually collide", () => {
+		const prompt = "abcdefghijklmnopqrstuvwxyz0123456789";
+		const statuses = new Map([
+			[PROMPT_STATUS_KEY, prompt],
+			[WORKING_STATS_STATUS_KEY, "1m 48s"],
+		]);
+		const state = stateOf({ streaming: true });
+		const render = () =>
+			composeFooterLines(
+				plain,
+				sourceOf(),
+				gitOf("main", statuses),
+				state,
+				72,
+				truncateByCodePoint,
+				measure,
+			).at(-1) ?? "";
+
+		const initial = render();
+		const initialStart = initial.indexOf(PROMPT_LABEL);
+		assert.ok(initialStart > 0, initial);
+
+		// 读数增长但还没撞上 Prompt：位置不动。
+		statuses.set(WORKING_STATS_STATUS_KEY, "1m 49s · ↓ 3 tokens");
+		const beforeCollision = render();
+		assert.equal(beforeCollision.indexOf(PROMPT_LABEL), initialStart, beforeCollision);
+
+		// 真撞上后才右移，并且只移到“读数 + 一格空隙”为止。
+		statuses.set(WORKING_STATS_STATUS_KEY, WORKING_STATS);
+		const collided = render();
+		const leftWidth = measure(`${CONTEXT_TREE_PREFIX}${WORKING_STATS_WITH_TOKEN_ICON}`);
+		assert.equal(collided.indexOf(PROMPT_LABEL), leftWidth + 1, collided);
+		const movedStart = collided.indexOf(PROMPT_LABEL);
+		assert.ok(movedStart > initialStart);
+
+		// 读数变短后不回跳，Prompt 仍钉在撞上后的位置；同一帧（文字不变）位置保持。
+		statuses.set(WORKING_STATS_STATUS_KEY, "1m 49s");
+		const shortened = render();
+		assert.equal(shortened.indexOf(PROMPT_LABEL), movedStart, shortened);
+
+		// 读数再长一列、重新撞上已经粘住的起点，才再右移一列。
+		statuses.set(WORKING_STATS_STATUS_KEY, "24m 21s · ↓ 137440 tokens");
+		const grewAgain = render();
+		assert.ok(
+			grewAgain.indexOf(PROMPT_LABEL) > movedStart,
+			`读数再次挤压时才继续右移：${grewAgain}`,
+		);
+	});
+
+	it("keeps stats left-aligned and drops Prompt when the row is too narrow", () => {
+		const line =
+			composeFooterLines(
+				plain,
+				sourceOf(),
+				gitOf("main", new Map([
+					[PROMPT_STATUS_KEY, "Fix the statusline tests"],
+					[WORKING_STATS_STATUS_KEY, WORKING_STATS],
+				])),
+				stateOf({ streaming: true }),
+				34,
+				truncateByCodePoint,
+				measure,
+			).at(-1) ?? "";
+		assert.equal(line, `${CONTEXT_TREE_PREFIX}${WORKING_STATS_WITH_TOKEN_ICON}`);
+		assert.equal(line.includes(PROMPT_LABEL), false);
+		assert.ok(measure(line) <= 34);
+	});
+
+	it("truncates stats to one row when even stats alone does not fit", () => {
+		const line =
+			composeFooterLines(
+				plain,
+				sourceOf(),
+				gitOf("main", new Map([[WORKING_STATS_STATUS_KEY, WORKING_STATS]])),
+				stateOf({ streaming: true }),
+				20,
+				truncateByCodePoint,
+				measure,
+			).at(-1) ?? "";
+		assert.equal(measure(line), 20, line);
+		assert.ok(line.startsWith(CONTEXT_TREE_PREFIX), line);
+		assert.ok(line.endsWith(ELLIPSIS), line);
+		assert.equal(line.includes(PROMPT_LABEL), false);
+	});
+
+	it("paints the Prompt label with accent and keeps the body dim", () => {
+		const lines = composeFooterLines(
+			painted,
+			sourceOf(),
+			gitOf("main", new Map([[PROMPT_STATUS_KEY, "Fix the statusline tests"]])),
+			stateOf({ streaming: true }),
+			120,
+			truncatePainted,
+			measurePainted,
+		);
+		const line = lines.at(-1) ?? "";
+		assert.ok(
+			line.endsWith(`accent(${PROMPT_LABEL}) dim(Fix the statusline tests${ELLIPSIS})`),
+			line,
+		);
+	});
+
+	it("shows an ellipsis placeholder when a running task has no prompt yet", () => {
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main"),
+			stateOf({ streaming: true }),
+			120,
+			truncateByCodePoint,
+			measure,
+		);
+		const content = `${PROMPT_LABEL} ${ELLIPSIS}`;
+		const line = lines.at(-1) ?? "";
+		assert.ok(line.startsWith(CONTEXT_TREE_PREFIX), line);
+		assert.ok(line.endsWith(content), line);
+		assert.equal(measure(line), 120);
+	});
+
+	it("uses a Tip while idle and ignores a stale prompt status", () => {
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", new Map([[PROMPT_STATUS_KEY, "stale task"]])),
+			stateOf({ streaming: false, tipIndex: 1 }),
+			200,
+			truncateByCodePoint,
+			measure,
+		);
+		assert.equal(lines.at(-1), `${CONTEXT_TREE_PREFIX}${TIP_LABEL} ${STATUS_TIPS[1]}`);
+		assert.ok(lines.at(-1)?.startsWith(CONTEXT_TREE_PREFIX), "Tip 保持树形层级缩进");
+	});
+
+	it("paints the Tip label with accent and keeps the body dim", () => {
+		const lines = composeFooterLines(
+			painted,
+			sourceOf(),
+			gitOf("main"),
+			stateOf({ streaming: false, tipIndex: 0 }),
+			200,
+			truncateByCodePoint,
+			measure,
+		);
+		const line = lines.at(-1) ?? "";
+		assert.ok(
+			line.startsWith(`${PAINTED_TREE_PREFIX}accent(${TIP_LABEL}) dim(${STATUS_TIPS[0]})`),
+			line,
+		);
+	});
+
+	it("keeps the prompt body under the old half-screen cap and truncates it to one ellipsis", () => {
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main", new Map([[PROMPT_STATUS_KEY, "abcdefghijklmnopqrstuvwxyz0123456789"]])),
+			stateOf({ streaming: true }),
+			40,
+			truncateByCodePoint,
+			measure,
+		);
+		const line = lines.at(-1) ?? "";
+		assert.ok(line.startsWith(CONTEXT_TREE_PREFIX), line);
+		const promptStart = line.indexOf(PROMPT_LABEL);
+		assert.ok(promptStart > 0, line);
+		const content = line.slice(promptStart);
+		assert.ok(content.startsWith(`${PROMPT_LABEL} `), line);
+		assert.equal(measure(line), 40, "右对齐到行尾，但不再额外留两列空白");
+		assert.ok(line.endsWith(ELLIPSIS), line);
+		assert.equal(line.endsWith(`……`), false, "截断产生的省略号不能叠成两个");
+		const body = content.slice(`${PROMPT_LABEL} `.length);
+		assert.ok(measure(body) <= 20, `正文应受半屏上限约束：${line}`);
+	});
+
+	it("always leaves exactly one trailing ellipsis, even when the source already ends with one", () => {
+		for (const [prompt, expected] of [
+			["short", `short${ELLIPSIS}`],
+			[`short${ELLIPSIS}`, `short${ELLIPSIS}`],
+			[`short${ELLIPSIS}${ELLIPSIS}`, `short${ELLIPSIS}`],
+		] as const) {
+			const line =
+				composeFooterLines(
+					plain,
+					sourceOf(),
+					gitOf("main", new Map([[PROMPT_STATUS_KEY, prompt]])),
+					stateOf({ streaming: true }),
+					80,
+					truncateByCodePoint,
+					measure,
+				).at(-1) ?? "";
+			assert.ok(line.endsWith(`${PROMPT_LABEL} ${expected}`), `${JSON.stringify(prompt)} => ${line}`);
+			assert.equal(line.endsWith(`……`), false, line);
+		}
+	});
+
+	it("truncates a long Tip to one terminal row", () => {
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(),
+			gitOf("main"),
+			stateOf(),
+			18,
+			truncateByCodePoint,
+			measure,
+		);
+		const line = lines.at(-1) ?? "";
+		assert.equal(measure(line), 18, line);
+		assert.ok(line.startsWith(`${CONTEXT_TREE_PREFIX}${TIP_LABEL} `), "Tip 应保持树形左对齐");
+		assert.ok(line.endsWith(ELLIPSIS), line);
+		assert.equal(line.includes("\n"), false);
 	});
 });
 
@@ -650,8 +1039,9 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 				[BACKGROUND_DOCK_STATUS_KEY, DOCK],
 			]),
 		);
-		assert.equal(rendered.length, 2, "不再有第三行");
+		assert.equal(rendered.length, 3, "dock 仍在第二行，第三行留给 Prompt/Tip");
 		assert.equal(rendered[1], ` 📁 /tmp/repo${DOCK_SEPARATOR}${DOCK}`);
+		assert.ok(rendered[2]?.startsWith(`${CONTEXT_TREE_PREFIX}${TIP_LABEL} `));
 	});
 
 	it("段间用竖线，不是圆点（用户 2026-12-13 定）", () => {
@@ -747,7 +1137,7 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 			(t) => t,
 			measure,
 		);
-		assert.equal(rendered.length, 2, "主行 + 第二行（只有 dock）");
+		assert.equal(rendered.length, 3, "主行 + 第二行（只有 dock）+ 固定 Tip 行");
 		assert.equal(rendered[1], ` ${coloured}`, "不能再包一层 muted");
 	});
 
@@ -758,13 +1148,17 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 				[BACKGROUND_DOCK_STATUS_KEY, "   "],
 			]),
 		);
-		assert.equal(rendered.length, 2);
+		assert.equal(rendered.length, 3);
 		assert.equal(rendered[1], " 📁 /tmp/repo");
 	});
 
 	it("leaves the footer exactly as before when no background task exists", () => {
 		const rendered = lines(new Map([["cwd", " 📁 /tmp/repo"]]));
-		assert.deepEqual(rendered, [` ${DOC} | ᗌ main (+0 -0)`, " 📁 /tmp/repo"]);
+		assert.deepEqual(rendered, [
+			` ${DOC} | ᗌ main (+0 -0)`,
+			" 📁 /tmp/repo",
+			`${CONTEXT_TREE_PREFIX}${TIP_LABEL} ${STATUS_TIPS[0]}`,
+		]);
 	});
 
 	it("超宽时只截行尾（命令），dock 的 id / 状态 / 时长永远看得见", () => {
@@ -780,7 +1174,7 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 			truncate,
 			measure,
 		);
-		assert.equal(rendered.length, 2);
+		assert.equal(rendered.length, 3);
 		const row = rendered[1]!;
 		assert.equal([...row].length, 30, row);
 		assert.ok(row.endsWith(ELLIPSIS), row);
@@ -833,14 +1227,14 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 		assert.equal(single, DOCK);
 
 		const rendered = lines(new Map([[BACKGROUND_DOCK_STATUS_KEY, single]]));
-		assert.equal(rendered.length, 2, "主行 + 并进 dock 的第二行，没有第三行");
+		assert.equal(rendered.length, 3, "主行 + 并进 dock 的第二行 + Tip");
 		assert.equal(rendered[1], ` ${DOCK}`);
 	});
 
 	it("多行 dock 值各自成行（拆行契约仍在，旧发布 / 未来第二行不被默默丢掉）", () => {
 		const multi = `${DOCK}\n\n  ${NOTE_GLYPH} 说明`;
 		const rendered = lines(new Map([[BACKGROUND_DOCK_STATUS_KEY, multi]]));
-		assert.equal(rendered.length, 3, "主行 + 并进 dock 的第二行 + 额外那一行");
+		assert.equal(rendered.length, 4, "主行 + dock 第二行 + 旧式额外行 + Tip");
 		assert.equal(rendered[1], ` ${DOCK}`);
 		// 行内缩进由发布侧给，footer 只加 LEADING_INDENT；空行不产生 footer 行。
 		assert.equal(rendered[2], `${LEADING_INDENT}  ${NOTE_GLYPH} 说明`);
@@ -859,7 +1253,7 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 			truncate,
 			measure,
 		);
-		assert.equal(rendered.length, 3);
+		assert.equal(rendered.length, 4);
 		for (const row of rendered.slice(1)) {
 			assert.ok([...row].length <= 30, `${row} 超宽`);
 		}
@@ -1021,7 +1415,7 @@ describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）
 			truncateByCodePoint,
 			measure,
 		);
-		assert.equal(lines.length, 2);
+		assert.equal(lines.length, 3);
 		assert.equal(lines[1], " 📁 /tmp/repo");
 	});
 });

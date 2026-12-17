@@ -795,11 +795,11 @@ test("新回合开跑（agent_start）立刻清掉上一轮的建议并 abort �
 
 // ── ⑦ 主触发点提前到结论那条 `turn_end`（用户 2026-10-20 定）──
 //
-// 为什么：`agent_settled` 要等所有 `agent_end` 处理器 settle，pi-subagents 的 watchdog 审查就挂在
-// 那里（实测 7~17s），挂 settled 上是两段串行。`turn_end` 是最早能拿到本轮结论的时机，watchdog
+// 为什么：`agent_settled` 要等所有 `agent_end` 处理器 settle（实测可能多等数秒到十几秒），
+// 挂 settled 上是两段串行。`turn_end` 是最早能拿到本轮结论的时机，
 // 甚至还没起跑，于是两件事并行。settled 降为兜底（`length` 截断 / 工具 `terminate` 收尾）。
 
-test("结论那条 turn_end 就发请求：不必等 settle，watchdog 不再挡在前面", { skip, timeout: 30_000 }, async () => {
+test("结论那条 turn_end 就发请求：不必等 settle", { skip, timeout: 30_000 }, async () => {
 	const mounted = await mount({ theme: FAKE_UI_THEME, keybindings: TAB_KEYBINDINGS });
 	mounted.responses.push(SUGGESTION);
 
@@ -881,7 +881,7 @@ test("同一 run 内续跑（turn_start）：上一条建议作废，新结论�
 	await mounted.settle();
 	assert.equal(mounted.editor.getSuggestion(), "旧建议");
 
-	// watchdog 认可了问题 / `/goal` 验证不通过 → 同一个 run 里再起一轮（不会重发 agent_start）
+	// `/goal` 验证不通过 → 同一个 run 里再起一轮（不会重发 agent_start）
 	await mounted.emit("turn_start");
 	assert.equal(mounted.editor.getSuggestion(), null, "续跑时上的旧建议必须清掉");
 

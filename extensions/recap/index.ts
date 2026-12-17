@@ -12,12 +12,8 @@
  * 一模一样的摘要（丢给模型的最后一轮对话根本没变），而一旦这次生成失败（模型返回空 /
  * thinking-only），那条「没能生成 recap」的提示就会把屏幕上刚生成的摘要顶掉。
  *
- * **有子代理在跑时不算「结束」**：静止 10s 只是「主回合结束了」的信号，而异步子代理
- * （`subagent({ async: true })`）是脱离回合的 —— 主回合早早 settled，子代理还在后台跑，
- * 10s 到点就会把「刚把任务发出去、还在等」总结成「这轮干完了」。所以计时器到点先问一句
- * 「还有子代理在跑吗」（pi-subagents 的进程内 RPC，见 `subagents.ts`）：有就只重查、
- * 不生成，等它们都结束了再重新起一轮 10s 定时。同一个回合还在跑时（`ctx.isIdle()`
- * 为 false，例如被异步子代理的完成通知唤醒的新回合）同样不生成。
+ * **回合还在跑时不算「结束」**：计时器到点先看 `ctx.isIdle()`（`!streaming && !compacting`）；
+ * 还没空闲就重新起一轮 10s 定时，等真正空闲了再生成摘要。
  *
  * 为什么要自己写而不是用 pi-recap：
  *   pi-recap 的触发时机是**回合制** —— 监听 `agent_settled`，回合一结束就立刻生成并显示，
@@ -42,8 +38,7 @@
  *
  * 显示格式与 pi-recap 一致：` ✦ Recap: <摘要>`，✦ 用 accent 色、"Recap:" 用 dim 色，
  * 续行按前缀宽度缩进对齐。**额外要求：摘要下方补一个空行**（render 末尾 push("")）。
- * 上方挨着别的 widget 时（`simple-task/` 的任务清单、pi-subagents 的 `async subagent`
- * 块、任何第三方扩展）**摘要上方再补一个空行** —— 判定直接复用 `simple-task/gap.ts`
+ * 上方挨着别的 widget 时（`simple-task/` 的任务清单、任何第三方扩展）**摘要上方再补一个空行** —— 判定直接复用 `simple-task/gap.ts`
  * 的「渲染邻居、看它面向自己那一侧有没有内容」，而不是按任务清单状态猜（见 `showWidget`
  * 里那段 `widgetGaps` 与重入保护的说明）。import 兄弟扩展的文件是刻意的取舍：两个扩展
  * 同仓库、同目录树、一起安装，依赖不存在的场景不存在，省掉一份重复的 walk 逻辑。
@@ -51,16 +46,11 @@
  * 生命周期：
  *   `agent_start`        → 取消计时器（新一轮开始，上一轮排的摘要已经过期）
  *   `agent_settled`      → 起 10s 计时器（每轮结束都重置）
- *   计时器到点（空闲）   → 没有子代理在跑？→ 生成摘要 → 显示 widget
- *                        还有子代理在跑 → 不生成，改 10s 一次重查
- *   计时器到点（重查）   → 还在跑 → 继续重查；都没了 → 重新起 10s 定时
+ *   计时器到点（空闲）   → 生成摘要 → 显示 widget
+ *   计时器到点（还在跑） → 重新起一轮 10s 定时
  *   `input`（交互输入）  → 取消计时器 + abort 生成 + 清掉屏幕上的摘要与内存状态
  *   `session_start`      → 清内存状态与 widget（新会话/恢复会话都不该带着上一会话的摘要）
  *   `session_shutdown`   → 停表 + abort
- *
- * 子代理探测放在 `subagents.ts`（不 import pi，可 `node --test` 单测）：问 pi-subagents
- * 的进程内 RPC；对方不在 / 超时 / 回包不认识一律当「没有」（fail-open）—— 不能因为探测
- * 环节把 recap 整个弄停摆。
  *
  * 必须防的坑（`simple-task/` 踩过的同一个）：
  *   **捕获的 `ctx` 在会话结束后会 stale**，访问 `ctx.ui` 会抛
@@ -73,13 +63,10 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { hasActiveSubagentWork } from "./subagents.ts";
 import { widgetGaps } from "../simple-task/gap.ts";
 
 /** 对话结束后静止多久才生成摘要。写死，不做配置。 */
 const IDLE_MS = 10_000;
-/** 还有子代理在跑时的重查间隔（只重查、不生成）。 */
-const SUBAGENT_WAIT_MS = 10_000;
 /** 生成的硬超时，到点 abort。 */
 const GENERATE_TIMEOUT_MS = 30_000;
 /** 摘要上限：单行、120 字符以内（"一眼可扫"）。 */
@@ -105,8 +92,8 @@ export default function (pi: ExtensionAPI) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let abortController: AbortController | undefined;
 	/**
-	 * 每次 `cancel()` 递增。计时器回调是异步的（要等一次子代理探测，最多 1s），
-	 * 探测期间用户可能发新消息、新一轮可能开始 —— 回调靠这个序号判断自己是否已经过期。
+	 * 每次 `cancel()` 递增。计时器回调是异步的，期间用户可能发新消息、新一轮可能开始 ——
+	 * 回调靠这个序号判断自己是否已经过期。
 	 */
 	let stateToken = 0;
 
@@ -125,46 +112,35 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/**
-	 * 起一枚计时器。两种模式：
-	 *   `idle`    —— 空闲倒计时，到点就生成摘要（除非发现还有活）
-	 *   `waiting` —— 明知有子代理在跑，到点只重新查一次（不生成）
-	 * 两者共用同一枚 `timer`（`schedule` 先 `cancel`），所以永远不会同时跑两枚。
+	 * 起一枚计时器：静止 10s 后生成摘要（`schedule` 先 `cancel`，所以永远只有一枚）。
 	 */
-	function schedule(ctx: ExtensionContext, mode: "idle" | "waiting"): void {
+	function schedule(ctx: ExtensionContext): void {
 		cancel();
 		const token = stateToken;
 		timer = setTimeout(() => {
 			timer = undefined;
 			// 计时器会比会话活得久，ctx 可能已经 stale —— 整个回调都要兜住。
-			void onTimerFire(ctx, mode, token).catch(() => {});
-		}, mode === "idle" ? IDLE_MS : SUBAGENT_WAIT_MS);
+			void onTimerFire(ctx, token).catch(() => {});
+		}, IDLE_MS);
 		// 别让一个待执行的摘要把进程吊住（headless / 退出场景）。
 		timer.unref?.();
 	}
 
 	/**
-	 * 计时器到点：先确认「真的没事干了」，再决定生成、继续等、还是重新起表。
+	 * 计时器到点：先确认「真的没事干了」，再决定生成还是重新起表。
 	 *
-	 *   - 还有活（回合在跑 / 有子代理在跑） → 转 `waiting` 重查（不生成）
-	 *   - `waiting` 重查到没活了         → 转 `idle` 重新起 10s 定时
-	 *     —— 子代理结束的那一刻不生成摘要：结果刚回来、被唤醒的回合正要跑，
-	 *        这时生成的摘要必然是半截的；让正常的回合结束 → 静止 10s 流程接管。
-	 *   - `idle` 重查到没活了              → 生成摘要
+	 *   - 还有活（回合在跑） → 重新起 10s 定时（不生成）
+	 *   - 空闲               → 生成摘要
 	 *
-	 * 探测是一次事件总线上的一问一答（最多 1s），期间用户可能发新消息、新一轮可能开始，
-	 * 所以拿 `token` 在 `await` 之后重申一次：过期的回调直接退场（见 `stateToken`）。
+	 * 期间用户可能发新消息、新一轮可能开始，所以拿 `token` 在之后重申一次：过期的回调
+	 * 直接退场（见 `stateToken`）。
 	 */
-	async function onTimerFire(ctx: ExtensionContext, mode: "idle" | "waiting", token: number): Promise<void> {
-		const busy = await workInProgress(ctx);
-		// 探测期间被取消（用户发了新消息 / 新一轮开始 / 换了会话）：这枚计时器已经过期。
+	async function onTimerFire(ctx: ExtensionContext, token: number): Promise<void> {
+		const busy = workInProgress(ctx);
 		if (token !== stateToken) return;
 		if (busy === undefined) return;
 		if (busy) {
-			schedule(ctx, "waiting");
-			return;
-		}
-		if (mode === "waiting") {
-			schedule(ctx, "idle");
+			schedule(ctx);
 			return;
 		}
 		await generate(ctx);
@@ -177,17 +153,11 @@ export default function (pi: ExtensionAPI) {
 	 * `ctx.isIdle()` 连着 `isCompacting`（pi 的实现是 `!streaming && !compacting`），
 	 * 所以压缩期间也算「有活」。它可能抛 stale ctx 异常，必须包住。
 	 */
-	async function workInProgress(ctx: ExtensionContext): Promise<boolean | undefined> {
+	function workInProgress(ctx: ExtensionContext): boolean | undefined {
 		try {
-			if (!ctx.isIdle()) return true;
+			return !ctx.isIdle();
 		} catch {
 			return undefined;
-		}
-		try {
-			return await hasActiveSubagentWork(pi.events);
-		} catch {
-			// 探测本身能自包异常，这里是第二层保险：拿不到答案就当作没活。
-			return false;
 		}
 	}
 
@@ -230,7 +200,7 @@ export default function (pi: ExtensionAPI) {
 						const indent = " ".repeat(prefixWidth);
 						const wrapped = wrapTextWithAnsi(theme.fg("text", text), contentWidth);
 						const lines = wrapped.map((line, i) => (i === 0 ? prefix + line : indent + line));
-						// 上方挨着别的 widget（任务清单 / `async subagent` 块…）就补一行前导空行。
+						// 上方挨着别的 widget（任务清单 / 任何第三方扩展…）就补一行前导空行。
 						// 判据与 simple-task 共用（`gap.ts` 文件头：邻居面向自己那一侧有可见内容、
 						// 且不是空行 → 补）。pi 按 Map 插入顺序渲染编辑器上方的容器，recap 永远
 						// 最后注册（闲置 10s 后才注册），所以上方的邻居才是常态。
@@ -351,16 +321,15 @@ export default function (pi: ExtensionAPI) {
 	// agent_settled = "pi 不会再自动继续跑"（文档原文：no retry/compaction/follow-up left），
 	// 是判定"对话结束"最准确的事件。agent_end 不行：那之后 pi 仍可能自动重试、压缩重试、
 	// 或继续跑排队中的 follow-up 消息。
-	// 注意：settled 只说明**主回合**结束了。异步子代理可能还在后台跑，那时待执行的摘要
-	// 会被 `onTimerFire` 拦下来转成重查（见那里），所以这里无条件起表是对的。
+	// 注意：settled 只说明**主回合**结束了；`onTimerFire` 会再确认回合是否真空闲，所以这里
+	// 无条件起表是对的。
 	pi.on("agent_settled", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		schedule(ctx, "idle");
+		schedule(ctx);
 	});
 
 	// 新一轮开始 = 又进入「任务进行中」：取消上一轮排的摘要（回合结束时 settled 会重新起表）。
-	// 被异步子代理的完成通知唤醒的回合也会走到这里 —— 那时绝不能把子代理还在跑时的
-	// 半截状态总结出来。已经显示在屏幕上的摘要不动（只清待执行的计时器）。
+	// 已经显示在屏幕上的摘要不动（只清待执行的计时器）。
 	pi.on("agent_start", () => {
 		cancel();
 	});
@@ -408,7 +377,7 @@ export default function (pi: ExtensionAPI) {
 			cancel();
 			currentRecap = "";
 			completedKey = undefined;
-			// 手动触发不走「有没有子代理在跑」的闸门：用户现在就要，不管后台在跑什么。
+			// 手动触发不走「现在是否有活」的闸门：用户现在就要，不管后台在跑什么。
 			await generate(ctx, true);
 			ctx.ui.notify(currentRecap ? `✦ Recap: ${currentRecap}` : "Could not generate a recap (no usable conversation, or the model returned nothing)", "info");
 		},

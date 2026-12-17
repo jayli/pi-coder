@@ -11,7 +11,7 @@
  *    `clients/pi/config/settings.json`。
  *
  * 2. **接线断组事件** —— `read` / `bash` 两个块是别的扩展（`read-path-collapse.ts` /
- *    `bash-command-collapse.ts`）注册的，它们只管渲染，不知道 thinking / 旁白 / 用户消息
+ *    `bash-command-collapse.ts`）注册的，它们只管渲染，不知道旁白 / 用户消息
  *    什么时候出现。断组的信息只在这里拿得到，所以由本文件喂给 `registry`。
  *
  * 3. **登记原生工具的成员状态** —— `tool_execution_end` 时把 ok / error 写回分组，
@@ -19,13 +19,14 @@
  *
  * ## 为什么用 `message_*` 事件重放而不是 `tool_call`
  *
- * `tool_call` 只有 tool 的信息，看不到「它前面隔了个 thinking」这种顺序关系 —— 而断组
+ * `tool_call` 只有 tool 的信息，看不到「它前面隔了个旁白」这种顺序关系 —— 而断组
  * 规则正是按**内容顺序**判的。所以权威来源是 assistant 消息的 content 数组：
- * `replayMessage()` 按顺序走一遍，遇到 thinking / 非空 text 就断组。`message_update`
- * 随流式反复触发，`registry` 内部按消息对象记「已处理到第几块」，不会重复断。
+ * `replayMessage()` 按顺序走一遍，遇到非空 text / 不可折叠工具就断组（thinking 已在渲染前
+ * 过滤掉，不再断组）。`message_update` 随流式反复触发，`registry` 内部按内容指纹记
+ * 「已处理到第几块」，不会重复断。
  *
  * `tool_call` 只在**不可折叠**工具上兜一道断组（原生 grep/find/ls 与 read/bash 都由
- * 消息重放覆盖，但别的工具 —— write / edit / subagent … —— 不在 content 里的分类范围内，
+ * 消息重放覆盖，但别的工具 —— write / edit / task_* … —— 不在 content 里的分类范围内，
  * 靠这条保证「写了一下」也会断组）。
  *
  * ## 这个文件不 import bash / read 扩展
@@ -193,7 +194,7 @@ export default function (pi: ExtensionAPI) {
 	// 同名工具重复注册会让 pi 报 `Tool "glob" conflicts with …`。它只需要在 NATIVE_TOOLS 里，
 	// 好让下面的 `tool_call` 兜底不要把它当"不可折叠的工具"去断组。──
 	// 原生 grep/find/ls 与 read/bash 已由消息重放覆盖；这条保证**其他**工具
-	//（write / edit / subagent / task_* …）也会断组。
+	//（write / edit / task_* …）也会断组。
 	//
 	// **时序**：`tool_call` 是整条消息流完之后才逐个发的，而 `noteToolCall` 现在只对
 	// content 里**没有**的 id 补断组（content 里有的已由 `replayMessage` 在正确位置上断过）——

@@ -38,7 +38,7 @@ const DIALOG_CHROME_LINES_NARROW = 12 + FRAME_HEIGHT;
 const NARROW_COLUMNS = 50;
 
 /**
- * 对话框**下方**还要留出的行数：statusline 两行（主线 + extension statuses）+
+ * 对话框**下方**还要留出的行数：statusline 三行（主线 + extension statuses + Prompt/Tip）+
  * belowEditor widget 一行 + 余量两行。
  *
  * 为什么要预留：pi 用的是主屏渲染（`tui-main-screen.js`），每次重绘都把视口钉在
@@ -47,7 +47,7 @@ const NARROW_COLUMNS = 50;
  * 占多少行，对话框就只剩多少行能露出来。不预留就会把对话框顶部（也就是计划的开头）
  * 顶出屏幕。
  */
-const BELOW_DIALOG_RESERVE = 5;
+const BELOW_DIALOG_RESERVE = 6;
 
 /** `Text` 的左右内边距（构造时 `paddingX = 1`），对话框可用宽度 = 终端列数 - 2。 */
 const DIALOG_PADDING_X = 1;

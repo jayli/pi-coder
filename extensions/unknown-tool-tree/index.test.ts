@@ -283,10 +283,10 @@ test("解析器只接管「next() 给不出任何渲染器」的工具", { skip 
 	assert.equal(typeof unknown.renderCall, "function");
 	assert.equal(typeof unknown.renderResult, "function");
 
-	// ③ 工具注册了但**没自带渲染器**（pi-subagents 的 contact_supervisor 就是这样：只有
+	// ③ 工具注册了但**没自带渲染器**（某个第三方扩展的 legacy_tool 就是这样：只有
 	//    execute + parameters）→ next() 给出的是一个没有 renderCall/renderResult 的 definition，
 	//    pi 仍会套兜底壳。这一路也必须接管，否则那些块继续是红底 + 上下空行。
-	const rendered: Renderers = cached.ourResolver("contact_supervisor", () => ({
+	const rendered: Renderers = cached.ourResolver("legacy_tool", () => ({
 		renderShell: undefined,
 		renderCall: undefined,
 		renderResult: undefined,

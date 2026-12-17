@@ -99,7 +99,7 @@ export function isSuggestionVisible(text: string): boolean {
 
 /**
  * 这条 assistant 消息算不算「本轮的结论」—— 决定要不要**立刻**猜下一步（用户 2026-10-20 定：
- * 不等 pi-subagents 的 watchdog 审完）。
+ * 不必等 `agent_settled`）。
  *
  * 为什么需要它：`turn_end` 每条消息都发（一轮里几十条），只有「模型这一轮真的说完了」那一条
  * 才是猜下一步的时机。pi 的 stopReason 已经把姿态说清楚了：

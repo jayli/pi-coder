@@ -95,7 +95,7 @@ test("classifyToolCall：原生工具名直接映射", () => {
 	assert.equal(classifyToolCall("find", { pattern: "*.ts" }).kind, "list");
 	assert.equal(classifyToolCall("ls", { path: "/tmp" }).kind, "list");
 	// 其他工具一律不折叠
-	for (const name of ["write", "edit", "subagent", "task_set", "codemode", "background_output", "web_search"]) {
+	for (const name of ["write", "edit", "some_tool", "task_set", "codemode", "background_output", "web_search"]) {
 		assert.equal(classifyToolCall(name, {}).kind, null, name);
 	}
 });

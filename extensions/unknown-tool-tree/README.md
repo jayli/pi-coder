@@ -42,7 +42,7 @@
 | 情形 | `next()` 给出 | 谁画 |
 | --- | --- | --- |
 | 有自带渲染器（bash / read / codemode / mcp__* / tool_search / memory_read …） | 带 `renderCall`/`renderResult` 的对象 | 它自己 —— 本扩展**逐字节原样交下去** |
-| 注册了但没自带渲染器（`pi-subagents` 的 `contact_supervisor` 只有 `execute`+`parameters`） | 没有渲染器的 definition | pi 兜底壳 → **本扩展接管** |
+| 注册了但没自带渲染器（第三方工具只给了 `execute`+`parameters`） | 没有渲染器的 definition | pi 兜底壳 → **本扩展接管** |
 | 根本没注册（`codemap` 这种写错的名字） | `undefined` | pi 兜底壳 → **本扩展接管** |
 
 判据是「`next()` 给不出**任何**渲染器」，不是「`next()` 返回 undefined」—— 只看后者会漏掉第二类，

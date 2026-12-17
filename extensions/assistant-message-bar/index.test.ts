@@ -53,7 +53,7 @@ const DIM = "#6d6d6d";
  * `# cmd-shim-target=<绝对路径>`，两种都试），再退回 `~/.pi/agent/npm` 那份副本 —— 后者是**扩展包
  * 的安装根**，`pi update --extensions` 会用 `--config.auto-install-peers=false` 把自动装进去的
  * `@earendil-works/pi-*` 同伴包剪掉，于是那份副本只剩空壳（文件都在、import 报
- * `ERR_MODULE_NOT_FOUND`；2026-09 升 pi-subagents 0.68.0 时实测踩到）。
+ * `ERR_MODULE_NOT_FOUND`；2026-09 实测踩到）。
  *
  * 判定方式是**能不能真 import**，不是路径存不存在 —— 只有真 import 一次才分得清空壳。
  * 全都不行就返回 undefined，调用方整体 skip（不假装通过）。

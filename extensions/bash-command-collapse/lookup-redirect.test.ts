@@ -15,7 +15,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { detectBashLookup, isSubagentSession, renderLookupRedirect } from "./lookup-redirect.ts";
+import { detectBashLookup, renderLookupRedirect } from "./lookup-redirect.ts";
 
 /** 该拦：返回建议的工具名。 */
 function gated(command: string): string | null {
@@ -308,52 +308,4 @@ test("拦截语必须交代 .gitignore 例外（否则「换原生」会变成�
 
 	// 关闭方式要写在拦截语里（用户能自救）
 	assert.ok(renderLookupRedirect(g).includes("PI_BASH_LOOKUP_GATE=off"));
-});
-
-test("子代理会话里不拦：async runner 的 env 标记与前台子会话的嵌套会话文件都认", () => {
-	// 判据 1：pi-subagents 的 async runner 在自己进程上设 PI_SUBAGENT_CHILD=1，
-	// 其后代继承。父会话里该变量不存在（index.js 里 delete 过）。
-	assert.equal(isSubagentSession({ PI_SUBAGENT_CHILD: "1" } as NodeJS.ProcessEnv), true);
-	for (const env of [{}, { PI_SUBAGENT_CHILD: "" }, { PI_SUBAGENT_CHILD: "0" }, { PI_SUBAGENT_CHILD: "true" }]) {
-		assert.equal(
-			isSubagentSession(env as NodeJS.ProcessEnv),
-			false,
-			`${JSON.stringify(env)} 不是子代理会话，闸门必须继续生效`,
-		);
-	}
-});
-
-test("前台子会话（async:false）靠嵌套会话文件认出 —— 实测它拿不到 PI_SUBAGENT_CHILD", () => {
-	// 2026-10-23 实测：async:false 的子会话跑在父进程内，env 里只有 PI_CODING_AGENT /
-	// PI_MODEL / PI_PROVIDER / PI_REASONING_LEVEL / PI_SESSION_FILE / PI_SESSION_ID，
-	// PI_SUBAGENT_CHILD 为空。会话文件形状是唯一可靠的差异。
-	const child =
-		"/Users/bachi/.pi/agent/sessions/--proj--/2026-10-23T14-18-37-618Z_01a16920-c4b2-777e-8749-29083b802c8f/f347e41b-c3c3-4ea5-87c7-c4bec223a0a4/run-0/session.jsonl";
-	assert.equal(isSubagentSession({ PI_SESSION_FILE: child } as NodeJS.ProcessEnv), true);
-	assert.equal(
-		isSubagentSession({ PI_SESSION_FILE: child, PI_SUBAGENT_CHILD: "" } as NodeJS.ProcessEnv),
-		true,
-		"env 标记为空不能把嵌套形状的结果推翻",
-	);
-
-	// 父会话：同目录下的单文件，必须继续受闸门约束
-	const parent =
-		"/Users/bachi/.pi/agent/sessions/--proj--/2026-10-23T12-59-01-185Z_01a168d7-e2c0-71c2-bc93-9d97b484ca51.jsonl";
-	assert.equal(isSubagentSession({ PI_SESSION_FILE: parent } as NodeJS.ProcessEnv), false);
-
-	// 两个反例：名字像但不能误判成子会话
-	for (const almost of [
-		"/Users/bachi/.pi/agent/sessions/--proj--/abc/session.jsonl", // 有子目录但没有 run-N 段
-		"/Users/bachi/.pi/agent/sessions/--proj--/abc/run-0/other.jsonl", // 不是 session.jsonl
-		"/Users/bachi/.pi/agent/sessions/--proj--/abc/run-0/session.jsonl.bak", // 扩展名不对
-	]) {
-		assert.equal(
-			isSubagentSession({ PI_SESSION_FILE: almost } as NodeJS.ProcessEnv),
-			false,
-			`${almost} 不是子会话形状`,
-		);
-	}
-
-	// 没有会话文件时不能当成子会话（否则非 pi 环境里闸门会静默失效）
-	assert.equal(isSubagentSession({} as NodeJS.ProcessEnv), false);
 });

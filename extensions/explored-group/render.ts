@@ -4,11 +4,11 @@
  * 目标形态（用户 2026-10-06 定，2026-12-14 加组头计数与底部追加排序）：
  *
  *     • Explored (5 actions • 4 success • 1 running)
- *       └ **Search** "bashOutput" in clients/pi              ← 加粗 = 原生 grep / find / ls
- *         **Read** …/ttt/CLAUDE.md, …/ttt/package.json      ← 加粗 = 原生 read 工具
- *         Read …/bg-tasks/bg_3.log                          ← 不加粗 = bash（cat/tail）
- *         Search "…" in …                                   ← 不加粗 = bash（grep / rg）
- *         List …                                            ← 不加粗 = bash（ls / fd）
+ *       └ Search "bashOutput" in clients/pi              ← 字符串色 = 原生 grep / find / ls
+ *         Read …/ttt/CLAUDE.md, …/ttt/package.json      ← 字符串色 = 原生 read 工具
+ *         Read …/bg-tasks/bg_3.log                      ← mdCode 蓝 = bash（cat/tail）
+ *         Search "…" in …                               ← mdCode 蓝 = bash（grep / rg）
+ *         List …                                        ← mdCode 蓝 = bash（ls / fd）
  *
  * ## 组头信息：`• Explored (N actions • …)`（用户 2026-12-14 定）
  *
@@ -24,15 +24,21 @@
  *
  * `cat f` 与原生 `read({path: f})` 的短语都是 `Read f`；`grep -rn x` 与原生
  * `grep({pattern: "x"})` 都是 `Search "x" …` —— 屏幕上分不出来，而它们是两件不同的事
- *（一个是模型按结构化参数调的 pi 只读工具，一个是它自己拼出来的一条 shell）。所以**原生工具
- *调用**那一行的动词加粗，bash 折叠出来的 Read / Search / Find / List **不加粗**。
- * 一句话：**加粗 = 原生 pi 工具，不加粗 = Bash 工具的折叠形态**。
+ *（一个是模型按结构化参数调的 pi 只读工具，一个是它自己拼出来的一条 shell）。所以原生工具
+ *调用那一行的行首动词用**字符串色** `syntaxString`，bash 折叠出来的用 `mdCode`，**两边都不加粗**。
+ * 一句话：**字符串色 = 原生 pi 工具，mdCode 蓝 = Bash 工具的折叠形态**。
  *
  * 四个动词由**工具名**决定（不是类别）：`read` → `Read`、`grep` → `Search`、`find` → `Find`、
- * `ls` → `List`；bash 里跑的 grep 类别同为 `search`，但工具名是 `bash`，所以不加粗。
+ * `ls` → `List`；bash 里跑的 grep 类别同为 `search`，但工具名是 `bash`，所以走 `mdCode`。
  * 见 `nativeVerbFor`。
  *
- * **只加粗行首这一个词**，其后的路径 / 模式 / 行号区间一律不带粗体。
+ * **只染行首这一个词**，其后的路径 / 模式 / 行号区间一律保持正文色。
+ *
+ * ## 原生工具行首动词：字符串色、不加粗（用户 2026-12-17 定）
+ *
+ * 原生 pi 工具的行首动词（`Read` / `Search` / `Find` / `List` / `Glob`）用字符串槽
+ * `syntaxString` 上色、**不再加粗**；bash 折叠出来的行首词用 `mdCode` 槽、也不加粗。
+ * 两条规则合起来：原生 = 字符串色，bash = markdown 行内代码色（蓝），都只染行首一个词。
  *
  * ## `Search` 句子里连接词 `in` 用 `dim`（用户 2026-10-07 定）
  *
@@ -42,7 +48,7 @@
  *
  * 这条标记靠 `buildEntries` 的一条硬约束成立：**连续 read 合并时按来源切段** ——
  * 来源一变（原生↔bash）就另起一行，所以**同一行里不可能两种来源混居**，
- * 「这行加粗没有」就是「模型调的是不是原生工具」的完整答案。
+ * 「这行是字符串色还是 mdCode 蓝」就是「模型调的是不是原生工具」的完整答案。
  * （2026-10-06 第二轮：分组不再按家族拆，所以这层保证从「不同组」下移到了「不同行」。）
  *
  * ## `└ ` 整块只出现一次（用户 2026-10-06 第三轮定）
@@ -208,8 +214,13 @@ interface RowEntry {
 /** 折行后的最终行。 */
 interface OutputRow {
 	text: string;
-	/** 行首动词是原生工具的动词 → 只把它加粗（其后的路径 / 模式不加粗）。 */
+	/** 行首动词是原生工具的动词 → 用 `syntaxString` 槽上色（不加粗，用户 2026-12-17 定）。 */
 	boldVerb: string | null;
+	/**
+	 * 行首动词来自 bash 折叠（非原生工具）→ 用 `mdCode` 槽上色（用户 2026-12-17 定）。
+	 * 只落在**真正以该词开头的那一行**上：折行续行 / 不带 `Read ` 前缀的 read 续块是 `null`。
+	 */
+	keywordVerb: string | null;
 	/** 来自 read 条目（原生或 bash）→ 行号区间要上色（见 `paintReadSpans`）。 */
 	isRead: boolean;
 	/** 重复标记（` × N`，含前导空格）；挂在条目的最后一行上，由 `paintRow` 压暗。 */
@@ -392,6 +403,12 @@ function layoutRows(entries: RowEntry[], budget: number): OutputRow[] {
 	return rows;
 }
 
+/** 一段文本的首个词（行首的非空白连续串）；空前缀返回 `null`。 */
+function firstWordOf(text: string): string | null {
+	const match = text.match(/^\S+/);
+	return match ? match[0] : null;
+}
+
 /** 一个条目 → 它自己的行（不含重复标记；重复标记由 `layoutRows` 统一挂上）。 */
 function layoutEntry(entry: RowEntry, budget: number): OutputRow[] {
 	const rows: OutputRow[] = [];
@@ -399,7 +416,13 @@ function layoutEntry(entry: RowEntry, budget: number): OutputRow[] {
 		const fitted = shrinkPieces(entry.pieces, budget, visibleWidth).pieces;
 		// 折行后只有**第一行**还带着那个动词，续行没有词可加粗（与 read 的 `prefixed` 同义）
 		hardWrap(joinPieces(fitted), budget).forEach((text, index) => {
-			rows.push({ text, boldVerb: index === 0 ? entry.boldVerb : null, isRead: false });
+			const boldVerb = index === 0 ? entry.boldVerb : null;
+			rows.push({
+				text,
+				boldVerb,
+				keywordVerb: index === 0 && boldVerb === null ? firstWordOf(text) : null,
+				isRead: false,
+			});
 		});
 		return rows;
 	}
@@ -417,9 +440,11 @@ function layoutEntry(entry: RowEntry, budget: number): OutputRow[] {
 	let prefixed = false;
 	const flush = () => {
 		if (current === "") return;
+		const boldVerb = prefixed ? entry.boldVerb : null;
 		rows.push({
 			text: prefixed ? `Read ${current}` : current,
-			boldVerb: prefixed ? entry.boldVerb : null,
+			boldVerb,
+			keywordVerb: prefixed && boldVerb === null ? "Read" : null,
 			isRead: true,
 		});
 		current = "";
@@ -567,14 +592,18 @@ function paintSearchSeparator(text: string, theme: any): string {
 }
 
 /**
- * 把一行拼成最终文本：原生 pi 工具那一行**只把行首动词**加粗（用户 2026-10-06 定 `Read`，
- * 2026-10-07 扩到 `Search` / `Find` / `List`），其后的路径 / 模式不加粗；行号区间按上面
- * `paintReadSpans` 的口径上色（原生与 bash 的 Read 一视同仁）。
+ * 把一行拼成最终文本：**原生 pi 工具**那一行行首动词改用 `syntaxString` 槽上色
+ * （用户 2026-12-17 定：不再加粗，颜色换成字符串所用的颜色）；
+ * **非加粗（bash 折叠）行的行首动词**用 `mdCode` 槽上色（用户 2026-12-17 定：
+ * 用户说的「markdown 正文中的关键字的颜色」= markdown 渲染器给行内代码上色的 `mdCode`，
+ * 1337 下是蓝色 `#63a8f8`）。
+ * 两者都只染行首一个词，其后的路径 / 模式不上色；行号区间按上面 `paintReadSpans` 的口径上色
+ *（原生与 bash 的 Read 一视同仁）。
  *
  * 重复标记（` × N`）走 `muted` 槽（用户 2026-10-29 定）—— 它是注脚，不该抢正文的注意力，
- * 所以最后贴上、不参与上色与加粗。
+ * 所以最后贴上、不参与上色。
  *
- * 上色走 `theme.bold` / `theme.fg`；这里也是整块唯一上色的地方 ——
+ * 上色走 `theme.fg`；这里也是整块唯一上色的地方 ——
  * `layoutRows` 只传标志不拼 ANSI（理由见那边的注释）。
  */
 function paintRow(row: OutputRow, theme: any): string {
@@ -582,9 +611,14 @@ function paintRow(row: OutputRow, theme: any): string {
 	const text = paintSearchSeparator(withSpans, theme);
 	const suffix = row.suffix === undefined ? "" : theme.fg("muted", row.suffix);
 	const verb = row.boldVerb;
-	// 动词必然在行首；对不上（短语生不出来而退回工具名的兜底行）就不加粗：宁可不加，不能加错
-	if (!verb || !text.startsWith(verb)) return `${text}${suffix}`;
-	return `${theme.bold(verb)}${text.slice(verb.length)}${suffix}`;
+	// 动词必然在行首；对不上（短语生不出来而退回工具名的兜底行）就不上色：宁可不加，不能加错
+	if (verb && text.startsWith(verb)) return `${theme.fg("syntaxString", verb)}${text.slice(verb.length)}${suffix}`;
+	const keyword = row.keywordVerb;
+	// 非加粗（bash 折叠）行的行首词：按「markdown 正文关键字」上色。对不上同样回到纯文本，不猜位置
+	if (keyword && text.startsWith(keyword)) {
+		return `${theme.fg("mdCode", keyword)}${text.slice(keyword.length)}${suffix}`;
+	}
+	return `${text}${suffix}`;
 }
 
 /**

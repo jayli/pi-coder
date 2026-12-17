@@ -6,16 +6,13 @@
  * This one takes ~35s on purpose: the 10s idle threshold is hard-coded and the test uses
  * real timers (the whole point is "does it *not* recap while work is still running"), so
  * nothing is shortened or faked as a shortcut. What is faked is everything outside the
- * extension: the ctx (a canned last exchange + a recording modelRegistry/ui) and the
- * other side of the event bus. pi's own extension loader really loads `index.ts`, so the
- * `./subagents.ts` import and the handler/command registrations are covered too.
+ * extension: the ctx (a canned last exchange + a recording modelRegistry/ui). pi's own
+ * extension loader really loads `index.ts`, so the handler/command registrations are
+ * covered too.
  *
  * Timeline asserted:
- *   agent_settled → 10s idle → probe #1 says "1 subagent running"  → no recap
- *                              (only a 10s poll is armed)
- *   flip the fake fleet to idle → probe #2 says "nothing running"  → still no recap
- *                              (the 10s idle timer restarts)
- *   → 10s later → recap generated and shown.
+ *   agent_settled → 10s idle → still not idle (`isIdle()` false) → reschedule, no recap
+ *   flip `isIdle()` to true → 10s later → recap generated and shown.
  *
  * The second test covers the widget's breathing line: the blank line above the recap is
  * decided at render time by walking the editor's widget container (`../simple-task/gap.ts`)
@@ -30,8 +27,6 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { SUBAGENT_RPC_REPLY_PREFIX, SUBAGENT_RPC_REQUEST } from "./subagents.ts";
-
 const EXTENSION_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.ts");
 
 /**
@@ -42,7 +37,7 @@ const EXTENSION_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "
  * `~/.pi/agent/npm` 那份副本 —— 后者是**扩展包的安装根**，`pi update --extensions` 会用
  * `--config.auto-install-peers=false` 把自动装进去的 `@earendil-works/pi-*` 同伴包剪掉，
  * 于是那份副本只剩空壳（文件都在、import 报 `ERR_MODULE_NOT_FOUND`；2026-09 升
- * pi-subagents 0.68.0 时实测踩到）。
+ * 2026-09 实测踩到）。
  *
  * 判定方式是**能不能真 import**，不是路径存不存在 —— 只有真 import 一次才分得清空壳。
  * 全都不行就返回 undefined，调用方整体 skip（不假装通过）。
@@ -186,25 +181,10 @@ function makeWorkspace(): { agentDir: string; projectDir: string; cleanup: () =>
 	};
 }
 
-test("有子代理在跑时不生成摘要；等它结束后重新起 10s 定时再生成", { skip, timeout: 180_000 }, async () => {
+test("空闲 10s 后生成摘要；回合到点仍未空闲时重新起 10s 定时", { skip, timeout: 120_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
 		const bus = createTestBus();
-		/** 假 pi-subagents：`active` 就是它 `status` 回包里的 `fleet.totalActive`。 */
-		const bridge = { active: true, requests: [] as Array<Record<string, unknown>> };
-		bus.on(SUBAGENT_RPC_REQUEST, (data) => {
-			const request = data as Record<string, unknown>;
-			bridge.requests.push(request);
-			const reply = {
-				version: 1,
-				requestId: request.requestId,
-				method: "status",
-				success: true,
-				data: { text: "…", fleet: { version: 1, entries: [], totalActive: bridge.active ? 1 : 0, omitted: 0 } },
-			};
-			// 真实 RPC 的回复是异步的（handler 里 await 过）。
-			setTimeout(() => bus.emit(`${SUBAGENT_RPC_REPLY_PREFIX}${String(request.requestId)}`, reply), 0);
-		});
 
 		const pi = (await import(pathToFileURL(piEntry as string).href)) as {
 			discoverAndLoadExtensions: (
@@ -218,7 +198,7 @@ test("有子代理在跑时不生成摘要；等它结束后重新起 10s 定时
 			}>;
 		};
 		const loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], workspace.projectDir, workspace.agentDir, bus);
-		assert.deepEqual(loaded.errors, [], "pi 的扩展加载器不应该报错（`./subagents.ts` 的 import 也在这里被验证）");
+		assert.deepEqual(loaded.errors, [], "pi 的扩展加载器不应该报错");
 		assert.equal(loaded.extensions.length, 1);
 		const extension = loaded.extensions[0];
 		assert.ok(extension);
@@ -233,27 +213,23 @@ test("有子代理在跑时不生成摘要；等它结束后重新起 10s 定时
 		assert.ok(extension.commands.has("recap"), "应该注册了 /recap 命令");
 
 		const recorder: Recorder = { completeCalls: 0, completeOptions: [], widgets: [], clearedWidgets: 0, notifies: [] };
-		const ctx = createContext(recorder);
+		const ctx = createContext(recorder) as { isIdle: () => boolean };
+		let idle = false;
+		ctx.isIdle = () => idle;
 
 		// 回合结束：起 10s 空闲表（此刻不会有任何输出）。
 		await settled({}, ctx);
 		assert.equal(recorder.completeCalls, 0);
 		assert.equal(recorder.widgets.length, 0);
 
-		// ~10s 后第一次探测：假舰队里有 1 个活跃子代理 → 只重查，不生成。
-		await waitFor(() => bridge.requests.length >= 1, 45_000, "空闲 10s 后的第一次子代理探测");
-		assert.equal(bridge.requests[0]?.method, "status");
-		assert.equal(recorder.completeCalls, 0, "有子代理在跑时绝不能生成摘要");
-		assert.equal(recorder.widgets.length, 0, "有子代理在跑时不能出现 recap widget");
+		// 10s 到点时回合还未空闲 → 不生成，重新起一轮 10s 定时。
+		await new Promise((resolve) => setTimeout(resolve, 11_000));
+		assert.equal(recorder.completeCalls, 0, "非空闲时绝不能生成摘要");
+		assert.equal(recorder.widgets.length, 0, "非空闲时不能出现 recap widget");
 
-		// 子代理结束：等下一次重查（10s 一轮）确认「没活了」——但这时也不生成，
-		// 而是重新起一轮 10s 定时（结果刚回来、被唤醒的回合正要跑，现在总结是半截的）。
-		bridge.active = false;
-		await waitFor(() => bridge.requests.length >= 2, 15_000, "waiting 模式下的 10s 重查");
-		assert.equal(recorder.completeCalls, 0, "刚查到没活时应重新起 10s 定时，而不是立刻生成");
-
-		// 重新起表后 10s：生成并显示摘要。
-		await waitFor(() => recorder.completeCalls >= 1, 45_000, "重新起表 10s 后的摘要生成");
+		// 空闲了：下一轮 10s 到点后生成并显示摘要。
+		idle = true;
+		await waitFor(() => recorder.completeCalls >= 1, 20_000, "空闲 10s 后的摘要生成");
 		assert.equal(recorder.widgets.length, 1, "摘要应该已经挂上 widget");
 
 		// widget 渲染的是清洗后的摘要文本（`✦ Recap:` 前缀 + 下方空行）。
@@ -314,7 +290,7 @@ test("间隔由渲染时探测邻居决定：无邻居不加、邻居有内容�
 		assert.match(aloneLines[0] ?? "", /✦ Recap:/);
 		assert.equal(aloneLines[1], "", "摘要下方固定补一个空行");
 
-		// 2) 上方邻居有可见内容（任务清单 / pi-subagents 的 `async subagent` 块）→ 补前导空行。
+		// 2) 上方邻居有可见内容（任务清单 / 任何第三方扩展 widget）→ 补前导空行。
 		const withNeighbour = container({ render: (): string[] => [" ● 3 tasks", "  ◻ #1 甲"], invalidate() {} });
 		const spaced = newComponent(withNeighbour);
 		withNeighbour.children.push(spaced);

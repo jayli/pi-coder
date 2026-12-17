@@ -100,18 +100,16 @@ The environment assumes three packages the extensions integrate with:
 
 ```bash
 pi install npm:pi-web-access                  # pi_web_search / fetch_content / source_check / get_search_content
-pi install npm:pi-subagents                   # subagent / bg_wait / subagent_supervisor
 pi install git:github.com/jayli/superpowers   # the skills the global AGENTS.md and plan mode refer to
 ```
 
-If you copied the shipped `config/settings.json`, all three are already listed in its `packages` array — running the commands above is still the reliable way to make sure they exist on disk, since it is exactly the action that writes those entries.
+If you copied the shipped `config/settings.json`, both are already listed in its `packages` array — running the commands above is still the reliable way to make sure they exist on disk, since it is exactly the action that writes those entries.
 
 `superpowers` is a **pi package** carrying an extension plus 15 skills, and pi pulls it to `~/.pi/agent/git/github.com/jayli/superpowers/`. It replaces the older manual arrangement (skills copied into `~/.agents/skills/` and found by pi's native scan), so nothing needs copying by hand.
 
-Three extensions behave differently without them:
+Two extensions behave differently without them:
 
-- `recap` probes `pi-subagents` over its in-process event bus to avoid summarizing a conversation that still has background subagents running. Without the package the probe fails and is treated as "no subagents".
-- `below-editor-after-statusline` exists to move `pi-subagents`' fleet status line under the statusline. Without the package there is usually nothing to move.
+- `web-search-tree` is a no-op without `pi-web-access` — its three tool blocks never appear.
 - `plan-mode`'s brainstorming mutual-exclusion gate detects a `read` of a `brainstorming/SKILL.md` path. With no `superpowers` package there is no such skill, so the gate simply never fires and every `enter_plan_mode` call shows its consent dialog (fail-open by design).
 
 ## Upgrade

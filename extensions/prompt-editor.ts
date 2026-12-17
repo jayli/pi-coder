@@ -150,9 +150,9 @@ const PLACEHOLDER_COLOR = "dim";
  * 事件才真正丢弃它：回车提交、下一轮开始（`agent_start` / `turn_start`）、压缩（`session_compact`）、
  * 换会话（`session_start`：`/clear`、`/new`、`/resume` 都在这条上）。
  *
- * **触发时机**：结论那条 `turn_end`（`isConcludingReply`）后就排一次请求 —— 与 pi-subagents
- * 的 watchdog 审查并行，而不是等 `agent_settled`（那要等所有 `agent_end` 处理器 settle，
- * watchdog 正挂在其中，实测多等 7~17s）。`agent_settled` 降为兜底：`length` 截断、工具
+ * **触发时机**：结论那条 `turn_end`（`isConcludingReply`）后就排一次请求，而不是等
+ * `agent_settled`（那要等所有 `agent_end` 处理器 settle，实测可能多等数秒到十几秒）。
+ * `agent_settled` 降为兜底：`length` 截断、工具
  * `terminate` 收尾这类 `turn_end` 门槛盖不住的结尾形态在那里补一次（`requestedThisRun` 去重）。
  *
  * `PI_EDITOR_SUGGEST=off` 整体关掉；`PI_EDITOR_SUGGEST_MODEL=provider/modelId` 可换生成
@@ -172,12 +172,11 @@ const SUGGESTION_TIMEOUT_MS = 25_000;
  * 结论那条 `turn_end` 之后等多久才发请求（用户 2026-10-20 定的「再等一小段缓冲」）。
  *
  * 为什么不等 `agent_settled`：pi 的 settled 要等**所有** `agent_end` 处理器 settle 之后才发，
- * 而 pi-subagents 的 watchdog 审查正好挂在 `agent_end` 里（实测 7~17s）—— 挂在 settled 上是
- * 两段串行（watchdog 全程 + 请求全程）。`turn_end` 是能拿到本轮结论的最早时机：那时消息已经
- * 落盘（pi 在 `message_end` 就 append 进 session），watchdog 甚至还没起跑。
+ * 挂在 settled 上会多出一段串行等待。`turn_end` 是能拿到本轮结论的最早时机：那时消息已经
+ * 落盘（pi 在 `message_end` 就 append 进 session）。
  *
  * 但也不是同一时刻就发：结论刚上屏、TUI 还在画最后几帧，先让出一小段把「上屏这件事」办完，
- * 避免请求和渲染抢同一个 tick。这段延迟远小于 watchdog，所以仍然是并行而不是串行。
+ * 避免请求和渲染抢同一个 tick。
  * `PI_EDITOR_SUGGEST_DELAY_MS` 可覆盖（测试用）。
  */
 export const SUGGESTION_DELAY_MS = (() => {
@@ -619,7 +618,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	/**
-	 * 同一个 run 里又起了一轮（watchdog 认了问题后继续、`/goal` 验证不通过续跑、自动重试……）。
+	 * 同一个 run 里又起了一轮（`/goal` 验证不通过续跑、自动重试……）。
 	 * 这时上一条建议是拿**中间结论**猜的，已经过期：清掉它、把去重位放开，让新的结论重新猜。
 	 *
 	 * 为什么不能只靠 `agent_start`：续跑在同一 run 里发起，不会重发 `agent_start`。
@@ -757,10 +756,10 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/**
-	 * 主触发点：结论那条 `turn_end` —— 与 pi-subagents 的 watchdog 审查**并行**（用户 2026-10-20 定）。
+	 * 主触发点：结论那条 `turn_end`（用户 2026-10-20 定）。
 	 *
-	 * watchdog 挂在 `agent_end` 处理器里（实测 7~17s），而 `agent_settled` 要等它 settle 才发；
-	 * 挂在 settled 上是串行两段，用户会先盯十几秒的「Subagent watchdog reviewing」才看到建议。
+	 * `agent_settled` 要等所有 `agent_end` 处理器跑完才发；挂在 settled 上是串行两段，
+	 * 用户会先多等一段时间才看到建议。
 	 * `turn_end` 是最早能拿到本轮结论的时机（消息在 `message_end` 就落盘），所以这里就排一次
 	 * 缓冲的请求（`scheduleSuggestion`）。
 	 *

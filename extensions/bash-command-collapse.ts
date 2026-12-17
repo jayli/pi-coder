@@ -413,21 +413,8 @@ import { gitMetaWriteRoots } from "./bash-command-collapse/git-meta.ts";
 import { getAllowlistStore, getSessionScopes, type AllowlistStore } from "./bash-command-collapse/allowlist.ts";
 import { getSandboxMode } from "./bash-command-collapse/sandbox-mode.ts";
 import { abbreviateCommandPaths, pathAbbrevThreshold } from "./bash-command-collapse/abbrev-path.ts";
-import { detectBashLookup, isSubagentSession, renderLookupRedirect } from "./bash-command-collapse/lookup-redirect.ts";
+import { detectBashLookup, renderLookupRedirect } from "./bash-command-collapse/lookup-redirect.ts";
 
-/**
- * 取 `tool_call` 上下文绑定的会话文件。
- *
- * 为什么不能读 `process.env.PI_SESSION_FILE`：前台派发（`async: false`）的子会话与
- * 父会话**共用一个进程**，那个 env 始终是父会话的值（2026-10-23 实测）。`ctx` 是绑定到
- * 当前会话的，它的 `sessionManager.getSessionFile()` 才指向子会话自己的文件。
- * 取不到就返回 undefined，由 `isSubagentSession` 退回 env 判据。
- */
-function sessionFileOf(ctx: unknown): string | undefined {
-	const manager = (ctx as { sessionManager?: { getSessionFile?: () => unknown } } | undefined)?.sessionManager;
-	const file = manager?.getSessionFile?.();
-	return typeof file === "string" ? file : undefined;
-}
 import { ensureRegistered, isArgsStreaming, isLeader, markReadyIfSettled, setLeaderInvalidate } from "./explored-group/registry.ts";
 import { EMPTY_COMPONENT, createGroupTree } from "./explored-group/render.ts";
 // 「连续非只读 bash 折叠成一个 `Bash` 块」（用户 2026-12-13 定，见 `bash-group/`）。
@@ -2499,21 +2486,8 @@ export default function (pi: ExtensionAPI) {
 	//
 	// `PI_BASH_LOOKUP_GATE=off` 关闭。dangerous 模式（shift+tab）同样不拦 —— 那是用户
 	// 明确要「什么都别管」的态，与沙箱开关同一口径。
-	//
-	// **pi-subagents 的子会话里一律不拦**：async runner 的子会话有 `PI_SUBAGENT_CHILD=1`，
-	// 而**前台（`async: false`）子会话跑在父进程内、没有这个变量**（2026-10-23 实测），
-	// 所以还要看 `ctx.sessionManager` 的会话文件是不是嵌套的 `run-N/session.jsonl`。
-	// 不能改读 `process.env.PI_SESSION_FILE`：扩展与父会话共用一个 `process.env`，那里
-	// 永远是父会话的值。这条闸是交互会话的规则，子代理的 tools 白名单由它自己的 agent
-	// 定义（注意它们**读得到**蒸馏版规则：白名单里的 `core-rules` 注入 AGENTS.core.md，
-	// Tool choice 段在里面，2026-10-24 实测）。实测（2026-10-23 super-dingding 会话）12 个 worker 子代理
-	// 被拦 64 次，每次都白烧一轮却不改用原生工具。详见 `isSubagentSession` 的注释。
-	//
-	// 每调用一次算：`ctx` 绑定在当前会话上，所以不能算在 handler 外。
-	pi.on("tool_call", (event, ctx) => {
-		const lookupGateOn =
-			process.env.PI_BASH_LOOKUP_GATE?.trim().toLowerCase() !== "off" &&
-			!isSubagentSession(process.env, sessionFileOf(ctx));
+	pi.on("tool_call", (event, _ctx) => {
+		const lookupGateOn = process.env.PI_BASH_LOOKUP_GATE?.trim().toLowerCase() !== "off";
 		if (!lookupGateOn || event.toolName !== "bash") return undefined;
 		if (getSandboxMode() === "dangerous") return undefined;
 		const command = (event.input as { command?: unknown } | undefined)?.command;

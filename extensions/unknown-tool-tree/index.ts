@@ -21,7 +21,7 @@
  *
  *   - 工具注册过且有渲染器（bash / read / codemode / mcp__* / tool_search / memory_read …）→
  *     `next()` 返回那个带 `renderCall` / `renderResult` 的对象，本扩展**逐字节原样交给下游**；
- *   - 工具注册过但**没有**自带渲染器（`contact_supervisor` 这类：`pi-subagents` 只给了
+ *   - 工具注册过但**没有**自带渲染器（第三方工具只给了 execute+parameters 这类：
  *     `execute` + `parameters`）→ `next()` 返回 definition，但里没有任何渲染器，pi 于是自己
  *     用 `createCallFallback()` / `createResultFallback()` 套上红底兜底 —— **视觉上与未注册完全
  *     同一条路**，所以也归本扩展接管（用户 2026-10-20：

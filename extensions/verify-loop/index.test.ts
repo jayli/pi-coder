@@ -135,10 +135,7 @@ interface Harness {
 	evaluatorReply: string | undefined;
 }
 
-async function loadHarness(
-	env: Record<string, string | undefined> = {},
-	options: { activeSubagents?: number } = {},
-): Promise<Harness> {
+async function loadHarness(env: Record<string, string | undefined> = {}): Promise<Harness> {
 	const pi = (await import(pathToFileURL(piEntry as string).href)) as {
 		discoverAndLoadExtensions: (
 			configuredPaths: string[],
@@ -164,10 +161,7 @@ async function loadHarness(
 
 	let loaded: Awaited<ReturnType<typeof pi.discoverAndLoadExtensions>>;
 	try {
-		// 子代理探测用的假总线：对 `status` 请求回「没有子代理在跑」。
-		// 不回的话 `hasActiveSubagentWork` 会等满 1s 超时（fail-open 结果一样，但每个用例慢 1s）。
-		const bus = createFakeEventBus(options.activeSubagents ?? 0);
-		loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], projectDir, agentDir, bus);
+		loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], projectDir, agentDir);
 	} finally {
 		for (const key of Object.keys(saved)) {
 			if (saved[key] === undefined) delete process.env[key];
@@ -255,30 +249,6 @@ function lastDraft(result: unknown): { customType?: string; content?: string; di
 	const entries = (result as { entries?: unknown[] } | undefined)?.entries;
 	if (!entries || entries.length === 0) return undefined;
 	return entries[entries.length - 1] as { customType?: string; content?: string; display?: boolean; details?: { kind?: string } };
-}
-
-/**
- * 假的 pi 事件总线：只认 pi-subagents 的 RPC 频道，回 `fleet.totalActive = <n>`。
- * recap/subagents.ts 的 `isSubagentWorkActive` 读的就是这个字段。
- */
-function createFakeEventBus(active = 0): { on: (channel: string, handler: (data: unknown) => void) => () => void; emit: (channel: string, data: unknown) => void } {
-	const handlers = new Map<string, Set<(data: unknown) => void>>();
-	return {
-		on(channel, handler) {
-			const set = handlers.get(channel) ?? new Set();
-			set.add(handler);
-			handlers.set(channel, set);
-			return () => set.delete(handler);
-		},
-		emit(channel, data) {
-			const request = data as { requestId?: string; method?: string };
-			if (channel !== "subagents:rpc:v1:request" || request.method !== "status") return;
-			const replyChannel = `subagents:rpc:v1:reply:${request.requestId}`;
-			for (const handler of handlers.get(replyChannel) ?? []) {
-				handler({ success: true, data: { fleet: { totalActive: active } } });
-			}
-		},
-	};
 }
 
 // =============================================================================
@@ -601,20 +571,6 @@ test(
 		assert.equal(draft?.details?.kind, "goal-halted");
 		assert.match(draft?.content ?? "", /无进展/);
 		assert.equal(harness.evaluations.length, 0, "halt 判定在评估之前，不花模型调用");
-	},
-);
-
-test(
-	"后台子代理还在跑 → 本轮跳过评估（CC：background work defers evaluation）",
-	{ skip },
-	async () => {
-		const harness = await loadHarness({}, { activeSubagents: 1 });
-		await harness.goal("所有测试通过");
-		harness.evaluatorReply = '{"verdict":"not_met","reason":"还差"}';
-
-		const messages = [user("开始"), assistantText("发出去了，等子代理")];
-		assert.equal(await settleWithGoal(harness, messages), undefined, "子代理在跑时不评估也不续跑");
-		assert.equal(harness.evaluations.length, 0);
 	},
 );
 

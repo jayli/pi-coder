@@ -88,7 +88,7 @@ test("时间轴：影子飞过短词之后就等周期到底（不提前重画�
 });
 
 test("时间轴：扫到一半切成更短的词（影子已在新词后面）→ 等间隔到点再从头扫", () => {
-	// 用户场景：`Subagent watchdog reviewing` 扫到第 20 列时切成 `Working`（7 列）。
+	// 用户场景：长标签扫到第 20 列时切成 `Working`（7 列）。
 	const elapsed = 1000; // 20 列/秒 ⇒ 中心 = −2.5 + 20 = 17.5
 	assert.equal(shadowColumnAt(elapsed), 17.5);
 	assert.equal(shadowSchedule(elapsed, 20).center, 17.5, "长词上还在扫");

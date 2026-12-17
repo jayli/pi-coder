@@ -1,29 +1,35 @@
 /**
- * working-indicator.ts — 语义化 working spinner 文案 + 运行时长读秒
+ * working-indicator.ts — 语义化 working spinner 文案 + 状态读数
  *
  * pi 内置的 working loader 在流式期间只显示一句固定的 "Working"，看不出当前
- * 在做什么、已经跑了多久。这个扩展用 `ctx.ui.setWorkingMessage()` 把它换成
- * 随状态变化的文案，并在尾部挂一个每秒读秒的运行时长。
+ * 在做什么。这个扩展用 `ctx.ui.setWorkingMessage()` 显示当前状态与 Think 文本流，
+ * 同时通过 `setStatus("working-stats", …)` 把当前段的 token 数与运行时长发布给 statusline。
  *
- * 文案规则：
- *   bash 工具          → Tools Calling (↓ N tokens · D)
- *   edit 工具          → Editing         (↓ N tokens · D)
- *   write 工具         → Writing         (↓ N tokens · D)
- *   read 工具          → Reading         (↓ N tokens · D)
- *   模型推理中         → Thinking        (↓ N tokens · D)
- *   其他（含未知工具） → Working         (D)
+ * 状态全称：
+ *   bash 工具          → Tools Calling
+ *   read 工具          → Reading
+ *   edit 工具          → Editing
+ *   write 工具         → Writing
+ *   模型推理中         → Thinking
+ *   其他（含未知工具） → Working
  *
- * 配色：**标签用正文色（正常白），后面的统计段保持 pi 默认的 muted 灰**。
- * 详见 `formatWorkingMessage` 的注释 —— 颜色必须拼进文案字符串里，因为 pi 只按
- * 「整条文案」上色，没有分段着色的入口。
+ * 有 Think text flow 时直接把它放在 spinner 后面，不加任何图标或前缀，例如
+ * `⠋ which is a notable architectural smell.`；没有 Think text flow 时显示完整状态词 +
+ * `(esc to interrupt)`，例如 `⠏ Tools Calling (esc to interrupt)`，不再保留尾随省略号。
+ * Think 文本流沿用 `thinkingText` 暗色 + 斜体，并单独参与扫光；标签扫光与它互斥：
+ * 有 Think 文本流时只扫文本流，没有时才扫完整状态词，`(esc to interrupt)` 保持 muted 静态。
  *
- * 时长格式：<60s 用 `42s`；≥60s 用 `1m 23s`；≥1h 用 `1h 23m 32s`。
+ * 数字读数（`D · ↓ N tokens`，无括号，例如 `0m 23s · ↓ 4550 tokens`）不再挤在 spinner 里，
+ * 而是由 statusline 第三行左侧以 muted 显示；没有当前活动段时只显示时长 `D`。
+ *
+ * statusline 读数时间始终带分和秒：<1h 用 `0m 23s` / `2m 43s`，≥1h 用 `1h 23m 32s`；
+ * 回合结束符沿用旧的 `formatDuration`（<60s 仍可显示 `42s`）。
  *
  * token 口径说明：`↓ N tokens` 是**当前这一小段的产出量**，不是回合累加值。每次推理段
  * （`thinking_start`）、每次工具参数段（`toolcall_start`）都从 0 重新开始数 —— 否则一个
  * 回合里跑几次工具，数字会一路涨上去，看不出「这次 bash 命令有多大」。实现上按段类型
  * 分成独立的计数器（推理段 / 工具参数段各一份），显示的数跟着当前文案走：`Thinking` 配
- * 推理段的数、`Tools Calling` / `Editing` / `Writing` / `Reading` 配工具参数段的数。
+ * 推理段的数，`Tools Calling` / `Reading` / `Editing` / `Writing` 配工具参数段的数。
  * 正文段（`text_delta`）刻意不计：它从不显示，累加只会污染后面几段的数。
  *
  * 四个实测得来的实现前提（都验证过）：
@@ -44,17 +50,14 @@
  *      catch-up 补一段（补了反而会和 delta 重复计数）。
  *
  * 时长口径说明：秒数是**回合级**时钟（从 `agent_start` 起算），不是每个活动
- * 各自计时。这样 `Working (42s)` 和 `Tools Calling (… · 42s)` 是同一个数，
+ * 各自计时。这样 `Working` 和 `Tools Calling` 发布到 statusline 的时长是同一个数，
  * 不会因为状态切换而跳回 0 —— 切换活动时时钟若重置，读秒就失去了"这个回合
  * 已经花了多久"的意义。**token 数正好相反，是段级的**：时长答"这个回合跑了多久"，
  * token 答"当前这一段产出了多少"，两个口径刻意不同。
  *
- * 行尾还有一段**右对齐的提示词摘要**（`working-summary.ts` 算布局）：当前回合
- * 用户输入**压平成一行**后的前排字符，放不下就截断补 `…`，形如
- *
- *     ⠧ Working (23s)                        ✦ /init 我要优化…
- *
- * 用来在长任务跑起来之后提醒「这一轮到底在干什么」。压平规则见 `flattenPrompt`：
+ * 当前回合用户输入仍会压平并（必要时）异步压成一句 Prompt 摘要，但它不再挤在 spinner 行尾：
+ * 这里通过 `setStatus("working-prompt", …)` 发布纯文本，由 statusline 固定在第三行显示
+ * `Prompt: …`。压平规则见 `flattenPrompt`：
  * 多行折成一句（行间按两侧字符决定补不补空格，CJK 折行处不插空格）、缩进 / 制表符 /
  * 连续空格折叠、ANSI 转义与零宽字符剥掉、Markdown 排版噪声（列表符号 / 引用 / 标题 /
  * 代码围栏标记行）剥掉 —— 截断针对整段而不只是第一行。几个要点：
@@ -83,30 +86,16 @@
  *     请求一定带着思考：实测 3-20s、600-1400 个 thinking token。默认用当前会话模型，
  *     想省钱 / 提速可以 `PI_WORKING_SUMMARY_MODEL=provider/modelId` 换成便宜快的模型，
  *     或者 `PI_WORKING_SUMMARY_LLM=off` 整个关掉。
- *   - 右对齐靠「把整行可见宽度恰好凑满预算」实现：pi 的 working message 走
- *     Text 的 word-wrap，只有不超宽才单行原样输出（详见 working-summary.ts
- *     头注释）。预算 = 终端列数 − 4（spinner "⠧ " 2 列 + Text paddingX 左右
- *     各 1 列），终端宽度每次刷新现读 `process.stdout.columns`，resize 后
- *     下一个 1s tick 自愈。
- *   - 摘要段另有**整段宽度上限 = 终端宽度的一半**（`floor(cols / 2)`，含
- *     `✦ ` 前缀）：宽终端上剩余空间再多，摘要也不会超过半屏，免得长提示词
- *     把左边的状态文案挤得只剩几列；上限收窄出的富余并进 gap，右对齐不变。
- *     请求目标长度用的是同一个 `availableSummaryTextWidth`，所以「要求模型写多长」
- *     与实际能显示多少列是同一份数学。
- *   - 只对**独立 spinner 行**（statusContainer）精确成立。若 working 指示器被
- *     嵌进编辑器上边框（内置编辑器的 embedWorkingStatus 模式；本机装的
- *     prompt-editor.ts 没开嵌入，所以走独立行），边框渲染会把超宽部分截掉、
- *     摘要自动退化为不显示（折行发生在 gap 的空格处，第一行仍是原文案），
- *     不会渲染出半截摘要。
- *   - 配色：`✦` 用 syntaxKeyword（语法高亮的关键字色，在各行主题里都够显眼又不刺眼），
- *     摘要正文用 muted（与统计段一致，不跟标签抢注意力）。
+ *   - spinner 行尾只服务于 Think 文本流；数字读数与 Prompt 摘要由 statusline 第三行统一排版，
+ *     沿用原来的半屏上限与尾部省略，不再需要把 working message 凑到终端整宽。
+ *   - 模型请求仍用 `availableSummaryTextWidth` 计算目标长度，所以要求模型写的长度与专用行
+ *     最终可显示的宽度保持一致。
  *   - 开关：`PI_WORKING_SUMMARY=off` 整段关闭；`PI_WORKING_SUMMARY_LLM=off` 只关掉
  *     模型压缩（退回「压平 + 截断」）；`PI_WORKING_SUMMARY_TRIGGER=<n>` 调触发倍数
  *     （默认 1 = 只要放不下就请求；调大则先容忍截断，见 `SUMMARY_TRIGGER_RATIO`）；
  *     `PI_WORKING_SUMMARY_MODEL=provider/modelId` 指定摘要模型（缺省用
  *     当前会话模型，也可以用便宜快的模型，摘要只是个附带请求）；
- *     `PI_WORKING_SUMMARY_GAP=<n>` 调整左段与摘要之间的最小空隙（默认 1 列；
- *     右对齐时实际空隙通常远大于它，这个值只是窄终端下的下限）。
+ *     `PI_WORKING_SUMMARY_GAP=<n>` 调整请求预算里的最小间隔（默认 1 列）。
  *
  * ## spinner 幻彩帧（`spinner-frames.ts`）
  *
@@ -138,17 +127,33 @@
  * 开关：`PI_SPINNER_RAINBOW=off` 回到单色 accent；`PI_SPINNER_COLOR_HOLD=<帧数>` 调每种
  * 颜色持续多久（默认 19 帧 ≈ 1.5s；1 = 每帧一换，在 80ms 帧率下是频闪，不是幻彩）。
  *
+ * ## Think 行尾文本
+ *
+ * 对话内容里的 thinking block 由 `thinking-collapse.ts` 在组件建树前过滤掉，因此不会再留下
+ * `Think:` 区域或 `Thought for …` 收尾。reasoning delta 到达时，这里直接把摘要器选出的短句接到
+ * spinner 后面（直接显示 `<文本流>`，无图标）：正文沿用 `thinkingText` 暗色 + 斜体，只有正文
+ * 参与扫光，放不下就从尾部省略。段落摘要沿用 `summary.ts` 的随机冷却，正文用 `think-spinner.ts`
+ * 在同一状态上收口。
+ *
+ * Think 结束后不立刻撤掉行尾文本：`thinking_end` / `toolcall_start` 会把最后一帧冻结成残影，
+ * bash / read / write 等流式参数与工具执行阶段继续保留（状态读数仍跟着当前工具走，spinner
+ * 不显示工具前缀）。
+ * 残影一直留到旁白开始（`text_start` / `text_delta`）、下一段 Think 开始或回合收尾；这样
+ * “Think 刚结束就空白”的断层消失，又不会被旁白和后续工具反复带回来。
+ *
  * ## 标签扫光（`label-shadow.ts`）
  *
  * 用户 2026-10-28 要的效果：一道有渐变的黑影**从左到右快速划过整个状态词**，像有个东西飞过去
- * 遮住了光，单词中间被压暗一下又立刻亮回来；**两秒一次**。范围是 `Working` / `Reading` /
- * `Tools Calling`（`Tools Calling` 由用户在 2026-12-05 纳入，与 `Working` 走同一道暗影）；
- * `Thinking` / `Editing` / `Writing` 不扫。压暗方式是**字色混向黑**（用户定：不用 `\x1b[2m`
- * 那种由终端自己决定深度的 faint，也不用主题的 muted 槽）。
+ * 遮住了光，单词中间被压暗一下又立刻亮回来；**两秒一次**。压暗方式是**字色混向黑**（用户定：
+ * 不用 `\x1b[2m` 那种由终端自己决定深度的 faint，也不用主题的 muted 槽）。
+ *
+ * 用户 2026-12-17 定：标签扫光与 Think 文本扫光互斥。有 Think text flow（live 或工具阶段残影）
+ * 时只扫 Think 文本，前面不显示任何前缀；没有 Think text flow 时，完整状态词
+ * （`Tools Calling` / `Thinking` / `Working` 等）统一开启扫光，`(esc to interrupt)` 保持静态。
  *
  * 时间轴是**恒定速度**而不是「每周期固定时长」（用户定：不管单词多长，划过的速度一样）：
  * 默认 20 列/秒，两秒一趟 ⇒ 一趟能走 40 列。`Working`（7 列）约 0.65s 飞过、剩下 1.35s 词上
- * 无影子；`Subagent watchdog reviewing`（27 列）则扫 1.65s。
+ * 无影子。
  *
  * **跨状态连续**（用户 2026-10-28 定）：影子位置只由**回合时钟**决定（`shadowColumnAt`），与标签
  * 宽度无关。所以扫到单词一半时状态切换了，影子在**原位置**继续往右扫（换个更长的词就是同一道
@@ -198,44 +203,24 @@
  *     结束时长不会与 spinner 最后一帧对不上。
  *   - 只认正常完成：结局在 `agent_before_settle` 记下（`agent_settled` 不带载荷），`aborted` /
  *     `error` 不写 —— ESC 打断保持现状，spinner 直接消失。
- *   - **还有子代理或后台任务在跑就不写**（子代理：用户 2026-10-08 要求；后台任务：
- *     2026-12-15 修复，见下）。
+ *   - **还有后台任务在跑就不写**（2026-12-15 修复，见下）。
  *   - 不做任何清理：条目一旦写进会话就是历史，`agent_start` 不再碰它（这正是这次改动的目的）。
  *   - 开关 `PI_TURN_MARKER=off`。
  *
- * ## 为什么还有子代理 / 后台任务在跑时不写结束符（`workStillPending`）
+ * ## 为什么还有后台任务在跑时不写结束符（`workStillPending`）
  *
- * 病根：异步子代理是**脱离回合**的 —— `subagent({ async: true })` 发出去主回合就结束，
- * 子代理还在后台跑几分钟，结果由被唤醒的**后续回合**带回。而 `agent_settled` 只看
- * `outcome === "completed"`，于是主回合结束时照样画一行「✻ … · done 8:04 AM」，
- * 它恰好紧贴在 pi-subagents 的 `async subagent · background` 块下面 —— 用户原文：
- * 「我希望当有 subagent 进行的时候不要输出这个结束标记，因为还有 subagent 进行中」。
- * 结束符断言的语义是「这一轮真做完了」，而那一刻并没有。
+ * `run_in_background` 的任务终态会发 `<background-task-notification>` 并 `triggerTurn`。
+ * 如果它落在 `agent_settled` 之后到达，就会在已写的结束符下面再起一轮，把「· done HH:MM」
+ * 顶进内容流中间（实测 5 任务用例：结束符写于 12:07:57.335，bg_5 在 12:07:57.390 才结束，
+ * 通知随即起下一轮）。判据由 background-tasks 扩展回：有 running 任务、有 pendingNotices
+ * 待投递、或有终态任务正在 `finishTask`（worktree 清理 → 入队通知）里，都算还有后台工作；
+ * 探不到同样 fail-open。
  *
- * 判据走**仓库里现成的探测**：`recap/subagents.ts` 的 `hasActiveSubagentWork(pi.events)`
- * —— pi-subagents 的进程内事件总线 RPC（`subagents:rpc:v1:request` 的 `status` 方法 →
- * `fleet.totalActive`，前台 / 异步 / 排队都算），`verify-loop` 已经这么用了。不新增文件、
- * 不 import pi-subagents 的任何文件（它是独立安装的 npm 包，也可能压根没装）。
- *
- * 两条规则（用户 2026-10-08 选）：
- *   - 探到有活 → 不写。子代理唤醒的那一轮结束时（若真跑完了）会写自己的结束符，语义
- *     正好落回「这轮真做完了」。
- *   - 探不到答案（没装 pi-subagents / 协议不认识 / 超时 / 抛异常）→ 当作没有，照常写
- *     （fail-open，recap 的既定口径）。
- *
- * 代价：每个正常完成的回合多一次进程内 RPC。装了 pi-subagents 是毫秒级；没装的机器要
- * 等一次超时 —— pi 的 `EventBus` 只暴露 `emit`/`on`/`clear`（`dist/core/event-bus.js`），
- * **没有 listenerCount**，无法在「没对端」时零成本短路，所以超时值是这里唯一的成本旋钮
+ * 代价：每个正常完成的回合多一次进程内 RPC，对端不在时等一次超时 —— pi 的 `EventBus` 只
+ * 暴露 `emit`/`on`/`clear`（`dist/core/event-bus.js`），**没有 listenerCount**，无法在
+ * 「没对端」时零成本短路，所以超时值是这里唯一的成本旋钮
  * （`PI_TURN_MARKER_PROBE_TIMEOUT_MS`，默认 300ms）。探测放在 completed 判断**之后**，
  * 被打断 / 报错的回合一次都不问。
- *
- * 2026-12-15 起**后台任务同样算在内**（`background-tasks/probe.ts` 的
- * `hasActiveBackgroundWork`，与子代理探测并行）：`run_in_background` 的任务终态会发
- * `<background-task-notification>` 并 `triggerTurn`。如果它落在 `agent_settled` 之后到达，
- * 就会在已写的结束符下面再起一轮，把「· done HH:MM」顶进内容流中间（实测 5 任务用例：
- * 结束符写于 12:07:57.335，bg_5 在 12:07:57.390 才结束，通知随即起下一轮）。判据由
- * background-tasks 扩展回：有 running 任务、有 pendingNotices 待投递、或有终态任务
- * 正在 `finishTask`（worktree 清理 → 入队通知）里，都算还有后台工作；探不到同样 fail-open。
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -243,10 +228,8 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import * as piTui from "@earendil-works/pi-tui";
 import {
 	DEFAULT_MIN_GAP,
-	SUMMARY_MARKER,
 	availableSummaryTextWidth,
 	flattenPrompt,
-	layoutPromptSummary,
 } from "./working-summary.ts";
 import {
 	DEFAULT_FRAMES_PER_COLOR,
@@ -271,8 +254,30 @@ import {
 	type ShadowPaint,
 	type ShadowTiming,
 } from "./label-shadow.ts";
-import { hasActiveSubagentWork } from "../recap/subagents.ts";
 import { hasActiveBackgroundWork } from "../background-tasks/probe.ts";
+import { PROMPT_STATUS_KEY, WORKING_STATS_STATUS_KEY } from "./prompt-status.ts";
+import {
+	advanceThinkSpinner,
+	formatThinkSpinnerBody,
+	formatThinkSpinnerFlow,
+	type ThinkSpinnerState,
+} from "./think-spinner.ts";
+import {
+	THINKFLOW_CONFIG_FILENAME,
+	loadThinkflowConfig,
+	saveThinkflowConfig,
+	thinkflowConfigPath,
+} from "../thinking-collapse/thinkflow.ts";
+import { createLightPaint } from "../thinking-collapse/light-render.ts";
+import {
+	DEFAULT_LIGHT_TIMING,
+	lightSchedule,
+	lightSegments,
+	normalizeLightTiming,
+	paintLight,
+	type LightPaint,
+	type LightTiming,
+} from "../thinking-collapse/light.ts";
 import {
 	TURN_MARKER_ENTRY_TYPE,
 	formatEndClock,
@@ -281,28 +286,27 @@ import {
 	turnMarkerTextFromEntry,
 } from "./turn-marker.ts";
 
-/** 工具名 → 文案。没列进来的工具一律回落到 Working（按需求「其他情况都显示 Working」）。 */
-const TOOL_LABELS: Record<string, string> = {
-	bash: "Tools Calling",
+type ActivityKey = "thinking" | "tools" | "edit" | "write" | "read" | "working";
+
+/**
+ * 有 Think text flow 时直接显示文本流，不带前缀；没有 Think text flow 时显示完整状态词 +
+ * `(esc to interrupt)`，避免 spinner 太单薄。
+ */
+const ACTIVITY_FULL_LABELS: Record<ActivityKey, string> = {
+	thinking: "Thinking",
+	tools: "Tools Calling",
 	edit: "Editing",
 	write: "Writing",
 	read: "Reading",
+	working: "Working",
 };
-
-const THINKING_LABEL = "Thinking";
-const DEFAULT_LABEL = "Working";
-/**
- * **不参与标签扫光**的状态：`Thinking` 与两个编辑态（`Editing` / `Writing`）。
- * `Tools Calling` 原本也在这里，用户 2026-12-05 要求它跟 `Working` 一样扫，于是移出。
- *
- * 从 `TOOL_LABELS` 派生而不是重写字符串：工具名 → 文案的映射只该有一处，否则改文案时
- * 这个集合会暗暗失效（表现是「刚排除掉的状态又开始扫了」，很难想到是这里）。
- */
-const SHADOW_EXCLUDED_LABELS: ReadonlySet<string> = new Set([
-	THINKING_LABEL,
-	TOOL_LABELS.edit,
-	TOOL_LABELS.write,
-] as string[]);
+const TOOL_ACTIVITY: Record<string, ActivityKey> = {
+	bash: "tools",
+	edit: "edit",
+	write: "write",
+	read: "read",
+};
+const INTERRUPT_HINT = "(esc to interrupt)";
 /**
  * 问卷工具名（`ask-user-question/` 扩展注册的）。它在问卷期间把 working indicator 冻结成单帧、
  * 退出时无参恢复成 pi 的**默认**帧（见文件头「spinner 幻彩帧」），所以本扩展要在它结束时补装彩帧。
@@ -316,15 +320,12 @@ const ASK_USER_QUESTION_TOOL = "ask_user_question";
  */
 const FROZEN_SPINNER_FRAME = "⠿";
 
-/**
- * 文案两个色段。标签用 `text`（正文正常色，深色主题下就是那条浅白），统计段用
- * `muted` —— 和 pi 给整条 working message 上的默认色**同一个槽位**，所以那截灰
- * 渲染出来和改动前一致（只是转义符的位置从整条包一层变成统计段自己带前缀）。
- */
+/** spinner 标签用正文色（正常白）；Think 文本流仍走 thinkingText 暗色 + 斜体。 */
 const LABEL_COLOR = "text";
-const STATS_COLOR = "muted";
-/** 摘要标记 `✦` 的颜色：语法高亮的关键字色，作行尾的视觉锚点。 */
-const SUMMARY_MARKER_COLOR = "syntaxKeyword";
+/** running message 行尾 Think 文本的样式：沿用 thinking 块的暗色 + 斜体。 */
+const THINK_TEXT_COLOR = "thinkingText";
+const ITALIC_ON = "\u001b[3m";
+const ITALIC_OFF = "\u001b[23m";
 
 /**
  * spinner（"⠧ " 2 列）+ Text 组件 paddingX（左右各 1 列）占掉的列数：
@@ -389,10 +390,10 @@ const SUMMARY_MAX_ATTEMPTS = 2;
  */
 const SUMMARY_MAX_TOKENS = 1024;
 /**
- * 估算「左段（标签 + 统计段）占多宽」的余量，只用于请求模型时算目标长度。
- * 请求发生在 `input` 事件里，那时这一回合还没开始、真实左段不存在，只能按工具执行态
- * （最长的 `Tools Calling (↓ N tokens · D)`）估一个偏保守的值：宽终端上真正
- * 起作用的是半屏上限，这个估计只在窄终端里生效，估小了反而会让摘要被截。
+ * 估算 statusline 第三行左侧（读数 + `Prompt:` 标签 + 间距）占多宽的余量，只用于请求模型时
+ * 算目标长度。请求发生在 `input` 事件里，那时这一回合还没开始、真实读数不存在，只能按
+ * `24m 21s · ↓ 13744 tokens` 这类偏长的值估一个保守值：宽终端上真正起作用的是半屏上限，
+ * 这个估计只在窄终端里生效，估小了反而会让摘要被截。
  */
 const SUMMARY_LEFT_WIDTH_ESTIMATE = 34;
 /**
@@ -415,6 +416,24 @@ const SHADOW_TIMING: ShadowTiming = {
 	bandColumns: envNumber("PI_LABEL_SHADOW_BAND", DEFAULT_SHADOW_TIMING.bandColumns),
 	maxStrength: envNumber("PI_LABEL_SHADOW_STRENGTH", DEFAULT_SHADOW_TIMING.maxStrength),
 };
+/**
+ * spinner 行尾 Think 文本的扫光。沿用旧 Think 展示区的独立旋钮，节奏与带宽不跟标签影子共用：
+ * 灯光只作用于 spinner 里的 Think 文本，标签本身仍不扫。
+ */
+const THINK_LIGHT_ENABLED = (process.env.PI_THINK_LIGHT ?? "").trim().toLowerCase() !== "off";
+const THINK_LIGHT_TIMING: LightTiming = normalizeLightTiming({
+	periodMs: envNumber("PI_THINK_LIGHT_PERIOD_MS", DEFAULT_LIGHT_TIMING.periodMs),
+	columnsPerSecond: envNumber("PI_THINK_LIGHT_SPEED", DEFAULT_LIGHT_TIMING.columnsPerSecond),
+	bandColumns: envNumber("PI_THINK_LIGHT_BAND", DEFAULT_LIGHT_TIMING.bandColumns),
+});
+/**
+ * pi 自身按 16ms 节流重绘；扫光算出的逐列间隔可能比它短，封底在这里，免得排出一串永远不会
+ * 上屏的定时器。静止段仍由 `lightSchedule` 给出长间隔，不空转。
+ */
+const THINK_LIGHT_TICK_MS = (() => {
+	const raw = Number((process.env.PI_THINK_LIGHT_TICK_MS ?? "").trim());
+	return Number.isFinite(raw) && raw >= 5 ? raw : 16;
+})();
 /** 解析 env 里的正数；缺省 / 解析不出就用默认值（`normalizeTiming` 还会再夹一次范围）。 */
 function envNumber(name: string, fallback: number): number {
 	const raw = (process.env[name] ?? "").trim();
@@ -477,7 +496,7 @@ const TURN_MARKER_COLOR = "dim";
  */
 const TURN_MARKER_INDENT = " ";
 /**
- * 结束符前那两路探测（子代理 / 后台任务，并行）的超时（`PI_TURN_MARKER_PROBE_TIMEOUT_MS`）。
+ * 结束符前那次后台任务探测的超时（`PI_TURN_MARKER_PROBE_TIMEOUT_MS`）。
  *
  * 装了对应扩展时对端回的是内存快照、毫秒级就到，这个值只在**没装**的时候起作用：
  * pi 的事件总线没有 listenerCount（见文件头），探不到对端时只能等满一次超时。300ms 够
@@ -489,31 +508,6 @@ export const TURN_MARKER_PROBE_TIMEOUT_MS = (() => {
 	if (raw === "") return DEFAULT_TURN_MARKER_PROBE_TIMEOUT_MS;
 	const value = Number(raw);
 	return Number.isFinite(value) && value > 0 ? value : DEFAULT_TURN_MARKER_PROBE_TIMEOUT_MS;
-})();
-/**
- * watchdog 提示开关（`PI_WORKING_INDICATOR_WATCHDOG=off` 关闭）。关掉后 spinner 在
- * watchdog 审查期间仍显示普通 Working，不做特殊提示。
- */
-const WATCHDOG_HINT_ENABLED = (process.env.PI_WORKING_INDICATOR_WATCHDOG ?? "").toLowerCase() !== "off";
-/**
- * watchdog 审查期间显示的文案（用户指定，英文，不带时长/省略号）。
- */
-export const WATCHDOG_LABEL = "Subagent watchdog reviewing";
-/**
- * `agent_end` 之后多久还没 settle 就认定「有东西在阻塞」并切到 watchdog 文案。
- *
- * 依据：pi-subagents 的 watchdog 在**每个改过仓库的回合**的 `agent_end` 里跑一次独立
- * 模型审查（实测 7~17s），而 pi 要等所有 `agent_end` handler 跑完才清 spinner —— 所以
- * 那段时间 spinner 一直转却没有解释。正常回合 `agent_end` → `agent_settled` 是毫秒级，
- * 2s 阈值不会误报；唯一同样会阻塞这段窗口的自动压缩，由 `session_before_compact`
- * 取消定时器兜底（见下）。`PI_WORKING_INDICATOR_WATCHDOG_DELAY_MS` 覆盖（测试用）。
- */
-export const DEFAULT_WATCHDOG_DELAY_MS = 2_000;
-export const WATCHDOG_DELAY_MS = (() => {
-	const raw = (process.env.PI_WORKING_INDICATOR_WATCHDOG_DELAY_MS ?? "").trim();
-	if (raw === "") return DEFAULT_WATCHDOG_DELAY_MS;
-	const value = Number(raw);
-	return Number.isFinite(value) && value > 0 ? value : DEFAULT_WATCHDOG_DELAY_MS;
 })();
 /**
  * 幻彩里每种颜色持续的**帧数**（`PI_SPINNER_COLOR_HOLD`，默认 19 帧 × 80ms = 1520ms ≈ 1.5s
@@ -529,15 +523,18 @@ const SUMMARY_MIN_GAP = (() => {
 	return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_MIN_GAP;
 })();
 
+/** Think 结束后冻结的最后一帧；工具阶段只读它，不再推进摘要冷却。 */
+interface ThinkFlowSnapshot {
+	text: string;
+	spinnerState: ThinkSpinnerState | undefined;
+	scroll: boolean;
+	startedAt: number;
+}
+
 /** 终端列数；拿不到（非 TTY）或异常窄时退回 80。每次刷新现读，resize 自愈。 */
 function terminalWidth(): number {
 	const cols = process.stdout.columns;
 	return Number.isFinite(cols) && cols >= 20 ? Math.floor(cols) : 80;
-}
-
-/** 只用到 `fg` 的主题接口 —— 探针 / 单测里可以喂一个只有 `fg` 的假对象。 */
-export interface WorkingMessageTheme {
-	fg(color: string, text: string): string;
 }
 
 /**
@@ -567,85 +564,6 @@ function shadowColorOpsFrom(tui: unknown): ShadowColorOps | null {
 }
 
 const SHADOW_COLOR_OPS = shadowColorOpsFrom(piTui);
-
-/**
- * 组装 spinner 文案：标签（`Tools Calling` / `Editing` / …）走正文色，后面的统计段
- * （`(↓ 70 tokens · 10s)`）走 muted 灰。
- *
- * 为什么要自己上色：pi 的 `WorkingStatusIndicator` 把整条 working message 交给
- * `theme.fg("muted", message)`（非嵌入态；嵌入编辑器边框时是边框色），没有分段着色的
- * 入口，`setWorkingMessage()` 收的就是一个字符串。好在 `Theme.fg` 只重置前景色
- * （结尾是 `\x1b[39m` 而不是 `\x1b[0m`），于是「标签染 text + 统计段再染 muted」的
- * 拼接结果是稳定的：标签的重置符止于标签末尾，统计段自己带上 muted 前缀，最外层的
- * 那次 muted 只是多包了一层、渲染上无副作用。
- *
- * 统计段的 muted **必须显式写出来**，不能指望外层那次 `fg("muted")` —— 标签里的
- * `\x1b[39m` 已经把外层的前景色重置成终端默认色了，不重新上色的话那截灰会变白。
- *
- * 拿不到主题时（理论上只有非 TUI 上下文）退回纯文本：外层仍按 pi 的默认色渲染，
- * 只是标签不再是白的。
- */
-export function formatWorkingMessage(
-	theme: WorkingMessageTheme | undefined,
-	label: string,
-	stats: string | null,
-): string {
-	if (theme === undefined) return labelWithStats(label, stats);
-	return formatStyledWorkingMessage(theme, theme.fg(LABEL_COLOR, label), stats);
-}
-
-/** 纯字符串拼接（`theme === undefined` 的降级形态）：不染色，外层按 pi 默认色渲染。 */
-function labelWithStats(label: string, stats: string | null): string {
-	return stats === null ? label : `${label} ${stats}`;
-}
-
-/**
- * 与 `formatWorkingMessage` 相同，但标签**已经上过色**（影子动画逐段染色后的结果）。
- *
- * 拆成两个函数是因为标签的颜色不再是「一个色」，而是一段段不同深浅的色 —— 统计段的 muted
- * 处理、分隔空格归属这些细节必须两边完全一致，所以只有「标签怎么染色」这一步不一样。
- */
-function formatStyledWorkingMessage(
-	theme: WorkingMessageTheme | undefined,
-	styledLabel: string,
-	stats: string | null,
-): string {
-	if (theme === undefined) return labelWithStats(styledLabel, stats);
-	return stats === null ? styledLabel : `${styledLabel}${theme.fg(STATS_COLOR, ` ${stats}`)}`;
-}
-
-/**
- * 在左段（标签+统计）之后补空隙、接上右对齐的提示词摘要。放不下（终端太窄 /
- * 左段太宽 / 提示词为空）时原样返回左段 —— 摘要永远是增强，不挤掉原有信息。
- *
- * 传入的 `summaryText` 是 `input` 事件里已经压平缓存好的整段提示词（见文件头注释），
- * 这里只做布局。宽度计算用 pi-tui 的 `visibleWidth`（与渲染器折行同一套实现），布局数学在
- * `working-summary.ts`（纯函数，有单测）。gap 空格夹在两段各自的颜色重置之后、
- * 之前，不归属任何色段（空格本来就没有前景色）。
- */
-function appendPromptSummary(
-	theme: WorkingMessageTheme | undefined,
-	left: string,
-	summaryText: string | null,
-): string {
-	if (summaryText === null || summaryText === "") return left;
-	const termWidth = terminalWidth();
-	const layout = layoutPromptSummary({
-		promptText: summaryText,
-		leftWidth: visibleWidth(left),
-		totalWidth: termWidth - SPINNER_AND_PADDING_COLUMNS,
-		// 摘要段（含 `✦ `）不超过半屏，免得长提示词把左侧状态文案挤没。
-		maxWidth: Math.floor(termWidth / 2),
-		widthOf: visibleWidth,
-		minGap: SUMMARY_MIN_GAP,
-	});
-	if (layout === null) return left;
-	const styledSummary =
-		theme === undefined
-			? `${SUMMARY_MARKER} ${layout.summaryText}`
-			: `${theme.fg(SUMMARY_MARKER_COLOR, SUMMARY_MARKER)}${theme.fg(STATS_COLOR, ` ${layout.summaryText}`)}`;
-	return `${left}${" ".repeat(layout.gap)}${styledSummary}`;
-}
 
 /** 摘要用哪个模型：`PI_WORKING_SUMMARY_MODEL` 解析得到就用它，否则用当前会话模型。 */
 function resolveSummaryModel(ctx: ExtensionContext): NonNullable<ExtensionContext["model"]> | undefined {
@@ -735,7 +653,25 @@ export function formatDuration(ms: number): string {
 	return `${minutes}m ${seconds}s`;
 }
 
+/**
+ * statusline 左侧读数专用：时间始终带分和秒（准备阶段也显示 `0m 0s`，不缩成 `0s`）；
+ * 超过 1 小时继续沿用 `1h 2m 3s` 的全段格式。
+ */
+export function formatStatusDuration(ms: number): string {
+	const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+	if (totalSeconds < 3600) {
+		const minutes = Math.floor(totalSeconds / 60);
+		const seconds = totalSeconds % 60;
+		return `${minutes}m ${seconds}s`;
+	}
+	return formatDuration(ms);
+}
+
 export default function (pi: ExtensionAPI) {
+	/** `/thinkflow` 的落盘设置；默认 off = spinner 行尾显示摘要，on = 保留最新 token 的滚动尾窗。 */
+	let thinkflowFile = thinkflowConfigPath();
+	let thinkflowScroll = false;
+
 	/** 回合起始时刻；null 表示当前不在回合内（不渲染、不起定时器）。 */
 	let turnStartedAt: number | null = null;
 	/**
@@ -776,6 +712,39 @@ export default function (pi: ExtensionAPI) {
 	 * 正是该携带的东西。`session_shutdown` 清掉：换会话后没有延续性可言。
 	 */
 	let lastTurnSummary: string | null = null;
+	/**
+	 * 上一次发布给 statusline 的 token / 时长读数（null = 已清空，undefined = 尚未发布）。
+	 * 16ms 扫光帧也会调 `refresh()`，读数没变时不重复 `setStatus`，避免 footer 无谓重绘。
+	 */
+	let lastWorkingStats: string | null | undefined;
+
+	/**
+	 * 把当前 Prompt 摘要发布给 statusline。这里只发布原始短文本；`Prompt:` 标签、半屏上限、
+	 * Tip 占位与最终截断都由 statusline 统一负责，避免两个扩展各自维护一套行宽算法。
+	 */
+	function syncPromptStatus(ctx: ExtensionContext | null, visible = true): void {
+		if (ctx === null) return;
+		const value = visible && SUMMARY_ENABLED ? (promptSummaryText ?? promptText) : null;
+		try {
+			ctx.ui.setStatus(PROMPT_STATUS_KEY, value === null || value === "" ? undefined : value);
+		} catch {
+			// stale ctx / 老版本宿主没有 setStatus：statusline 最多不更新，不影响主回合。
+		}
+	}
+
+	/**
+	 * 把当前读数发布到 statusline 第三行左侧（无括号；muted 与排版由 statusline 负责）。
+	 * `null` 清掉占位，让空闲态能回到 Tip。
+	 */
+	function syncWorkingStats(ctx: ExtensionContext | null, value: string | null): void {
+		if (ctx === null || lastWorkingStats === value) return;
+		lastWorkingStats = value;
+		try {
+			ctx.ui.setStatus(WORKING_STATS_STATUS_KEY, value ?? undefined);
+		} catch {
+			// stale ctx / 老版本宿主没有 setStatus：不影响主回合。
+		}
+	}
 
 	/**
 	 * 按段类型分开的 token 估算计数器：宽字符（CJK，终端占 2 列）按 1 token 计，
@@ -836,20 +805,29 @@ export default function (pi: ExtensionAPI) {
 
 	/** 参数正在流式生成的工具（`toolcall_start` → `toolcall_end`）。 */
 	let streamingTool: string | null = null;
-	/** 是否处于推理段（`thinking_start` → `thinking_end`）。 */
+	/** 是否处于推理段（`thinking_start` → `thinking_end`）；标签与行尾 Think 文本共用。 */
 	let thinking = false;
+	/**
+	 * 当前 reasoning 段已经到达的原文、起点与摘要状态。这是供 spinner 展示的内存副本；原 thinking
+	 * block 仍按 pi 原逻辑留在 session / 模型上下文里，只是由 thinking-collapse 从对话外观隐藏。
+	 */
+	let thinkingText = "";
+	let thinkingStartedAt: number | null = null;
+	let thinkSpinnerState: ThinkSpinnerState | undefined;
+	/** Think 结束后保留的残影；工具阶段继续显示，旁白开始 / 新 Think / 回合结束才清掉。 */
+	let thinkResidual: ThinkFlowSnapshot | null = null;
 
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let ctxRef: ExtensionContext | null = null;
 	let lastMessage: string | null = null;
 	/**
-	 * 标签扫光的「下一帧」定时器（见 `label-shadow.ts`）：一次性、按算出来的列宽自排程，
-	 * 静止段里就排一个「下一趟开始」的长定时器 —— 不做固定频率的 interval（静止的 2/3 时间里
-	 * 一次重绘都不该发）。
+	 * spinner 文案的下一帧定时器：标签影子与 Think 文本扫光共用一条自排程链。一次性、按算出的
+	 * 下一列/下一趟时刻延时；静止段不空转。两者互斥（有 Think 文本时不扫标签），所以一帧只需
+	 * 跟着当前那一种动画走。
 	 */
-	let shadowTimer: ReturnType<typeof setTimeout> | null = null;
-	/** 已经排上的那一帧到点的绝对时刻（`shadowTimer === null` 时为 null）。 */
-	let shadowDueAt = 0;
+	let animationTimer: ReturnType<typeof setTimeout> | null = null;
+	/** 已经排上的那一帧到点的绝对时刻（`animationTimer === null` 时为 0）。 */
+	let animationDueAt = 0;
 	/**
 	 * 弹窗（`ui_prompt_start` → `ui_prompt_end`）期间为 true：所有定时器暂停、spinner 冻结成
 	 * 单帧，`refresh()` 早退。目的：pi 的主屏渲染每次重绘都把视口钉在底部，弹窗期间任何
@@ -858,48 +836,47 @@ export default function (pi: ExtensionAPI) {
 	 */
 	let uiPromptActive = false;
 	/**
-	 * watchdog 审查提示是否正在显示。`agent_end` 后 `WATCHDOG_DELAY_MS` 还没 settle 就置
-	 * true（refresh 把文案切成 WATCHDOG_LABEL）；`agent_settled` / `agent_before_settle` /
-	 * `session_before_compact` / `agent_start` / `session_shutdown` 任一到就复位。
-	 */
-	let watchdogActive = false;
-	let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-	/**
 	 * 上一次装上去的色板指纹（`spinner-frames.ts` 的 `signature`）：`refresh()` 每秒拿当前主题
 	 * 现算一次，指纹变了才重装帧表 —— `/theme` 换肤后一秒内自愈，且相位只在真的换色时复位。
 	 */
 	let spinnerSignature: string | null = null;
 
 	/**
-	 * 当前该显示哪个文案，以及该配哪一段的 token 计数；返回 null 表示回落到
-	 * Working（无 token 段）。
+	 * 当前该显示哪个状态全称，以及该配哪一段的 token 计数。
 	 *
 	 * 优先级：正在执行 > 参数流式中 > 推理中。执行态压过推理态是有意的 ——
 	 * 工具执行期间上游可能还在推 reasoning 帧，但用户关心的是"命令在跑"。
-	 * 未列进 TOOL_LABELS 的工具直接回落 Working，不再往下走推理态（沿用原语义）。
+	 * 未列进 TOOL_ACTIVITY 的工具直接回落 Working，不再往下走推理态（沿用原语义）。
 	 */
-	function currentActivity(): { label: string; counter: CounterKind } | null {
+	function currentActivity(): { full: string; counter: CounterKind | null } {
+		const working = { full: ACTIVITY_FULL_LABELS.working, counter: null };
 		const executing = executingToolName();
 		if (executing !== null) {
-			const label = TOOL_LABELS[executing];
-			return label === undefined ? null : { label, counter: "toolcall" };
+			const key = TOOL_ACTIVITY[executing];
+			return key === undefined
+				? working
+				: { full: ACTIVITY_FULL_LABELS[key], counter: "toolcall" };
 		}
 		if (streamingTool !== null) {
-			const label = TOOL_LABELS[streamingTool];
-			return label === undefined ? null : { label, counter: "toolcall" };
+			const key = TOOL_ACTIVITY[streamingTool];
+			return key === undefined
+				? working
+				: { full: ACTIVITY_FULL_LABELS[key], counter: "toolcall" };
 		}
-		if (thinking) return { label: THINKING_LABEL, counter: "thinking" };
-		return null;
+		if (thinking) return { full: ACTIVITY_FULL_LABELS.thinking, counter: "thinking" };
+		return working;
 	}
 
-	/** 当前文案拆成「标签」与「统计段」两截 —— 两截颜色不同，得分开上色。 */
-	function buildParts(now: number): { label: string; stats: string | null } {
-		const duration = formatDuration(now - (turnStartedAt ?? now));
+	/** 当前 spinner 状态全称与 statusline 读数；读数不带括号，muted 与排版由 statusline 负责。 */
+	function buildParts(now: number): { full: string; stats: string } {
+		const duration = formatStatusDuration(now - (turnStartedAt ?? now));
 		const activity = currentActivity();
-		if (activity === null) return { label: DEFAULT_LABEL, stats: `(${duration})` };
 		return {
-			label: activity.label,
-			stats: `(↓ ${tokenEstimate(activity.counter)} tokens · ${duration})`,
+			full: activity.full,
+			stats:
+				activity.counter === null
+					? duration
+					: `${duration} · ↓ ${tokenEstimate(activity.counter)} tokens`,
 		};
 	}
 
@@ -947,13 +924,116 @@ export default function (pi: ExtensionAPI) {
 		applySpinnerPalette(ctx, palette);
 	}
 
+	/** 只清当前 live 段；不清已经冻结的残影。 */
+	function clearActiveThinking(): void {
+		thinking = false;
+		thinkingText = "";
+		thinkingStartedAt = null;
+		thinkSpinnerState = undefined;
+	}
+
+	/** 彻底撤掉 Think 流与残影（旁白开始、回合收尾时用）。 */
+	function clearThinkFlow(): void {
+		clearActiveThinking();
+		thinkResidual = null;
+	}
+
+	/** 新 reasoning 段：清掉旧残影，原文、计时与摘要冷却一起从零开始。 */
+	function beginThinking(now = Date.now()): void {
+		clearThinkFlow();
+		thinking = true;
+		thinkingStartedAt = now;
+	}
+
 	/**
-	 * 把当前标签上好色：开了扫光、这个状态不在排除名单里、且主题色解析得出来时逐段压暗，
-	 * 否则就是原来那一整段纯色。`label` 未染色（纯文本），返回的字符串带完整 ANSI。
+	 * reasoning 段结束：把当前最后一帧冻结成残影，随后清空 live 状态。
+	 * 调用方可以接着进入工具参数流 / 工具执行；残影会一直跟着 spinner，直到旁白打断。
+	 */
+	function finishThinking(now = Date.now()): void {
+		if (thinking && thinkingText.trim() !== "") {
+			thinkResidual = {
+				text: thinkingText,
+				spinnerState: thinkSpinnerState,
+				scroll: thinkflowScroll,
+				startedAt: thinkingStartedAt ?? now,
+			};
+		}
+		clearActiveThinking();
+	}
+
+	/** 收一个 thinking delta，并在同一稳定段状态上推进原来的随机冷却摘要器。 */
+	function appendThinking(delta: string, now = Date.now()): void {
+		if (!thinking) beginThinking(now);
+		thinkingText += delta;
+		if (!thinkflowScroll) {
+			const elapsed = thinkingStartedAt === null ? 0 : Math.max(0, now - thinkingStartedAt);
+			thinkSpinnerState = advanceThinkSpinner(thinkSpinnerState, thinkingText, elapsed);
+		}
+	}
+
+	/**
+	 * 生成 Think 文本的扫光上色器。常态直接用 thinking 块原来的 `thinkingText` 前景色（不再
+	 * 混黑），光斑只在原色与更亮的峰值之间插值；开闭转义再夹入斜体，于是标签和行尾文本互不
+	 * 影响。
+	 */
+	function createThinkingPaint(ctx: ExtensionContext): LightPaint | null {
+		const paint = createLightPaint(
+			ctx.ui.theme as unknown as Parameters<typeof createLightPaint>[0],
+			SHADOW_COLOR_OPS,
+			THINK_TEXT_COLOR,
+			0,
+		);
+		if (paint === null) return null;
+		return {
+			dimOpen: () => `${ITALIC_ON}${paint.dimOpen()}`,
+			dimClose: `${paint.dimClose}${ITALIC_OFF}`,
+			litOpen: (strength) => `${ITALIC_ON}${paint.litOpen(strength)}`,
+			litClose: `${paint.litClose}${ITALIC_OFF}`,
+		};
+	}
+
+	/** 不扫光时的 Think 文本：保留原 thinkingText 色与斜体，但不要外层 working message 的 muted。 */
+	function staticThinkingText(ctx: ExtensionContext, body: string): string {
+		if (process.env.TERM === "dumb" || process.env.NO_COLOR) return body;
+		try {
+			return `${ITALIC_ON}${ctx.ui.theme.fg(THINK_TEXT_COLOR, body)}${ITALIC_OFF}`;
+		} catch {
+			return body;
+		}
+	}
+
+	/**
+	 * 给 spinner 行尾的纯文本加当前主题的暗色 + 斜体，并按旧 Think 灯的 2s/160cols/24cols 时间轴
+	 * 扫光。返回的 `nextChangeMs` 只在灯光开启且主题支持真彩时非 null。
+	 */
+	function paintThinkingText(
+		ctx: ExtensionContext,
+		body: string,
+		now: number,
+		startedAt: number | null,
+	): { styled: string; nextChangeMs: number | null } {
+		const staticText = staticThinkingText(ctx, body);
+		if (!THINK_LIGHT_ENABLED || process.env.TERM === "dumb" || process.env.NO_COLOR) {
+			return { styled: staticText, nextChangeMs: null };
+		}
+		const paint = createThinkingPaint(ctx);
+		if (paint === null) return { styled: staticText, nextChangeMs: null };
+		const elapsed = startedAt === null ? 0 : Math.max(0, now - startedAt);
+		const schedule = lightSchedule(elapsed, visibleWidth(body), THINK_LIGHT_TIMING);
+		const segments = lightSegments(body, schedule.center, THINK_LIGHT_TIMING, visibleWidth);
+		return {
+			styled: paintLight(body, segments, paint),
+			nextChangeMs: Math.max(THINK_LIGHT_TICK_MS, schedule.nextChangeMs),
+		};
+	}
+
+	/**
+	 * 只在没有 Think text flow 时调用：给完整状态词（如 `Tools Calling`）上好标签色并按
+	 * 回合时钟扫光。
+	 * 主题色解析不出来 / 关闭扫光时退回整段纯色。`label` 未染色（纯文本）。
 	 *
-	 * 被排除的状态返回 `nextChangeMs: null` ⇒ 不排扫光定时器，这段时间一帧都不多画。
-	 * 回到有扫光的状态时，位置由回合时钟现算（见 `label-shadow.ts` 的 `shadowColumnAt`），
-	 * 所以退出 `Thinking` 之后影子接着当前相位走，不会为了「补上漏掉的那几趟」而连扫。
+	 * 灯光是否出现由调用方按「有没有 Think text flow」决定；回归扫光时位置仍由回合时钟
+	 * 现算（见 `label-shadow.ts` 的 `shadowColumnAt`），不会从句首重来。
 	 */
 	function paintWorkingLabel(
 		ctx: ExtensionContext,
@@ -964,7 +1044,7 @@ export default function (pi: ExtensionAPI) {
 			styled: ctx.ui.theme.fg(LABEL_COLOR, label),
 			nextChangeMs: null,
 		});
-		if (!LABEL_SHADOW_ENABLED || SHADOW_EXCLUDED_LABELS.has(label)) return plainLabel();
+		if (!LABEL_SHADOW_ENABLED) return plainLabel();
 		const paint = createShadowPaint(ctx.ui.theme);
 		if (paint === null) return plainLabel();
 		// 宽度用 pi-tui 的 `visibleWidth`（与折行/摘要同一套实现），所以宽字符也按整格算。
@@ -989,33 +1069,84 @@ export default function (pi: ExtensionAPI) {
 		const ctx = ctxRef;
 		if (ctx === null || turnStartedAt === null) return;
 		let message: string;
-		let shadowNextChange: number | null = null;
-		// 不带扫光的标签（watchdog）不参与影子动画，也不排下一帧。
-		let animated = false;
+		let nextChange: number | null = null;
 		try {
 			const now = Date.now();
-			// watchdog 审查中：只显示固定文案，不拼 token/时长，也不跑 bash spinner。
-			// 用户指定文案就是全部，加时长反而暗示「还要很久」。
-			if (watchdogActive) {
-				message = formatWorkingMessage(ctx.ui.theme, WATCHDOG_LABEL, null);
-				if (message !== lastMessage) {
-					lastMessage = message;
-					try {
-						ctx.ui.setWorkingMessage(message);
-					} catch {
-						stopActivity();
-					}
-				}
-				return;
-			}
 			const parts = buildParts(now);
-			const painted = paintWorkingLabel(ctx, parts.label, now);
-			shadowNextChange = painted.nextChangeMs;
-			animated = true;
-			const left = formatStyledWorkingMessage(ctx.ui.theme, painted.styled, parts.stats);
-			// 模型摘要到达后顶掉原文；没到 / 失败就是截断后的原文。
-			const summarySource = promptSummaryText ?? promptText;
-			message = SUMMARY_ENABLED ? appendPromptSummary(ctx.ui.theme, left, summarySource) : left;
+			// 读数进 statusline；spinner 本身只保留标签和可选的 Think text flow。
+			syncWorkingStats(ctx, parts.stats);
+			// Think 文本分两层：live 段持续更新；结束后冻结成残影，工具参数流与执行阶段继续
+			// 挂在 spinner 行尾。只有旁白开始（text_start / text_delta）才把残影撤掉。
+			let thinkSource: {
+				text: string;
+				spinnerState: ThinkSpinnerState | undefined;
+				scroll: boolean;
+				startedAt: number | null;
+				active: boolean;
+			} | null = null;
+			if (thinking && thinkingText !== "") {
+				thinkSource = {
+					text: thinkingText,
+					spinnerState: thinkSpinnerState,
+					scroll: thinkflowScroll,
+					startedAt: thinkingStartedAt,
+					active: true,
+				};
+			} else if (thinkResidual !== null) {
+				thinkSource = {
+					text: thinkResidual.text,
+					spinnerState: thinkResidual.spinnerState,
+					scroll: thinkResidual.scroll,
+					startedAt: thinkResidual.startedAt,
+					active: false,
+				};
+			}
+			let summaryNextChange: number | null = null;
+			let spinnerState = thinkSource?.spinnerState;
+			if (thinkSource?.active && !thinkSource.scroll) {
+				const elapsed =
+					thinkSource.startedAt === null ? 0 : Math.max(0, now - thinkSource.startedAt);
+				thinkSpinnerState = advanceThinkSpinner(thinkSpinnerState, thinkSource.text, elapsed);
+				spinnerState = thinkSpinnerState;
+				// 冷却中有新候选时，按摘要自己的到期时刻排一帧；否则静止的灯光段会把随机冷却
+				// 拖到下一个 delta / 1s tick，失去原摘要器“与灯光解耦”的节奏。
+				if (
+					thinkSpinnerState !== undefined &&
+					thinkSpinnerState.evaluatedLength !== thinkSource.text.length &&
+					elapsed < thinkSpinnerState.nextSwitchAtMs
+				) {
+					summaryNextChange = Math.max(1, Math.ceil(thinkSpinnerState.nextSwitchAtMs - elapsed));
+				}
+			}
+			let flowBody: string | null = null;
+			if (thinkSource !== null) {
+				const bodyWidth = terminalWidth() - SPINNER_AND_PADDING_COLUMNS;
+				const body = thinkSource.scroll
+					? formatThinkSpinnerFlow(thinkSource.text, bodyWidth, visibleWidth)
+					: formatThinkSpinnerBody(
+							spinnerState,
+							thinkSource.text,
+							bodyWidth,
+							visibleWidth,
+							truncateToWidth,
+						);
+				if (body !== "") flowBody = body;
+			}
+			if (flowBody !== null && thinkSource !== null) {
+				// 有 Think text flow：不加任何图标或前缀，直接显示文本流；唯一一道光也只作用在它上面。
+				const paintedBody = paintThinkingText(ctx, flowBody, now, thinkSource.startedAt);
+				message = paintedBody.styled;
+				nextChange = paintedBody.nextChangeMs;
+				if (summaryNextChange !== null) {
+					nextChange = nextChange === null ? summaryNextChange : Math.min(nextChange, summaryNextChange);
+				}
+			} else {
+				// 没有 Think text flow：显示完整状态词 + `(esc to interrupt)`；扫光只作用在状态词上，
+				// 括号提示保持 muted 静态。
+				const paintedLabel = paintWorkingLabel(ctx, parts.full, now);
+				message = `${paintedLabel.styled}${ctx.ui.theme.fg("muted", ` ${INTERRUPT_HINT}`)}`;
+				nextChange = paintedLabel.nextChangeMs;
+			}
 			// 主题指纹变了就重装幻彩帧表（换肤后一秒内自愈）；指纹没变这里什么都不做。
 			syncRainbowSpinner(ctx);
 		} catch {
@@ -1024,9 +1155,9 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		if (message === lastMessage) {
-			// 文字没变（比如扫光落在强度全 0 的尾部、或 1s 读秒还没跳），但影子下一位可能已经要变：
-			// 照样把下一帧排上，不然动画会靠每秒的 tick 才动一下。
-			if (animated) armShadowFrame(shadowNextChange);
+			// 文字没变（比如扫光落在强度全 0 的尾部），但影子下一位可能已经要变：照样把下一帧
+			// 排上，不然动画会靠每秒的 tick 才动一下。
+			armAnimationFrame(nextChange);
 			return;
 		}
 		lastMessage = message;
@@ -1036,7 +1167,7 @@ export default function (pi: ExtensionAPI) {
 			stopActivity();
 			return;
 		}
-		if (animated) armShadowFrame(shadowNextChange);
+		armAnimationFrame(nextChange);
 	}
 
 	/**
@@ -1044,23 +1175,23 @@ export default function (pi: ExtensionAPI) {
 	 * 已经在排的那个先清掉 —— 每次 `refresh()` 算出的都是「从现在算起」的最新延时，
 	 * 多留着旧的那个只会多打一次无用重绘。
 	 */
-	function armShadowFrame(nextChangeMs: number | null): void {
+	function armAnimationFrame(nextChangeMs: number | null): void {
 		if (nextChangeMs === null || uiPromptActive || ctxRef === null || turnStartedAt === null) {
-			stopShadowTimer();
+			stopAnimationTimer();
 			return;
 		}
 		const dueAt = Date.now() + Math.max(1, nextChangeMs);
 		// 流式期间 `message_update` 每秒几十次调 `refresh()`：每次都重排会让定时器不停被推倒重建。
 		// 算出来的到点时刻与已排的那个相差不到 5ms 就当同一帧，不动它。
-		if (shadowTimer !== null && Math.abs(dueAt - shadowDueAt) < 5) return;
-		stopShadowTimer();
-		shadowDueAt = dueAt;
-		shadowTimer = setTimeout(() => {
-			shadowTimer = null;
+		if (animationTimer !== null && Math.abs(dueAt - animationDueAt) < 5) return;
+		stopAnimationTimer();
+		animationDueAt = dueAt;
+		animationTimer = setTimeout(() => {
+			animationTimer = null;
 			refresh();
 		}, Math.max(1, nextChangeMs));
 		// unref：动画不许把进程吊住。
-		shadowTimer.unref?.();
+		animationTimer.unref?.();
 	}
 
 	function startTimer(ctx: ExtensionContext): void {
@@ -1076,17 +1207,17 @@ export default function (pi: ExtensionAPI) {
 			clearInterval(timer);
 			timer = null;
 		}
-		stopShadowTimer();
+		stopAnimationTimer();
 		ctxRef = null;
 	}
 
 	/** 停掉扫光的下一帧（幂等）。弹窗 / 回合结束 / 旧 ctx 三处都调它。 */
-	function stopShadowTimer(): void {
-		if (shadowTimer !== null) {
-			clearTimeout(shadowTimer);
-			shadowTimer = null;
+	function stopAnimationTimer(): void {
+		if (animationTimer !== null) {
+			clearTimeout(animationTimer);
+			animationTimer = null;
 		}
-		shadowDueAt = 0;
+		animationDueAt = 0;
 	}
 
 	/**
@@ -1106,7 +1237,7 @@ export default function (pi: ExtensionAPI) {
 			clearInterval(timer);
 			timer = null;
 		}
-		stopShadowTimer();
+		stopAnimationTimer();
 		try {
 			ctx.ui.setWorkingIndicator({ frames: [ctx.ui.theme.fg("accent", FROZEN_SPINNER_FRAME)] });
 		} catch {
@@ -1198,20 +1329,6 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
-	/**
-	 * 现在还有子代理在跑吗（探针细节见文件头）。
-	 *
-	 * 两层 fail-open：`hasActiveSubagentWork` 自己不抛（探不到就 false），这里再包一层
-	 * try/catch 兜住「事件总线本身坏了」—— 探测是结束符的修饰，不该因为它把回合收尾弄挂。
-	 */
-	async function subagentsBusy(): Promise<boolean> {
-		try {
-			return await hasActiveSubagentWork(pi.events, { timeoutMs: TURN_MARKER_PROBE_TIMEOUT_MS });
-		} catch {
-			return false;
-		}
-	}
-
 	/** 现在还有会触发后续回合的后台工作吗（running / 通知待投递 / finishTask 未收尾）。 */
 	async function backgroundTasksBusy(): Promise<boolean> {
 		try {
@@ -1221,43 +1338,15 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	/** 两路探测并行，任一为真就说明这一轮还没真正做完。 */
+	/** 还有后台工作就说明这一轮还没真正做完。 */
 	async function workStillPending(): Promise<boolean> {
-		const [subagents, background] = await Promise.all([subagentsBusy(), backgroundTasksBusy()]);
-		return subagents || background;
+		return await backgroundTasksBusy();
 	}
 
 	/** 旧 ctx（会话被替换 / `/reload`）：停掉所有定时器、清掉账本，别再拿它去碰 UI。 */
 	function stopActivity(): void {
 		stopTimer();
 		cancelSummaryRequest();
-		clearWatchdogHint();
-	}
-
-	/** 取消待触发的 watchdog 定时器并复位标志（幂等）。 */
-	function clearWatchdogHint(): void {
-		if (watchdogTimer !== null) {
-			clearTimeout(watchdogTimer);
-			watchdogTimer = null;
-		}
-		watchdogActive = false;
-	}
-
-	/**
-	 * `agent_end` 后起一个一次性定时器：到点还没 settle 就认定 watchdog（或其他阻塞）
-	 * 正在跑，把文案切成 WATCHDOG_LABEL。定时器 unref，不吊住进程退出。
-	 */
-	function armWatchdogHint(): void {
-		if (!WATCHDOG_HINT_ENABLED) return;
-		clearWatchdogHint();
-		watchdogTimer = setTimeout(() => {
-			watchdogTimer = null;
-			// 到点时回合必须还在（turnStartedAt 非空）才显示；settled 会先清掉它。
-			if (turnStartedAt === null) return;
-			watchdogActive = true;
-			refresh();
-		}, WATCHDOG_DELAY_MS);
-		watchdogTimer.unref?.();
 	}
 
 	/** 从 `toolcall_start` 的 partial 里取工具名。 */
@@ -1373,6 +1462,7 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				promptSummaryText = text;
+				syncPromptStatus(ctxRef);
 				refresh();
 			} catch {
 				// 超时 / 中断 / 网络错误 / 模型不可用：延时重试一次；第二次仍失败就一直显示
@@ -1384,6 +1474,41 @@ export default function (pi: ExtensionAPI) {
 			}
 		})().catch(() => {});
 	}
+
+	pi.on("session_start", async () => {
+		thinkflowFile = thinkflowConfigPath();
+		thinkflowScroll = loadThinkflowConfig(thinkflowFile).scroll;
+	});
+
+	pi.registerCommand("thinkflow", {
+		description: "Think text in the spinner: off = switching summary (default), on = rolling live tail",
+		handler: async (args, ctx) => {
+			const arg = args.trim().toLowerCase();
+			if (arg !== "" && arg !== "status" && arg !== "on" && arg !== "off") {
+				ctx.ui.notify(`Usage: /thinkflow on | off (currently: ${thinkflowScroll ? "on" : "off"})`, "warning");
+				return;
+			}
+			if (arg === "on" || arg === "off") {
+				thinkflowScroll = arg === "on";
+				thinkSpinnerState = undefined;
+				try {
+					saveThinkflowConfig(thinkflowFile, { scroll: thinkflowScroll });
+				} catch (err) {
+					ctx.ui.notify(
+						`Could not persist the thinkflow toggle (${
+							err instanceof Error ? err.message : String(err)
+						}); it still applies for this session`,
+						"warning",
+					);
+				}
+			}
+			refresh();
+			ctx.ui.notify(
+				`Thinkflow: ${thinkflowScroll ? "on (rolling live tail)" : "off (switching summary)"} (${THINKFLOW_CONFIG_FILENAME}: ${thinkflowFile})`,
+				"info",
+			);
+		},
+	});
 
 	pi.on("input", async (event, ctx) => {
 		// 在 agent 处理前触发：普通消息是用户原文，skill/模板命令是展开前的原始
@@ -1399,6 +1524,7 @@ export default function (pi: ExtensionAPI) {
 		cancelSummaryRequest();
 		promptSummaryText = null;
 		promptText = SUMMARY_ENABLED ? flattenPrompt(event.text) : null;
+		syncPromptStatus(ctx);
 		if (SUMMARY_LLM_ENABLED && promptText !== null && promptText !== "") {
 			// 延续短语（`继续` / `ok` / `go ahead` …）单独看没有任务语义：带上上一任务的
 			// 上下文（上一回合的摘要优先，没有则退回分支里上一条 user 消息）让模型融合成
@@ -1420,9 +1546,10 @@ export default function (pi: ExtensionAPI) {
 		resetCounter("toolcall");
 		executingTools.clear();
 		streamingTool = null;
-		thinking = false;
+		clearThinkFlow();
 		lastMessage = null;
-		clearWatchdogHint();
+		lastWorkingStats = undefined;
+		syncPromptStatus(ctx);
 		// print / json 模式没有 working loader 行，起定时器只是白跑。
 		if (ctx.hasUI) {
 			// 回合开始时装帧表：此刻 spinner 还没渲染（流式开始才出现），相位复位看不见；
@@ -1440,18 +1567,19 @@ export default function (pi: ExtensionAPI) {
 		switch (streamEvent?.type) {
 			// 三个 *_start 都是一小段的起点：该段计数器清零，从头重新数。
 			case "thinking_start":
-				thinking = true;
 				resetCounter("thinking");
+				beginThinking();
 				break;
 			case "thinking_end":
-				thinking = false;
+				finishThinking();
 				break;
-			// 文本段开始 = 推理段结束（正常顺序里 thinking_end 会先到，这里是兜底）。
-			// text_delta 本身不计数，所以 text_start 不需要重置任何计数器。
+			// 旁白开始 = Think 残影的终点：正文一出现就立刻撤掉；即便后端没发 text_start，
+			// 第一个 text_delta 也会把它清掉。两者都不计 token。
 			case "text_start":
-				thinking = false;
+				clearThinkFlow();
 				break;
 			case "toolcall_start": {
+				finishThinking();
 				const name = toolNameFromPartial(streamEvent as { contentIndex?: number; partial?: unknown });
 				if (name !== null) streamingTool = name;
 				resetCounter("toolcall");
@@ -1464,12 +1592,19 @@ export default function (pi: ExtensionAPI) {
 				break;
 			// delta 按自己的类型归到对应段，于是推理帧不会算进工具命令的数里。
 			case "thinking_delta":
+				if (!thinking) {
+					resetCounter("thinking");
+					beginThinking();
+				}
 				accumulate("thinking", typeof streamEvent.delta === "string" ? streamEvent.delta : "");
+				appendThinking(typeof streamEvent.delta === "string" ? streamEvent.delta : "");
 				break;
 			case "toolcall_delta":
 				accumulate("toolcall", typeof streamEvent.delta === "string" ? streamEvent.delta : "");
 				break;
-			// text_delta 刻意不计：正文段的 token 数从不显示，累加只会污染后面几段的数。
+			case "text_delta":
+				clearThinkFlow();
+				break;
 		}
 		refresh();
 	});
@@ -1488,28 +1623,9 @@ export default function (pi: ExtensionAPI) {
 		refresh();
 	});
 
-	/**
-	 * `agent_end`：所有扩展的 agent_end handler 会被 pi 依次 await，跑完才发应用层
-	 * agent_end（TUI 在那里清 spinner）。pi-subagents 的 watchdog 就在这个 handler 里
-	 * 阻塞 7~17s 跑审查模型 —— 于是 spinner 一直转却没解释。这里起一个一次性定时器：
-	 * 到点还没 settle 就把文案切成 watchdog 提示（见 armWatchdogHint）。
-	 */
-	pi.on("agent_end", async () => {
-		armWatchdogHint();
-	});
-
-	/**
-	 * 压缩与 `/goal` 评估都发生在应用层 agent_end（spinner 已被 pi 清掉）**之后**、
-	 * agent_settled 之前。watchdog 阶段在那之前就已经结束，所以这两个事件一到就复位
-	 * 提示，避免把压缩 / verify-loop 的 `/goal` 评估误标成 watchdog。
-	 */
-	pi.on("session_before_compact", async () => {
-		clearWatchdogHint();
-	});
 	pi.on("agent_before_settle", async (event) => {
 		// 结局只有这里能拿到（`agent_settled` 不带载荷），结束符按它决定写不写。
 		turnOutcome = event.outcome;
-		clearWatchdogHint();
 	});
 
 	/**
@@ -1525,7 +1641,10 @@ export default function (pi: ExtensionAPI) {
 		// 有语义）。摘要没算成（短提示词 / 请求失败）就不动旧值 —— 宁可延续到更早的任务，
 		// 也不清空。回合被打断同样留存：下一句 `继续` 续的就是被打断的那件事。
 		if (promptSummaryText !== null) lastTurnSummary = promptSummaryText;
+		syncPromptStatus(ctx, false);
+		syncWorkingStats(ctx, null);
 		stopActivity();
+		clearThinkFlow();
 		turnStartedAt = null;
 		turnOutcome = null;
 		lastMessage = null;
@@ -1540,11 +1659,11 @@ export default function (pi: ExtensionAPI) {
 		// 结束符：写一条会话条目，历史里留一行「跑了多久 · 几点结束」。
 		// 只认正常完成；`startedAt === null`（没见到 agent_start，比如中途重载）不写。
 		if (!TURN_MARKER_ENABLED || !completed || startedAt === null) return;
-		// 还有子代理 / 后台任务在跑、或后台终态通知还没投递就不写（见文件头）：那行
-		// 「done」此刻是假的。探测放在上面两道判断之后，被打断 / 报错的回合一次都不问。
+		// 还有后台任务在跑、或后台终态通知还没投递就不写（见文件头）：那行「done」
+		// 此刻是假的。探测放在上面两道判断之后，被打断 / 报错的回合一次都不问。
 		if (await workStillPending()) return;
-		// 探测是异步的（最多一个超时），这段窗口里可能已经起了**新回合**（子代理 / 后台任务
-		// 完成会 `triggerTurn` 唤醒一轮、用户也可能直接发了下一句）。旧 widget 方案在这里要让位；
+		// 探测是异步的（最多一个超时），这段窗口里可能已经起了**新回合**（后台任务完成会
+		// `triggerTurn` 唤醒一轮、用户也可能直接发了下一句）。旧 widget 方案在这里要让位；
 		// 现在写的是会话条目 —— 它就属于刚结束的那一轮，新回合开不开都不该被吞掉。
 		writeTurnMarker(
 			ctx,
@@ -1566,7 +1685,10 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		syncPromptStatus(ctxRef, false);
+		syncWorkingStats(ctxRef, null);
 		stopActivity();
+		clearThinkFlow();
 		turnStartedAt = null;
 		turnOutcome = null;
 		promptText = null;

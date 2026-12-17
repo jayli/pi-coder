@@ -8,7 +8,7 @@
  * `/thinking` selections being persisted globally unless explicitly saved with Ctrl+S」），
  * 但对单人机器是多余的仪式：换完模型常常忘了按 Ctrl+S，下次启动又回到旧模型。
  * 本扩展把这一步自动化 —— 任何一次模型切换（`/model` 选择器、Ctrl+P 循环、
- * `pi-subagents` 的 profile 切换这类 `pi.setModel()` 调用）都立刻落盘。
+ * 其它扩展主动切模型这类 `pi.setModel()` 调用）都立刻落盘。
  *
  * 落盘走的是 **pi 自己的公开 API**（`SettingsManager`，从 `@earendil-works/pi-coding-agent`
  * 导入，加载器对这个 specifier 做了 alias / virtualModules 映射，所以扩展里 on-demand import 它

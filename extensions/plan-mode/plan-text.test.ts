@@ -160,10 +160,10 @@ function dialogHeight(text: string, contentWidth: number): number {
 }
 
 describe("dialogPlanBudget", () => {
-	it("宽终端：chrome 13 行（三选一 11 + 线框上下边 2）+ 下方预留 5 行", () => {
+	it("宽终端：chrome 13 行（三选一 11 + 线框上下边 2）+ 下方三行 statusline 等 6 行预留", () => {
 		const { budget, contentWidth } = dialogPlanBudget({ rows: 40, columns: 100 });
 		assert.equal(contentWidth, 94, "paddingX 左右各 1，再减框的边框与留白 4 列");
-		assert.equal(budget, 40 - 13 - 5);
+		assert.equal(budget, 40 - 13 - 6);
 	});
 
 	it("内宽与 frame.ts 同源（列数 − paddingX 2 − FRAME_INSET），高度多减线框上下两条", () => {

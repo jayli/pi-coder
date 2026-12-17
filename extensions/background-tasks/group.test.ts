@@ -222,8 +222,8 @@ describe("断组：只有非空 thinking / user / 其它工具断（旁白不断
 		assert.equal(groupMemberCount("b"), 1);
 	});
 
-	it("其它工具调用断组（bash / bg_wait …）", () => {
-		replayMessage(assistant(call("a"), call("b", "bash"), call("c", "bg_wait"), call("d")));
+	it("其它工具调用断组（bash / read …）", () => {
+		replayMessage(assistant(call("a"), call("b", "bash"), call("c", "read"), call("d")));
 		assert.equal(groupMemberCount("a"), 1);
 		assert.equal(groupMemberCount("d"), 1);
 	});
