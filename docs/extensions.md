@@ -602,7 +602,7 @@ The block count is **not an in-memory counter**: it counts this extension's alre
 
 **The one deliberate divergence from CC**: CC ships no hooks by default (the user configures them in settings.json); pi has no hooks configuration layer, so the gate is **on (`block`) by default** with its trigger narrowed as far as it goes, and `PI_VERIFY_LOOP=off|notify|block` switches it. While a goal is active the statusline's second row shows `◎ /goal active` (key `verify-goal`).
 
-101 `node --test` cases: `gate.test.ts` (28), `goal.test.ts` (23) and `evaluator.test.ts` (23) are pure logic; `index.test.ts` (26) loads the real extension through pi's loader with a fake model registry.
+100 `node --test` cases: `gate.test.ts` (28), `goal.test.ts` (23) and `evaluator.test.ts` (23) are pure logic; `index.test.ts` (26) loads the real extension through pi's loader with a fake model registry.
 
 - `PI_VERIFY_LOOP=off|notify|block` — the gate's force; default `block`.
 - `PI_VERIFY_LOOP_CAP` — consecutive-block cap; default `2`.
