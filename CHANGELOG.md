@@ -2,6 +2,22 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
+## 2.6.10 — 2026-12-21
+
+A README screenshot: `assets/rex-three-sessions.png` shows three pi-coder sessions side by side in the Rex terminal, embedded from its jsDelivr URL in the `## Optimized for Rex` section. **No code change**: `package.json` moves 2.6.9 → **2.6.10**, extension count stays **46** and the suite stays **3197** tests on the flagged runner (raw **3211**).
+
+### Changed
+
+- **`assets/rex-three-sessions.png`** — added, byte-identical to the original capture (3000×1688, 4.37 MB, sha256 `e54afff0…46fc`): three Rex windows — one mid-turn with the prompt summary in its title bar, one running the sync, one settled with the turn marker and a recap. Not cropped, split or re-encoded.
+- **`README.md`** — the `## Optimized for Rex` section embeds the capture through `https://cdn.jsdelivr.net/gh/jayli/pi-coder@main/assets/rex-three-sessions.png` and gains a caption naming what each window shows (title-bar summary, hardware block cursor, `Memory Read` / `Explored` / `Bash` groups, the statusline's third row, `✻ Thrashed for 33s · done 11:52 PM`, `✦ Recap:`).
+- **`docs/development.md`** — the preview-asset paragraph records this screenshot next to the other embedded asset.
+- **`package.json`** — `version` 2.6.9 → **2.6.10**.
+
+### Notes
+
+- **Under the camo ceiling**: 4.37 MB (4.17 MiB) is below the 5 MiB limit of the image proxy GitHub routes every off-domain image through (measured in 2.6.6: 4.26 MB renders, 5.29 MB does not), so the README embeds it instead of linking it.
+- **`assets/` is not in the npm `files` list**, so the image lands on `main` and the CDN only; the tarball is unaffected. jsDelivr serves an uncached blob through a redirect to `raw.githubusercontent.com`, so a new file resolves without waiting for the 12 h branch-pointer cache.
+
 ## 2.6.9 — 2026-12-21
 
 Snapshot sync of the upstream `clients/pi` window `21e2e00..727c1fe` (one commit, 2026-12-20 → 2026-12-21). Suite unchanged at **3197** tests on the flagged runner (raw **3211**), extension count unchanged at **46**. The window flips the statusline branch icon to `⌥` and turns the hardware cursor back on; this release also adds a README section stating that the package is tuned for the Rex terminal.
