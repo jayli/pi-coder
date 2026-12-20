@@ -7,13 +7,13 @@
  *
  * 主行形态：
  *
- *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main (+0 -0)
- *   🅼 deepseek-flash/max/1M | Ctx 16.3% | ᗌ main (+0 -0)          ← 百万级上下文窗口
- *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ main (+0 -0) | thinking   ← 生成中
- *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ᗌ no git                   ← 不在 git 仓库
- *   🅼 deepseek-flash-qd/max/1M | Ctx 6.3% | ᗌ feat/kv9-carbine… (+3 -23)  ← 分支名太长时
- *   🅼 qwen3.8-flash/xhigh | Ctx ~6.2% | ᗌ main (+0 -0)            ← 压缩后本地估算（`~`）
- *   🅼 qwen3.8-flash/xhigh | Ctx ? | ᗌ main (+0 -0)                ← 连估算都拿不到
+ *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ⌥ main (+0 -0)
+ *   🅼 deepseek-flash/max/1M | Ctx 16.3% | ⌥ main (+0 -0)          ← 百万级上下文窗口
+ *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ⌥ main (+0 -0) | thinking   ← 生成中
+ *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ⌥ no git                   ← 不在 git 仓库
+ *   🅼 deepseek-flash-qd/max/1M | Ctx 6.3% | ⌥ feat/kv9-carbine… (+3 -23)  ← 分支名太长时
+ *   🅼 qwen3.8-flash/xhigh | Ctx ~6.2% | ⌥ main (+0 -0)            ← 压缩后本地估算（`~`）
+ *   🅼 qwen3.8-flash/xhigh | Ctx ? | ⌥ main (+0 -0)                ← 连估算都拿不到
  *
  * `Ctx` 段的**三级读数**：pi 的 `getContextUsage()` → 压缩后的本地估算 → `?`。第二级是为了补
  * pi 明确报 `percent: null` 的那个窗口（最近一次压缩后、下一条响应到达前 —— 实测中位 72s、
@@ -21,7 +21,7 @@
  * 的文件头，接线在本文件的 `contextSource` / `estimateContextUsage`。
  *
  * 行变更计数 `(+a -b)` **并在分支名后面**（用户 2026-10-31 定），不再单独占一段
- * （旧形态是 `ᗌ main | (+0,-0)`）；不在 git 仓库时也不再补一句 `(no git)`。
+ * （旧形态是 `⌥ main | (+0,-0)`）；不在 git 仓库时也不再补一句 `(no git)`。
  * **装不下时它优先**（用户 2026-11-23 定）：分支名被截、计数钉在最右列 —— 宁可盖掉中间的字，
  * 也不让计数被截掉；具体见 `line.ts` 的 `renderMainLine`。
  *

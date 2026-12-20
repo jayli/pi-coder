@@ -290,17 +290,14 @@ LAN IP）；`settings.json` 的 `defaultModel`（**快照钉住 `deepseek-flash-
   要恢复内置行为：删掉 `rewind/` 再改回 `"tree"`。
 - `tuiMode: "regular"`、`steeringMode`、`markdown.mermaid` 三项写的都是 pi 的默认值，
   本机只是显式写了出来。
-- `showHardwareCursor: false`（2026-12-20 由 `true` 改回 false）：**关掉硬件光标，用 pi 自己画的反显块**。
-  原先是 `true`（用户 2026-10-29 定：不定制光标样式，跟终端原本的光标一致）—— pi-tui 在
-  `resolveFakeCursors()` 里把 `renderFakeCursor` 变成反显块，`showHardwareCursor` 为真时它会把
-  紧跟 `CURSOR_MARKER` 的那个反显格**整格删掉**，把落点交给终端光标（块状/着色/闪烁全归终端）。
-  **为什么改回 false**：Ghostty 1.4.0 起（PR #14035/#14068，空闲时停掉 CVDisplayLink），pi regular
-  模式把 `positionHardwareCursor()`（光标归位 `ESC[…A`/`ESC[…G` + `ESC[?25h`）写在 `ESC[?2026h…l`
-  同步输出块**之外**、内容帧之后单独 flush；1.3.1 里这中间态被 vsync 合并掉，1.4.0 空闲后的第一笔
-  输出不再等 vsync 而是立刻 draw，于是输入框光标每刷新一次就闪到屏幕右下角 statusline 末尾
-  （约 16ms，录屏实测）。关掉它后光标是画进同步块内的内容（反显块），不存在“跑出块外的光标”。
-  `CURSOR_MARKER` 仍保留 ⇒ IME 候选窗定位与鼠标点选不受影响。**改完重开 pi**（TUI 构造时读一次；
-  当前版本 `/reload` 经 `applyRuntimeSettings()` 也会重读，但最稳妥是重开）。
+- `showHardwareCursor: true`（用户 2026-12-20 定：**不自定义输入框光标，直接用终端原生光标**；
+  当天早些时候曾改 false 避开 Ghostty 1.4.0 的硬件光标闪现，随后用户要求恢复终端光标样式又改回 true）。
+  pi-tui 在 `resolveFakeCursors()` 里把 `renderFakeCursor` 变成反显块（`\x1b[7m`），`showHardwareCursor`
+  为真时它会把紧跟 `CURSOR_MARKER` 的那个反显格**整格删掉**，把落点交给终端光标 ——
+  块状/着色/闪烁全归终端（本机 Ghostty 的 `cursor-style=block`、`cursor-style-blink=false`
+  与主题自带的黄色光标）。仓里没有任何地方写 DECSCUSR（`\x1b[N q`）或改光标颜色。
+  `CURSOR_MARKER` 仍保留 ⇒ IME 候选窗定位与鼠标点选不受影响。**改完重开 pi**
+  （TUI 构造时读一次；`/reload` 经 `applyRuntimeSettings()` 也会重读，但最稳妥是重开）。
 - `followUpMode: "all"` 是**刻意的非默认值**（pi 默认 `one-at-a-time`）：排队中的 follow-up 消息
   一次性投递成**一轮**，而不是每条各起一轮。动机是后台任务通知：当主 agent 忙于别的事时，
   多条终态通知会被 `deliverAs: "followUp"` 推进队列（`background-tasks/index.ts`），默认模式下
@@ -1433,8 +1430,8 @@ modifyOtherKeys。而 pi **启动时会主动启用 Kitty 协议**（`pi-tui` �
 - **`prompt-editor.ts` 的空输入框占位符只改渲染层，且形状照抄 pi-tui 的 `Input` 组件**
   （`components/input.js` 的 placeholder 分支）：`CURSOR_MARKER` + `renderFakeCursor(首字素)` +
   其余文字上色 + 末尾补空格到满宽，所以硬件光标 / IME 候选窗仍停在正文第 0 列，关掉硬件光标时
-  首字素反显 —— 与 pi 自己的输入框行为一致，编辑器那边不需要任何坐标换算（本机关了
-  `showHardwareCursor`，所以那一格按反显块画，见 settings 一节）。判据是**严格空串**
+  首字素反显 —— 与 pi 自己的输入框行为一致，编辑器那边不需要任何坐标换算（本机开了
+  `showHardwareCursor`，所以那一格不画反显、落点交给终端光标，见 settings 一节）。判据是**严格空串**
   （敲一个空格就算有内容），排版在 `prompt-editor/placeholder.ts`（注入量宽 / 截断 / 着色，可单测）。
   色槽 `dim`，与回合结束行同档（用户 2026-10-19 定）。取皮肤走 `ctx.ui.theme`（读 `globalThis`
   的活 Proxy，`/theme` 换肤下一帧即跟随），**读取必须包 try/catch**：会话被替换 / reload 后旧 ctx

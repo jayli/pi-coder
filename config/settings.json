@@ -13,7 +13,7 @@
   "extensions": ["-builtin:codemode", "-builtin:tool-search"],
   "defaultTools": ["read", "bash", "edit", "write", "grep", "glob", "find", "ls", "codemode", "tool_search"],
   "tuiMode": "regular",
-  "showHardwareCursor": false,
+  "showHardwareCursor": true,
   "packages": [
     {
       "source": "npm:pi-web-access",

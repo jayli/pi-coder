@@ -100,9 +100,9 @@ function stateOf(overrides: Partial<StatuslineState> = {}): StatuslineState {
 
 describe("BRANCH_ICON", () => {
 	it("pins the exact code point of the branch glyph", () => {
-		// 近形字符很容易贴错（同区块的 ᗋ /  / ᗍ /  长得几乎一样），所以用转义把码位钉死，不依赖裸字形。
-		assert.equal(BRANCH_ICON, "\u15cc");
-		assert.equal(BRANCH_ICON.codePointAt(0), 0x15cc);
+		// 近形字符很容易贴错，所以用转义把码位钉死，不依赖裸字形。
+		assert.equal(BRANCH_ICON, "\u2325");
+		assert.equal(BRANCH_ICON.codePointAt(0), 0x2325);
 		assert.equal([...BRANCH_ICON].length, 1);
 	});
 });
@@ -131,36 +131,36 @@ describe("formatMainLine", () => {
 	it("renders the documented line inside a repo", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(0), gitOf("main"), stateOf({ diffStat: { added: 0, deleted: 0 } })),
-			`${DOC} | \u15cc main (+0 -0)`,
+			`${DOC} | \u2325 main (+0 -0)`,
 		);
 	});
 
 	it("shows real diff counts", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(), gitOf("main"), stateOf({ diffStat: { added: 12, deleted: 3 } })),
-			`${DOC} | \u15cc main (+12 -3)`,
+			`${DOC} | \u2325 main (+12 -3)`,
 		);
 	});
 
 	it("shows zeros before the first git read lands", () => {
-		assert.equal(formatMainLine(plain, sourceOf(), gitOf("main"), stateOf()), `${DOC} | \u15cc main (+0 -0)`);
+		assert.equal(formatMainLine(plain, sourceOf(), gitOf("main"), stateOf()), `${DOC} | \u2325 main (+0 -0)`);
 	});
 
 	it("shows a single no-git segment outside a repo", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(), gitOf(null), stateOf({ diffStat: { added: 9, deleted: 9 } })),
-			`${DOC} | \u15cc no git`,
+			`${DOC} | \u2325 no git`,
 		);
 	});
 
 	it("renders a detached head", () => {
-		assert.ok(formatMainLine(plain, sourceOf(), gitOf("detached"), stateOf()).includes("\u15cc detached"));
+		assert.ok(formatMainLine(plain, sourceOf(), gitOf("detached"), stateOf()).includes("\u2325 detached"));
 	});
 
 	it("appends thinking while streaming and the tool name instead once a tool runs", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(), gitOf("main"), stateOf({ streaming: true })),
-			`${DOC} | \u15cc main (+0 -0) | thinking`,
+			`${DOC} | \u2325 main (+0 -0) | thinking`,
 		);
 		assert.equal(
 			formatMainLine(
@@ -169,7 +169,7 @@ describe("formatMainLine", () => {
 				gitOf("main"),
 				stateOf({ streaming: true, activeTools: new Map([["bash", 1]]) }),
 			),
-			`${DOC} | \u15cc main (+0 -0) | bash`,
+			`${DOC} | \u2325 main (+0 -0) | bash`,
 		);
 	});
 
@@ -188,14 +188,14 @@ describe("formatMainLine", () => {
 	it("questions the context when usage is unknown", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(null, { id: "mystery" }), gitOf("main"), stateOf()),
-			"\u{1f17c} mystery/xhigh | Ctx ? | \u15cc main (+0 -0)",
+			"\u{1f17c} mystery/xhigh | Ctx ? | \u2325 main (+0 -0)",
 		);
 	});
 
 	it("survives a missing model", () => {
 		assert.equal(
 			formatMainLine(plain, sourceOf(null, null), gitOf(null), stateOf()),
-			"\u{1f17c} no-model/xhigh | Ctx ? | \u15cc no git",
+			"\u{1f17c} no-model/xhigh | Ctx ? | \u2325 no git",
 		);
 	});
 
@@ -236,7 +236,7 @@ describe("formatMainLine", () => {
 				gitOf("main"),
 				stateOf({ diffStat: { added: 0, deleted: 0 } }),
 			),
-			`\u{1f17c} qwen3.8-flash/xhigh/1M | Ctx 0.0% | \u15cc main (+0 -0)`,
+			`\u{1f17c} qwen3.8-flash/xhigh/1M | Ctx 0.0% | \u2325 main (+0 -0)`,
 		);
 	});
 
@@ -288,14 +288,14 @@ describe("formatMainLine", () => {
 				throw new Error("stale context");
 			},
 		};
-		assert.equal(formatMainLine(plain, stale, gitOf("main"), stateOf()), "\u{1f17c} no-model | Ctx ? | \u15cc main (+0 -0)");
+		assert.equal(formatMainLine(plain, stale, gitOf("main"), stateOf()), "\u{1f17c} no-model | Ctx ? | \u2325 main (+0 -0)");
 	});
 
 	it("paints labels and separators dim, model / branch / percent by role", () => {
 		assert.equal(
 			formatMainLine(painted, sourceOf(0), gitOf("main"), stateOf({ diffStat: { added: 1, deleted: 2 } })),
 			"dim(\u{1f17c}) accent(qwen3.8-flash)dim(/)mdCode(xhigh)dim( | )dim(Ctx) success(0.0%)dim( | )" +
-				"dim(\u15cc) accent(main) dim(()success(+1)dim( )error(-2)dim())",
+				"dim(\u2325) accent(main) dim(()success(+1)dim( )error(-2)dim())",
 		);
 	});
 
@@ -331,7 +331,7 @@ describe("formatMainLine", () => {
 					gitOf("main"),
 					stateOf(),
 				),
-				"\u{1f17c} qwen3.8-flash/xhigh/1M | Ctx ~42.0% | \u15cc main (+0 -0)",
+				"\u{1f17c} qwen3.8-flash/xhigh/1M | Ctx ~42.0% | \u2325 main (+0 -0)",
 			);
 		});
 
@@ -413,14 +413,14 @@ describe("formatMainLine", () => {
 		it("shows reporting in the state segment while the voice pipeline runs", () => {
 			assert.equal(
 				formatMainLine(plain, sourceOf(), gitOf("main", reporting()), stateOf()),
-				`${DOC} | \u15cc main (+0 -0) | ${REPORTING_LABEL}`,
+				`${DOC} | \u2325 main (+0 -0) | ${REPORTING_LABEL}`,
 			);
 		});
 
 		it("is gone once the voice extension clears it", () => {
 			assert.equal(
 				formatMainLine(plain, sourceOf(), gitOf("main"), stateOf({ streaming: true })),
-				`${DOC} | \u15cc main (+0 -0) | thinking`,
+				`${DOC} | \u2325 main (+0 -0) | thinking`,
 			);
 		});
 
@@ -615,7 +615,7 @@ describe("composeFooterLines", () => {
 		}
 		assert.ok(lines[2]?.startsWith(`${CONTEXT_TREE_PREFIX}${TIP_LABEL} `), lines[2]);
 		for (const line of lines) assert.equal(line.includes("\n"), false);
-		assert.ok(lines[0]?.includes(`${DOC} | \u15cc main (+0 -0)`), lines[0]);
+		assert.ok(lines[0]?.includes(`${DOC} | \u2325 main (+0 -0)`), lines[0]);
 		assert.equal(lines[1], " 📁 /tmp/repo");
 	});
 
@@ -1154,7 +1154,7 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 	it("leaves the footer exactly as before when no background task exists", () => {
 		const rendered = lines(new Map([["cwd", " 📁 /tmp/repo"]]));
 		assert.deepEqual(rendered, [
-			` ${DOC} | ᗌ main (+0 -0)`,
+			` ${DOC} | ⌥ main (+0 -0)`,
 			" 📁 /tmp/repo",
 			`${CONTEXT_TREE_PREFIX}${TIP_LABEL} ${STATUS_TIPS[0]}`,
 		]);
@@ -1318,7 +1318,7 @@ describe("abbreviateHome — 用户目录缩成 `~`（用户 2026-12-05 定）",
 			measure,
 			HOME,
 		);
-		assert.equal(rendered[0], ` ${DOC} | ᗌ main (+0 -0)`);
+		assert.equal(rendered[0], ` ${DOC} | ⌥ main (+0 -0)`);
 		assert.equal(rendered[1], " 📁 ~/ttt/a");
 	});
 });
@@ -1367,7 +1367,7 @@ describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）
 			truncateByCodePoint,
 			measure,
 		);
-		assert.equal(short[0], ` ${DOC} | \u15cc main (+12 -3)`);
+		assert.equal(short[0], ` ${DOC} | \u2325 main (+12 -3)`);
 	});
 
 	it("窄到连计数都放不下时退回普通截断，不留半截计数", () => {

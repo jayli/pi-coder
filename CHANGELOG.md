@@ -2,6 +2,22 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
+## 2.6.9 — 2026-12-21
+
+Snapshot sync of the upstream `clients/pi` window `21e2e00..727c1fe` (one commit, 2026-12-20 → 2026-12-21). Suite unchanged at **3197** tests on the flagged runner (raw **3211**), extension count unchanged at **46**. The window flips the statusline branch icon to `⌥` and turns the hardware cursor back on; this release also adds a README section stating that the package is tuned for the Rex terminal.
+
+### Changed
+
+- **Statusline branch icon is `⌥` (U+2325, OPTION KEY)** (upstream `727c1fe`, was `ᗌ` U+15CC): the glyph is present in the Ghostty font stack (`JetBrainsMonoNL Nerd Font Mono`, `Lyth Mono Term`), so it needs no system fallback; tests and comments follow. `extensions/statusline/{index.ts,line.ts,line.test.ts}`.
+- **`showHardwareCursor` switched `false` → `true`** (upstream `727c1fe`, reverting the same day's earlier flip): the input caret is the terminal's own again — no reverse-video cell is drawn; `CURSOR_MARKER` is kept, so IME candidates and mouse clicks still land correctly. `config/settings.json` and `docs/configuration.md` updated; `docs/handbook.zh.md` follows the upstream README for the two `showHardwareCursor` paragraphs.
+- **README: `## Optimized for Rex`.** New section near the top stating that `pi-coder` is tuned for [Rex](https://www.superlogical.com/rex), the libghostty-based terminal from the Ghostty team, and recommending running it in Rex: the prompt summary in the terminal title bar, the hardware cursor handed to the terminal, glyphs picked against the Ghostty font stack, the kitty inline-image fix and Kitty keyboard-protocol key matching. Also fixes the stale `Prompt: …` / `ᗌ` mentions in the README's "What it looks like" paragraph.
+- **`docs/extensions.md`** — the statusline section now shows `⌥` and describes U+2325 (font coverage, East Asian Width Neutral), keeping the U+15CC history as the former icon.
+
+### Notes
+
+- **Snapshot hygiene**: `rsync --dry-run` reported no upstream deletions; `diff -rq extensions` against the archived `727c1fe` tree shows the standing delta-5/delta-7 files only (the same 22 delta-7 files plus `bash-command-collapse/render.test.ts`), with `statusline/{line.ts,line.test.ts}` re-scrubbed from `/Users/hfy` to `/Users/example`; `docs/handbook.zh.md` was merged with `git merge-file` against the `21e2e00` base (clean, no conflicts) and differs from upstream only by the delta-7 scrub; `config/settings.json` carries the same delta-1 model selections. The new `showHardwareCursor` `true` and branch-icon change arrived with no new scrub site.
+- **No test-count movement**: the upstream commit rewrote assertions in `statusline/line.test.ts` without changing its **93** `test(`/`it(` definitions (runner total unchanged at 3197 flagged / 3211 unflagged).
+
 ## 2.6.8 — 2026-12-21
 
 Snapshot sync of the upstream `clients/pi` window `fe41c04..21e2e00` (fifteen commits, 2026-12-19 → 2026-12-20). Extension count **43 → 46** (`connect/`, `edit-guard/`, `resume-limit/` are new); suite **3077 → 3197** tests on the flagged runner (raw **2968 → 3088**, +120). The window adds the cross-session `connect` extension, the `edit-guard` blind-edit guard and hint, `/resume` session limiting, terminal-title syncing of the prompt summary, `/diff-bar`, and a set of smaller rendering/robustness changes.

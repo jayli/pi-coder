@@ -105,19 +105,15 @@ export const ELLIPSIS = "…";
  */
 export const MODEL_ICON = "\u{1f17c}";
 /**
- * 分支段前缀图标：`ᗌ`（U+15CC，CANADIAN SYLLABICS CARRIER RE —— 字形恰好是一个分叉的样子）。
- * 它取代了私有区的 Powerline / Nerd Font 字形 U+E0A0 —— 那个码位在字体缺字形时只是一个看不见的
- * 方块（更早还依次用过 `⎇`(U+2387) 与 `⑂`(U+2442, OCR FORK)）。源码里仍写转义、测试仍按码位
- * 钉死，防止以后被换成近形字符（同区块的 `ᗋ`(U+15CB) / `ᗍ`(U+15CD) / `ᗎ`(U+15CE) 长得几乎一样）。
- * 宽度按 pi-tui `visibleWidth` 是 1 列、East Asian Width = Neutral（不是 Ambiguous），
- * 所以 `truncateToWidth` 的截断预算不用动，也不存在 CJK 宽度下按 2 列渲染的错位。
- * 字形可得性（2026-09-20 用 fontTools 扫过本机全部字体）：U+15CC 在 Ghostty 字体栈的三个字体里
- * **都没有**（`Lyth Mono Term` / `JetBrainsMonoNL Nerd Font Mono` / `Maple Mono SC NF`），靠系统
- * 回退渲染 —— macOS 侧有 `Euphemia UCAS`（advance ≈ 0.98 格）与 `Noto Sans CanAborig` 覆盖它，
- * 所以不会掉成缺字方块；终端按固定格宽摆字，0.98 的字面宽度不影响对齐。哪天在没有这类回退字体的
- * 环境里显示成方块，回到 U+2442（Lyth Mono Term 有）或 U+E0A0（Nerd Font 有）。
+ * 分支段前缀图标：`⌥`（U+2325，OPTION KEY）。用户 2026-12-20 定，从 `ᗌ`（U+15CC）改过来。
+ * 更早还依次用过 `⎇`(U+2387) 与 `⑂`(U+2442, OCR FORK) 与 Powerline U+E0A0。
+ * 源码里写转义、测试按码位钉死，防止以后被换成近形字符。
+ * 宽度按 pi-tui `visibleWidth` 是 1 列、East Asian Width = Neutral（同 `ᗌ`），
+ * 所以 `truncateToWidth` 的截断预算不用动。
+ * 字形可得性（2026-12-20 扫本机字体）：U+2325 在 Ghostty 字体栈的 `JetBrainsMonoNL Nerd
+ * Font Mono` 与 `Lyth Mono Term` 里都有，不需要系统回退。
  */
-export const BRANCH_ICON = "\u15cc";
+export const BRANCH_ICON = "\u2325";
 /** 行首缩进：整行不顶格。 */
 export const LEADING_INDENT = " ";
 /**
@@ -168,10 +164,10 @@ export const STATUS_TIPS = [
 export const STATUS_PRIORITY = ["plan-mode"] as const;
 const MAX_STATUS_ITEMS = 5;
 
-/** 主行：`🅼 x/xhigh[/1M] | Ctx 0.0% | \u15cc branch (+a -b)[ | 状态]`，各段已着色。 */
+/** 主行：`🅼 x/xhigh[/1M] | Ctx 0.0% | \u2325 branch (+a -b)[ | 状态]`，各段已着色。 */
 export interface MainLineOptions {
 	/**
-	 * false = 分支段只画 `\u15cc <branch>`，把 `(+a -b)` 留给调用方（`composeFooterLines`
+	 * false = 分支段只画 `\u2325 <branch>`，把 `(+a -b)` 留给调用方（`composeFooterLines`
 	 * 要把它钉在行尾，所以必须能单独拿到不带计数的那截）。默认 true。
 	 */
 	includeDiffStat?: boolean;
@@ -562,15 +558,15 @@ function formatContextSegment(theme: StatuslineTheme, usage: ContextReading | un
 }
 
 /**
- * 分支段：`\u15cc branch (+a -b)` —— 行变更计数**并在分支名后面**，不再单独占一段
- * （用户 2026-10-31 定；此前是 `\u15cc branch | (+a,-b)`）。合并的两处细节：段间
+ * 分支段：`\u2325 branch (+a -b)` —— 行变更计数**并在分支名后面**，不再单独占一段
+ * （用户 2026-10-31 定；此前是 `\u2325 branch | (+a,-b)`）。合并的两处细节：段间
  * 分隔从 ` | ` 变成一个空格，括号内的 `,` 也换成空格。计数与分支同属「这个工作区的
  * git 状态」，读起来是一件事，分开两段反而让主行多一个分隔符。
  *
  * 2026-11-23 加了 `withDiffStat = false` 那条路：`composeFooterLines` 在**主行装不下**时
  * 要单独把计数钉到行尾（宁可盖掉后面的字，也不能让它被截掉），所以这一段得能只画分支名。
  *
- * 不在 git 仓库时只画 `\u15cc no git`：合并前那一段是 `\u15cc no git | (no git)`，
+ * 不在 git 仓库时只画 `\u2325 no git`：合并前那一段是 `\u2325 no git | (no git)`，
  * 两个分支各说一遍同一件事；现在同处一段，重复的那半句直接去掉。
  */
 function formatBranchSegment(
