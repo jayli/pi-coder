@@ -99,9 +99,30 @@ test("组头：摘要右端留白 3 列（刚够时仍截，多 3 列才完整�
 
 test("组头：宽度放不下摘要时不画后缀", () => {
 	const counts = { total: 1, ok: 1, error: 0, running: 0 };
-	const line = renderHeader(fakeTheme, counts, "Run tests", 30);
+	// 32 列刚够计数本体（`• Bash (1 tool call • 1 success)`），摘要的预算 = 32-32-3-3 < 0
+	const line = renderHeader(fakeTheme, counts, "Run tests", 32);
 	const visible = line.replace(/\x1b\[[a-zA-Z]+\]|\x1b\[[a-zA-Z0-9;]*m/g, "");
 	assert.equal(visible, "• Bash (1 tool call • 1 success)");
+});
+
+test("组头：计数本体宽过终端时截断（不再让 pi-tui 杀掉进程）", () => {
+	// 12 条 bash 的组头 57 列：50 列终端上原样输出会被 pi-tui 的
+	// `Rendered line … exceeds terminal width` 直接抛错退出。
+	const counts = { total: 12, ok: 11, error: 1, running: 1 };
+	for (const width of [50, 40, 20]) {
+		const line = renderHeader(fakeTheme, counts, "Run tests", width);
+		const visible = line.replace(/\x1b\[[a-zA-Z]+\]|\x1b\[[a-zA-Z0-9;]*m/g, "");
+		const w = visibleLength(visible);
+		assert.equal(w <= width, true, `width=${width} 超宽 ${w}：${JSON.stringify(visible)}`);
+		// 截断痕迹：结尾是 `…`
+		assert.equal(visible.endsWith("…"), true, `应截尾补 …：${JSON.stringify(visible)}`);
+		// 开头的圆点与 `Bash` 不受影响（截的是后半段）
+		assert.equal(visible.startsWith("• Bash"), true, `开头应保留：${JSON.stringify(visible)}`);
+	}
+	// 宽度够时原样（尾巴的摘要照常）
+	const wide = renderHeader(fakeTheme, counts, "Run tests", 200);
+	const wideVisible = wide.replace(/\x1b\[[a-zA-Z]+\]|\x1b\[[a-zA-Z0-9;]*m/g, "");
+	assert.equal(wideVisible.includes("12 tool calls"), true, wideVisible);
 });
 
 test("正文：└ 走 dim，正文以 Run 起头", () => {

@@ -15,7 +15,7 @@
  *   - 正文首行从「空格 + 正文」变成「`•` + 空格 + 正文」，续行用两格空格对齐；
  *     多出来的格从**行尾补白**里吃（宽度不变），每个正文块只有一个 `•`；
  *   - thinking 行、空行逐字节不变（仍是 pi 的 1 格内边距）；
- *   - `•` 颜色 = 皮肤 `muted`（弱化文字色；这里注入的是一份自造皮肤，色值可控）；
+ *   - `•` 颜色 = 皮肤 `accent`（这里注入的是一份自造皮肤，色值可控）；
  *   - 会话替换窗口内（旧 ctx 已作废、新 ctx 未到）渲染不抛异常、只是标记不上色（2026-09-20 回归）。
  * 找不到本机 pi 的库入口就整体 skip（不假装通过）。
  */
@@ -32,11 +32,14 @@ const SKIP = "找不到本机 pi 的库入口（装过 pi 才有）";
 const ESC = "\u001b";
 
 const BULLET = "\u2022";
-/** 自造皮肤的 `muted`（`#818596`）—— 默认取色槽。 */
+/** 自造皮肤的 `accent`（`#95c4ce`）—— 默认取色槽（用户 2026-12-17 定）。 */
+const ACCENT = "#95c4ce";
+const ACCENT_FG = "\u001b[38;2;149;196;206m";
+/** 自造皮肤的 `muted`（`#818596`）—— 兜底槽。 */
 const MUTED = "#818596";
 const MUTED_FG = "\u001b[38;2;129;133;150m";
 /** 标记字形（带粗体与前景复位），与 `bar.ts` 的 `buildBullet` 同形。 */
-const BAR = `${MUTED_FG}\u001b[1m${BULLET}\u001b[22m\u001b[39m`;
+const BAR = `${ACCENT_FG}\u001b[1m${BULLET}\u001b[22m\u001b[39m`;
 /** 自造皮肤的 `toolDiffAdded`（`#89b8c2`）：用于验证显式换色。 */
 const DIFF_ADDED = "#89b8c2";
 const DIFF_ADDED_FG = "\u001b[38;2;137;184;194m";
@@ -151,11 +154,11 @@ function createTheme(): unknown {
 }
 
 /** 同上，但可以覆盖个别色值（验证 `/theme` 换肤后标记真的换色）。 */
-function createThemeWith(overrides: { muted?: string }): unknown {
+function createThemeWith(overrides: { accent?: string; muted?: string }): unknown {
 	assert.ok(pi);
 	return new pi.Theme(
 		{
-			accent: "#95c4ce",
+			accent: overrides.accent ?? ACCENT,
 			dim: DIM,
 			text: "#c6c8d1",
 			muted: overrides.muted ?? MUTED,
@@ -334,7 +337,7 @@ test("扩展能被 pi 的加载器加载，只注册 session_start / session_shu
 	}
 });
 
-test("拿到皮肤后：正文首行是加粗的 muted `• `，续行两格对齐，行宽与正文不变", { skip, timeout: 30_000 }, async () => {
+test("拿到皮肤后：正文首行是加粗的 accent `• `，续行两格对齐，行宽与正文不变", { skip, timeout: 30_000 }, async () => {
 	const workspace = makeWorkspace();
 	try {
 		const extension = await loadExtension(workspace);
@@ -350,7 +353,7 @@ test("拿到皮肤后：正文首行是加粗的 muted `• `，续行两格对�
 		assert.equal(
 			lines.filter((line) => line.includes(BAR)).length,
 			1,
-			"整条消息只有一个加粗的 muted 标记",
+			"整条消息只有一个加粗的 accent 标记",
 		);
 		assert.equal(plainText(lines[firstBody] ?? "").startsWith(`${BULLET} 第一行正文`), true, "首行是标记 + 一格");
 		for (const index of bodyIndexes.slice(1)) {
@@ -465,7 +468,7 @@ test("PI_ASSISTANT_MESSAGE_BAR_COLOR=toolDiffAdded 显式换成另一个前景�
 		const marked = lines.find((line) => line.includes(BULLET));
 		assert.ok(marked);
 		assert.equal(marked.includes(`${DIFF_ADDED_FG}\u001b[1m${BULLET}\u001b[22m`), true, "标记用 toolDiffAdded 且加粗");
-		assert.equal(marked.includes(MUTED_FG), false, "没有用默认的 muted");
+		assert.equal(marked.includes(ACCENT_FG), false, "没有用默认的 accent");
 	} finally {
 		delete process.env.PI_ASSISTANT_MESSAGE_BAR_COLOR;
 		workspace.cleanup();
@@ -483,7 +486,7 @@ test("PI_ASSISTANT_MESSAGE_BAR_COLOR=selectedBg 也能用：背景槽转成前�
 		const marked = lines.find((line) => line.includes(BULLET));
 		assert.ok(marked);
 		assert.equal(marked.includes(`${SELECTED_BG_FG}\u001b[1m${BULLET}\u001b[22m`), true, "标记用 selectedBg 的 38 等值且加粗");
-		assert.equal(marked.includes(MUTED_FG), false, "没有用默认的 muted");
+		assert.equal(marked.includes(ACCENT_FG), false, "没有用默认的 accent");
 		assert.equal(marked.includes(`\u001b[48;2;45;44;93m${BULLET}`), false, "不该把背景槽直接当背景铺上去");
 	} finally {
 		delete process.env.PI_ASSISTANT_MESSAGE_BAR_COLOR;
@@ -531,13 +534,13 @@ test("session_shutdown 后不再碰旧 ctx（此后它开始抛也不炸），�
 			},
 		});
 		const before = renderAssistant(TEXT, MESSAGE_WIDTH);
-		assert.equal(before.some((line) => line.includes(`${MUTED_FG}\u001b[1m${BULLET}\u001b[22m`)), true, "换之前有皮肤，画加粗标记");
+		assert.equal(before.some((line) => line.includes(`${ACCENT_FG}\u001b[1m${BULLET}\u001b[22m`)), true, "换之前有皮肤，画加粗标记");
 
 		await fireSessionShutdown(extension);
 		live = false; // 此刻起旧 ctx 已作废：只要有人读它就会抛
 		const after = renderAssistant(TEXT, MESSAGE_WIDTH);
 
-		assert.equal(after.some((line) => line.includes(MUTED_FG)), false, "shutdown 之后不再取色");
+		assert.equal(after.some((line) => line.includes(ACCENT_FG)), false, "shutdown 之后不再取色");
 		assert.equal(after.some((line) => line.includes(BULLET)), true, "标记照画（裸字形）");
 		for (const [i, line] of after.entries()) {
 			assert.equal(visibleWidth(line), visibleWidth(before[i] ?? ""), `第 ${i} 行宽度不变`);
@@ -566,7 +569,7 @@ test("取色源自己抛异常时画裸字形（不让异常穿过 render）", {
 		});
 		const lines = renderAssistant(TEXT, MESSAGE_WIDTH);
 		assert.equal(lines.some((line) => line.includes(BULLET)), true, "标记照画");
-		assert.equal(lines.some((line) => line.includes(MUTED_FG)), false, "没有颜色（退回裸字形）");
+		assert.equal(lines.some((line) => line.includes(ACCENT_FG)), false, "没有颜色（退回裸字形）");
 	} finally {
 		workspace.cleanup();
 	}
@@ -598,12 +601,12 @@ test("同一源数组重复渲染命中缓存；换肤（字形变了）后重�
 		const first = component.render(MESSAGE_WIDTH);
 		const second = component.render(MESSAGE_WIDTH);
 		assert.equal(first, second, "第二个帧命中了缓存（同一个数组）");
-		assert.equal(first.some((line) => line.includes(MUTED_FG)), true, "带 muted 色");
+		assert.equal(first.some((line) => line.includes(ACCENT_FG)), true, "带 accent 色");
 
 		// 换一份皮肤（色值不同）：同一个组件实例再渲染必须换色，不能命中旧缓存。
-		await fireSessionStart(extension, createThemeWith({ muted: "#ff0000" }));
+		await fireSessionStart(extension, createThemeWith({ accent: "#ff0000" }));
 		const afterSwitch = component.render(MESSAGE_WIDTH);
-		assert.equal(afterSwitch.some((line) => line.includes(MUTED_FG)), false, "旧颜色不再出现");
+		assert.equal(afterSwitch.some((line) => line.includes(ACCENT_FG)), false, "旧颜色不再出现");
 		assert.equal(
 			afterSwitch.some((line) => line.includes(`${ESC}[38;2;255;0;0m\u001b[1m${BULLET}`)),
 			true,

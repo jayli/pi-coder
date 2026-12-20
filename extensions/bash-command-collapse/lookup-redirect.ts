@@ -53,8 +53,10 @@ const LS_VERBS = new Set(["ls", "tree", "eza"]);
 /** `read` 一族：取文件内容（`sed` 需另判 `-n`）。 */
 const READ_VERBS = new Set(["cat", "bat", "head", "sed", "nl"]);
 
-/** 纯导航/输出动词：不承载探查意图，跳过。 */
-const SKIP_VERBS = new Set(["cd", "pushd", "popd", "pwd", "echo", "printf", "true", "false", ":", "export", "set"]);
+/** 纯导航/输出动词：不承载探查意图，跳过。`echo` / `printf` 另列：它们出现即算「带输出头的复合命令」，
+ * 整条放行 —— 原生工具给不出那一行分隔标题（`echo "=== … ===" && sed -n A,Bp f`，14 天 61 次被拦）。 */
+const SKIP_VERBS = new Set(["cd", "pushd", "popd", "pwd", "true", "false", ":", "export", "set"]);
+const OUTPUT_HEADER_VERBS = new Set(["echo", "printf"]);
 
 /**
  * 管道末尾的截断习语（`… | head -30` / `… | tail -5`）—— 原生工具有 `limit`，
@@ -265,6 +267,9 @@ function splitPipeline(segment: string): string[] {
  */function stageFamily(stage: string): NativeLookupTool | "skip" | null {
 	const { verb, args } = segmentVerb(stage);
 	if (!verb) return "skip";
+	// 带 `echo` / `printf` 输出头的命令是「复合探查」：那一行分隔标题原生工具给不出，
+	// 拦下来模型只能换条 bash 重写 → 整条放行（14 天 61 次 `echo "=== …" && sed -n …`）。
+	if (OUTPUT_HEADER_VERBS.has(verb)) return null;
 	if (SKIP_VERBS.has(verb)) return "skip";
 
 	if (GREP_VERBS.has(verb)) {
@@ -337,14 +342,11 @@ function splitPipeline(segment: string): string[] {
 	}
 
 	if (LS_VERBS.has(verb)) {
-		// `-R` 递归原生做不了；其余旗标放行（原生只给名字，拦截语里会说明）。
-		if (args.some((t) => /^-[^-]*R/.test(t))) return null;
-		// 元信息旗标（`-l` / `-t` / `-S` / `-h`）**照旧拦** —— 这是刻意保留的策略，不是遗漏：
-		// 屏上多数 `ls -la` 只是想看目录里有什么，原生 `ls` 给了名字就够；真需要大小/时间时
-		// 拦截语会明说改走 bash 的 `stat` / `du`（那两条不拦）。代价是极少数**确实为元信息**而发的
-		// `ls -la` 会多花一轮，实测其量级很小（全库 3 次真实拦截里 2 次下一轮又用了 `ls`，
-		// 即模型确实被送到了另一条 bash 而不是原生 —— 保留）。（若日后想放掉，判定改成
-		// `/^-[^-]*[lthS]/` 即可，同时要同步 `explored-group` 的折叠口径与本节单测。）
+		// `-R` 递归原生做不了；`[lthS]` 是元信息旗标（`-l` / `-t` / `-S` / `-h`）—— 原生 `ls`
+		// 只给条目名，表达不了它们。2026-12-18 起一并放行：14 天 20 次 `ls -la` / `ls -lt`
+		// 被拦后再跑的不是原生 ls 而是别的 bash（改 `stat`/`du` 或干脆换命令），净亏一轮；
+		// 策略由「刻意照旧拦」改为「照抄建议给不了元信息就不拦」。纯 `ls` 仍拦。
+		if (args.some((t) => /^-[^-]*[RlthS]/.test(t))) return null;
 		const positionals = args.filter((t) => !t.startsWith("-")).map(unquote);
 		// 通配符（`ls *.md` / `ls -d */`）要 shell 展开，原生照抄必失败。
 		if (hasShellExpansion(positionals)) return null;
@@ -527,6 +529,10 @@ export function detectBashLookup(command: string): LookupRedirect | null {
 	const priority: NativeLookupTool[] = ["grep", "glob", "find", "ls", "read"];
 	const tool = priority.find((t) => families.includes(t)) ?? families[0]!;
 	const hint = buildHint(tool, stages, cdTarget, cdUnresolved);
+	// 连「照抄这一行」都拼不出来（`cd` 落点不可解 ⇒ 关键参数是 undefined，拦截语只能让
+	// 模型「自行对应到 schema」）→ 放行：给不出可照抄的建议，拦下只是白烧一轮。
+	// 实测 14 天 859 次拦截里只有 1 次属于这类（`cd "$HOME/…" && head -60 …`）。
+	if (!hint?.args || Object.values(hint.args).some((v) => v === undefined)) return null;
 	return { tool, hint, tools: families };
 }
 

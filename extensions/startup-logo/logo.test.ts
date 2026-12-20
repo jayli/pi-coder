@@ -8,13 +8,14 @@ import {
 	MARK_INDENT,
 	MARK_ROWS,
 	MARK_WIDTH,
-	POWERED_BY_SENTENCE,
+	CURRENT_SESSION_PREFIX,
+	CURRENT_SESSION_UNKNOWN,
 	attachSideText,
 	composeHeaderLines,
 	formatTitleLine,
 	markCellFilled,
 	markLines,
-	poweredByLines,
+	sessionLines,
 	shortenPath,
 } from "./logo.ts";
 
@@ -156,17 +157,19 @@ test("composeHeaderLines：`leading` 在印记之前补一条空行（静音 pi 
 	assert.deepEqual(composeHeaderLines({ logo: [], leading: true }), [""]);
 });
 
-test("poweredByLines：说明段只剩一行普通字符的文案，方块字形一个都不留", () => {
-	const lines = poweredByLines(identityTheme).map(plain);
-	assert.deepEqual(lines, ["This pi harness is powered by latest @bachi/pi-coder"]);
-	assert.equal(lines[0], POWERED_BY_SENTENCE, "导出的整句常量必须与实际渲染一致");
+test("sessionLines：说明段是一行 `Current Session: <id>`，方块字形一个都不留", () => {
+	const lines = sessionLines(identityTheme, "abc-123").map(plain);
+	assert.deepEqual(lines, ["Current Session: abc-123"]);
+	assert.equal(lines[0], `${CURRENT_SESSION_PREFIX}abc-123`, "导出的前缀常量必须与实际渲染一致");
+	assert.equal(sessionLines(identityTheme, "").map(plain)[0], `Current Session: ${CURRENT_SESSION_UNKNOWN}`);
+	assert.equal(sessionLines(identityTheme, undefined).map(plain)[0], `Current Session: ${CURRENT_SESSION_UNKNOWN}`);
 	for (const line of lines) {
 		assert.equal(/[╭╰╯╴╶─]/.test(line), false, `方块字形一个都不能留：${JSON.stringify(line)}`);
 	}
-	assert.equal(lines[0]!.endsWith("."), false, "用户给的文案没有尾部句点");
+	assert.equal(lines[0]!.endsWith("."), false, "文案没有尾部句点");
 });
 
-test("poweredByLines：`@bachi/pi-coder` 加粗走前景色，句子其余部分仍走 dim", () => {
+test("sessionLines：会话 id 加粗走前景色，前缀走 dim", () => {
 	const slots: string[] = [];
 	const marked = {
 		fg: (color: string, text: string) => {
@@ -175,11 +178,9 @@ test("poweredByLines：`@bachi/pi-coder` 加粗走前景色，句子其余部分
 		},
 		bold: (text: string) => `<b>${text}</b>`,
 	};
-	const lines = poweredByLines(marked);
+	const lines = sessionLines(marked, "sess-9");
 	assert.equal(lines.length, 1);
-	// 前缀一个 `dim` 段，包名一个 `text`（前景色）段并整体加粗 —— 加粗包在色段外面，
-	// 与 `formatTitleLine` 里 `bold(fg("accent", …))` 的写法同构。
-	assert.equal(lines[0], "<dim>This pi harness is powered by latest </><b><text>@bachi/pi-coder</></b>");
+	assert.equal(lines[0], "<dim>Current Session: </><b><text>sess-9</></b>");
 	assert.deepEqual(slots, ["dim", "text"], "只该用到 dim 与前景色两个槽");
 	for (const line of lines) {
 		assert.equal(line.includes("accent"), false, `说明段不许用 accent：${JSON.stringify(line)}`);

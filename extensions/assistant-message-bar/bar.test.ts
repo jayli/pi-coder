@@ -206,9 +206,10 @@ test("decorateMessageLines：没有变化时返回同一个数组", () => {
 	assert.equal(decorateMessageLines(lines, [[5, 9]], BULLET), lines, "区间越界也不抛");
 });
 
-test("resolveBulletAnsi / buildBullet：默认取 muted，取不到时不上色，背景槽做 38 转换", () => {
+test("resolveBulletAnsi / buildBullet：默认取 accent，取不到时不上色，背景槽做 38 转换", () => {
 	const theme = {
 		getFgAnsi: (name: string) => {
+			if (name === "accent") return `${ESC}[38;2;149;196;206m`;
 			if (name === "muted") return `${ESC}[38;2;129;133;150m`;
 			throw new Error("Unknown theme color");
 		},
@@ -217,7 +218,8 @@ test("resolveBulletAnsi / buildBullet：默认取 muted，取不到时不上色�
 			throw new Error("Unknown theme color");
 		},
 	};
-	assert.equal(resolveBulletAnsi(theme), `${ESC}[38;2;129;133;150m`);
+	assert.equal(resolveBulletAnsi(theme), `${ESC}[38;2;149;196;206m`);
+	assert.equal(resolveBulletAnsi(theme, "muted"), `${ESC}[38;2;129;133;150m`, "显式指定 muted 可用");
 	assert.equal(resolveBulletAnsi(theme, "selectedBg"), `${ESC}[38;2;45;44;93m`, "背景槽转前景");
 
 	const none = { getFgAnsi: () => "", getBgAnsi: () => "" };

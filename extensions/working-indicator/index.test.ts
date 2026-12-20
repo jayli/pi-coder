@@ -161,6 +161,8 @@ interface Recorder {
 	/** `ctx.ui.setStatus(key, value)` 的当前值；Prompt 与读数均已不再拼进 working message。 */
 	statuses?: Map<string, string>;
 	statusUpdates?: Array<{ key: string; value: string | undefined }>;
+	/** 每次 `ctx.ui.setTitle(title)` 记一条（按调用顺序）。 */
+	titles?: string[];
 }
 
 interface ContextOptions {
@@ -180,6 +182,10 @@ interface ContextOptions {
 	 * 缺省空数组 = 「分支里没有任何历史」。
 	 */
 	sessionBranch?: unknown[];
+	/** `ctx.cwd`（标题栏里的目录名）。缺省 `/tmp/project`。 */
+	cwd?: string;
+	/** `sessionManager.getSessionName()` 的返回值（pi 原标题里的会话名）。 */
+	sessionName?: string;
 }
 
 /** 取请求上下文里的 user 文本（请求体形状由 `summary-request.ts` 决定）。 */
@@ -191,11 +197,16 @@ function promptTextOf(context: unknown): string {
 function createContext(recorder: Recorder, options: ContextOptions = {}): unknown {
 	recorder.statuses ??= new Map();
 	recorder.statusUpdates ??= [];
+	recorder.titles ??= [];
 	return {
 		mode: "tui",
 		hasUI: true,
+		cwd: options.cwd ?? "/tmp/project",
 		model: { provider: "test", id: "test-model" },
-		sessionManager: { getBranch: () => options.sessionBranch ?? [] },
+		sessionManager: {
+			getBranch: () => options.sessionBranch ?? [],
+			getSessionName: () => options.sessionName,
+		},
 		modelRegistry: {
 			find: () => undefined,
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test", headers: {} }),
@@ -224,6 +235,7 @@ function createContext(recorder: Recorder, options: ContextOptions = {}): unknow
 				else recorder.statuses.set(key, value);
 			},
 			setWidget: (key: string, content?: unknown) => options.onWidget?.(key, content),
+			setTitle: (title: string) => recorder.titles?.push(title),
 		},
 	};
 }
@@ -1966,6 +1978,133 @@ test("被打断的回合也留存摘要：ESC 之后敲「继续」续的就是�
 		assert.ok(recorder.completes[1]?.prompt.includes("go ahead"), "短语本身也在请求里");
 
 		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+// ── 终端标题栏（用户 2026-12-20 定：π - 目录名 - 摘要，任务结束 / pi 退出恢复 pi 原标题） ──
+
+/** 取最后一次写入的终端标题（没有则空串）。 */
+function latestTitle(recorder: Recorder): string {
+	return recorder.titles?.at(-1) ?? "";
+}
+
+test("任务运行中把 Prompt 摘要写进终端标题栏，任务结束与 pi 退出恢复 pi 原标题", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, agentSettled, shutdown } = handlersOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0, titles: [] };
+		const ctx = createContext(recorder, { cwd: "/Users/example/litellm-any" });
+
+		await input({ text: "Fix the statusline tests", source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+
+		assert.equal(latestTitle(recorder), "π - litellm-any - Fix the statusline tests", "运行中标题显示 π - 目录名 - 完整摘要，不主动补省略号");
+
+		// 短提示词不请求摘要；运行中标题直接用原文，已经带一个 …。
+		await agentSettled({}, ctx);
+		assert.equal(latestTitle(recorder), "π - litellm-any", "回合结束恢复 pi 原标题");
+
+		await shutdown({}, ctx);
+		assert.equal(latestTitle(recorder), "π - litellm-any", "pi 退出恢复 pi 原标题");
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("异步摘要回来后标题栏跟着替换；恢复时带 sessionName 的 pi 原标题", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, agentSettled, shutdown } = handlersOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0, titles: [] };
+		const ctx = createContext(recorder, { cwd: "/Users/example/litellm-any", sessionName: "my-session" });
+
+		await input({ text: LONG_PROMPT, source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+		const before = latestTitle(recorder);
+		assert.ok(before.startsWith("π - litellm-any - "), before);
+		assert.ok(before.includes("帮我优化一下 working 行尾的提示词摘要"), before);
+		assert.equal(before.endsWith("…"), false, before);
+
+		await waitFor(() => recorder.completes.length === 1, "摘要请求");
+		recorder.completes[0]?.resolve("压成一句话的摘要");
+		await waitFor(() => latestTitle(recorder).includes("压成一句话的摘要"), "标题栏换上模型摘要");
+		assert.equal(latestTitle(recorder), "π - litellm-any - 压成一句话的摘要");
+
+		await agentSettled({}, ctx);
+		assert.equal(latestTitle(recorder), "π - my-session - litellm-any", "恢复 pi 原标题时带上 sessionName");
+
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("任务运行中不把空摘要写进标题栏；sessionName 不进入运行中标题", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, agentSettled, shutdown } = handlersOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0, titles: [] };
+		const ctx = createContext(recorder, { cwd: "/Users/example/litellm-any", sessionName: "demo" });
+
+		await agentStart({}, ctx);
+		assert.equal(latestTitle(recorder), "π - demo - litellm-any", "没有 Prompt 时保持 pi 原标题（带会话名）");
+
+		await input({ text: "说明一下", source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+		assert.equal(latestTitle(recorder), "π - litellm-any - 说明一下", "运行中标题不带会话名");
+
+		await agentSettled({}, ctx);
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("运行中改会话名不会把运行中的摘要标题顶掉，但恢复后的标题用新名字", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, agentSettled, shutdown } = handlersOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0, titles: [] };
+		const ctx = createContext(recorder, { cwd: "/Users/example/litellm-any", sessionName: "old-name" });
+		const renamed = createContext(recorder, { cwd: "/Users/example/litellm-any", sessionName: "new-name" });
+
+		await input({ text: "Fix the statusline tests", source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+		assert.equal(latestTitle(recorder), "π - litellm-any - Fix the statusline tests");
+
+		const infoChanged = extension.handlers.get("session_info_changed")?.[0];
+		assert.ok(infoChanged, "应该注册了 session_info_changed");
+		await infoChanged({ name: "new-name" }, renamed);
+		assert.equal(latestTitle(recorder), "π - litellm-any - Fix the statusline tests", "运行中改名不顶掉摘要标题");
+
+		await agentSettled({}, renamed);
+		assert.equal(latestTitle(recorder), "π - new-name - litellm-any", "恢复时用当前会话名");
+
+		await shutdown({}, renamed);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("非 TUI（print / json / rpc）不写终端标题栏", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, agentSettled, shutdown } = handlersOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0, titles: [] };
+		const ctx = { ...(createContext(recorder) as Record<string, unknown>), mode: "print" };
+
+		await input({ text: "Fix the statusline tests", source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+		await agentSettled({}, ctx);
+		await shutdown({}, ctx);
+		assert.deepEqual(recorder.titles, [], "非 TUI 模式一次都不调 setTitle");
 	} finally {
 		workspace.cleanup();
 	}

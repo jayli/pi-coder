@@ -1204,6 +1204,41 @@ test("宽度：每行可见宽度不超过终端宽", { skip }, () => {
 	}
 });
 
+test("宽度：组头不超过终端宽（尾巴放不下先丢尾巴，仍放不下才截断）", { skip }, () => {
+	// 2026-12-20 实际崩溃：50 列终端上恢复会话，组头
+	// `• Explored (2 actions • 1 success • 1 running) ▸ 101 lines`（58 列）被 pi-tui 的
+	// `Rendered line … exceeds terminal width` 直接抛错杀进程（进程退出，不是渲染错位）。
+	reset();
+	const content = [
+		{ type: "toolCall", id: "e1", name: "read", arguments: READ("/tmp/a.ts") },
+		{ type: "toolCall", id: "e2", name: "read", arguments: READ("/tmp/b.ts") },
+	];
+	replay(content);
+	registry!.setMemberStatus("e1", "ok"); // e2 仍在跑
+	registry!.setMemberResultLines("e1", 101);
+	const visibleOf = (line: string): number => [...line].length; // fixture 全单列字符
+
+	// 58 列刚够：计数 + 尾巴都在
+	const wide = renderBlock("read", "e1", READ("/tmp/a.ts"), false, 58);
+	assert.equal(
+		wide[0],
+		"• Explored (2 actions • 1 success • 1 running) ▸ 101 lines",
+		`58 列应完整：${JSON.stringify(wide[0])}`,
+	);
+
+	// 50 列：尾巴放不下 → 丢尾巴，计数完整保留
+	const narrow = renderBlock("read", "e1", READ("/tmp/a.ts"), false, 50);
+	assert.equal(narrow[0], "• Explored (2 actions • 1 success • 1 running)", `50 列应丢尾巴：${JSON.stringify(narrow[0])}`);
+	assert.ok(visibleOf(narrow[0]!) <= 50, `不得超宽：${visibleOf(narrow[0]!)} > 50`);
+
+	// 更窄（连计数都放不下）：整行截断，仍不超过终端宽
+	for (const width of [30, 20]) {
+		for (const line of renderBlock("read", "e1", READ("/tmp/a.ts"), false, width)) {
+			assert.ok(visibleOf(line) <= width, `width=${width} 超宽 ${visibleOf(line)}：${JSON.stringify(line)}`);
+		}
+	}
+});
+
 test("展开态：成员各自显示内容（折叠态则隐身）", { skip }, () => {
 	reset();
 	// 原生 read 自成一组（家族规则），所以两个原生 read 才能同组

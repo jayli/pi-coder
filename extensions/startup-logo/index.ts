@@ -17,9 +17,9 @@
  * → 说明段。三处空行是三条独立规则（还有顶部那条 `leading`），各管一处缝、谁在场谁才补，
  * 见 `logo.ts` 的 `composeHeaderLines`。
  *
- * **说明段是一整句普通字符的文案**（用户 2026-11-01 定，换掉了之前的三行方块字形）：
- * `This pi harness is powered by latest @bachi/pi-coder` —— 句子前缀走 `dim`，
- * 包名 `@bachi/pi-coder` 加粗走前景色（`text` 槽）。布局在 `logo.ts` 的 `poweredByLines`。
+ * **说明段是一整句普通字符的文案**（用户 2026-12-20 定，换掉了 `This pi harness is powered by latest @bachi/pi-coder`）：
+ * `Current Session: <session id>` —— 句子前缀走 `dim`，session id 加粗走前景色（`text` 槽）。
+ * 布局在 `logo.ts` 的 `sessionLines`。
  * 它不在入场动画的时间轴上（动画只扫 4×4 印记格），提示行与说明段一直是静态文字。
  *
  * logo **常开**：没有 `/logo` 开关命令（也不再在说明行里提它），`PI_LOGO=off` 是唯一的口子。
@@ -107,7 +107,7 @@ import {
 	composeHeaderLines,
 	formatTitleLine,
 	markLines,
-	poweredByLines,
+	sessionLines,
 	shortenPath,
 	sideTextStartRow,
 } from "./logo.ts";
@@ -414,9 +414,11 @@ export default function startupLogo(pi: ExtensionAPI) {
 		// 读不到就省掉标题行里那一截，不能因此把整个 header 弄挂。
 		let model: string | undefined;
 		let level: string | undefined;
+		let sessionId: string | undefined;
 		try {
 			model = ctx.model?.id;
 			level = ctx.thinkingLevel;
+			sessionId = (ctx as unknown as { sessionManager?: { getSessionId?: () => string } }).sessionManager?.getSessionId?.();
 		} catch {
 			// stale ctx：标题退回只显示版本号
 		}
@@ -428,7 +430,7 @@ export default function startupLogo(pi: ExtensionAPI) {
 		const wordmark = formatTitleLine(rowTheme(titleRow), VERSION, model, level);
 		const where = rowTheme(titleRow + 1).fg("muted", shortenPath(ctx.cwd, homeDir()));
 		const hints = buildHints(theme);
-		const onboarding = poweredByLines(theme);
+		const onboarding = sessionLines(theme, sessionId);
 
 		// 提示行 / 说明段也过一遍截断：提示行本体 53 列、说明段 52 列，加上 `MARK_INDENT` 那一格
 		// 后在 53 / 52 列的终端上都会刚好超宽 —— 而 pi-tui 对超宽的行是直接抛错（整个 TUI 挂掉）。

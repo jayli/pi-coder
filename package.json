@@ -1,7 +1,7 @@
 {
   "name": "@bachi/pi-coder",
-  "version": "2.6.7",
-  "description": "A complete Pi coding-agent environment: 43 TUI extensions, 5 themes, a theme-authoring skill and the global config files that make them work together.",
+  "version": "2.6.8",
+  "description": "A complete Pi coding-agent environment: 46 TUI extensions, 5 themes, a theme-authoring skill and the global config files that make them work together.",
   "type": "module",
   "license": "MIT",
   "keywords": [

@@ -34,19 +34,25 @@ test("拦：纯粹的单次 grep", () => {
 test("拦：带 `cd X &&` 导航前缀的单一探查（实测最常见的形态）", () => {
 	assert.equal(gated('cd /Users/x/proj && grep -rn "foo" .'), "grep");
 	assert.equal(gated('cd "/path with space/proj" && grep -n "bar" index.html'), "grep");
-	assert.equal(gated("cd /x && ls -la src/"), "ls");
+	assert.equal(gated("cd /x && ls src/"), "ls");
+	// `ls -la` 带 `-l` 元信息旗标 → 放行（2026-12-18 改，见下）
+	assert.equal(gated("cd /x && ls -la src/"), null);
 });
 
 test("拦：`| head -N` 只是截断习语，不算复合（原生工具有 limit）", () => {
 	assert.equal(gated("grep -rn foo . | head -30"), "grep");
-	assert.equal(gated("ls -la src/ | head -5"), "ls");
+	assert.equal(gated("ls src/ | head -5"), "ls");
 	assert.equal(gated('find . -name "*.ts" | head'), "glob");
 	assert.equal(gated("grep -rn foo . | tail -3"), "grep");
 });
 
 test("拦：列目录与按名找文件", () => {
-	assert.equal(gated("ls -la src/"), "ls");
-	assert.equal(gated("ls -t sessions/"), "ls");
+	assert.equal(gated("ls src/"), "ls");
+	// 元信息旗标（`-l` / `-t` / `-h` / `-S`）放行：原生 ls 给不了大小/时间（2026-12-18）
+	assert.equal(gated("ls -la src/"), null);
+	assert.equal(gated("ls -t sessions/"), null);
+	assert.equal(gated("ls -lh src/"), null);
+	assert.equal(gated("ls -S src/"), null);
 	// `find … -name` 是「按名字找文件」= glob 的本职（2026-10-24 改：原先一律给 find，
 	// 等于把模型从它刚被拦下的那条路上原地挪一步）。
 	assert.equal(gated('find . -name "*.jsonl"'), "glob");
@@ -58,6 +64,16 @@ test("拦：列目录与按名找文件", () => {
 	assert.equal(gated('find /x -iname "*.TS"'), "find");
 	// `fd -e ts` 的 `-e` 在 `find` 的 schema 里表达不了（实测放行），只钉这个事实。
 	assert.equal(gated("fd -e ts"), null);
+});
+
+test("不拦：带 `echo` / `printf` 输出头的复合探查 —— 原生工具给不出分隔标题", () => {
+	// 14 天 61 次被拦（`echo "=== … ===" && sed -n …`）；整条放行。
+	assert.equal(gated("echo '--- kq ---'; head -40 kq.mjs"), null);
+	assert.equal(gated('echo "=== README ===" && sed -n "21,84p" clients/pi/README.md'), null);
+	assert.equal(gated('echo "=== … ===" && grep -rn foo . | head'), null);
+	// 只有 echo/printf 仍不算探查（仍放行，与既有行为一致）
+	assert.equal(gated("echo hi"), null);
+	assert.equal(gated('printf "%s\\n" x'), null);
 });
 
 test("hint：find -name → glob 的 pattern/path 必须真能跑通", () => {
@@ -179,8 +195,8 @@ test("建议的调用形态：参数能对上原生 schema", () => {
 	const g5 = detectBashLookup("head -20 README.md")!;
 	assert.equal(g5.hint?.args?.limit, 20);
 
-	// `ls -t sessions/` → path
-	const g6 = detectBashLookup("cd /x && ls -t sessions/ | head -5")!;
+	// `ls sessions/` → path（`-t` 已放行，见上）
+	const g6 = detectBashLookup("cd /x && ls sessions/ | head -5")!;
 	assert.equal(g6.tool, "ls");
 	assert.equal(g6.hint?.args?.path, "/x/sessions/");
 });
@@ -286,12 +302,19 @@ test("建议的 path 不能带引号 / 通配符 / 未展开变量 —— 原生
 	assert.equal(gated("ls *.md"), null);
 	assert.equal(gated("cd /tmp && cat $D/f.ts"), null);
 	assert.equal(gated("cd /tmp && cat ${D}/f.ts"), null);
-	// `cd` 落点本身不可解时照旧拦（命令确实是一次单探查），但**不得给出相对 path** ——
-	// 那个相对名在当前 cwd 下指向另一个文件，静默指错比报错更坏。
-	const unresolved = detectBashLookup("cd $DIR && cat f.ts")!;
-	assert.equal(unresolved.tool, "read");
-	assert.equal(unresolved.hint?.args?.path, undefined, "未解出的 cd 落点不能当成 path");
-	assert.equal(detectBashLookup("cd /x/*/pkg && cat f.ts")?.hint?.args?.path, undefined);
+	// `cd` 落点本身不可解（`cd $DIR && cat f.ts`）：拼不出可照抄的 args → **放行**（2026-12-18 改：
+	// 旧版仍拦、只是不给 path，拦截语只能让模型「自行对应到 schema」→ 白烧一轮）。
+	assert.equal(detectBashLookup("cd $DIR && cat f.ts"), null);
+	assert.equal(detectBashLookup("cd /x/*/pkg && cat f.ts"), null);
+});
+
+test("放行：hint.args 给不出的拦截（关键参数 undefined ⇒ 无可照抄建议）", () => {
+	// 14 天 859 次拦截里只出现 1 次：`cd "$HOME/…" && head -60 …`（引号内 `$HOME` 既非
+	// 字面量也不是可解的 cd 落点）。这类拦下来只能让模型自己猜参数 → 直接不拦。
+	assert.equal(detectBashLookup('cd "$HOME/.pi/agent" && head -60 x.ts'), null);
+	assert.equal(detectBashLookup("cd $HOME && cat f.ts"), null);
+	// 能拼出完整 args 的照旧拦
+	assert.equal(detectBashLookup("cd /x && cat f.ts")?.hint?.args?.path, "/x/f.ts");
 });
 
 test("拦截语必须交代 .gitignore 例外（否则「换原生」会变成静默漏搜）", () => {

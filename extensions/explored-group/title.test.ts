@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { exploredHeaderSegments, exploredHeaderText, exploredResultsSegment, type GroupCounts } from "./title.ts";
+import { exploredHeaderSegments, exploredHeaderText, exploredResultsSegment, exploredResultsSegmentIfFits, type GroupCounts } from "./title.ts";
 
 const counts = (total: number, ok: number, error: number, running: number): GroupCounts => ({
 	total,
@@ -95,4 +95,19 @@ test("exploredHeaderText 带 resultLines 时拼在 ) 后；缺省保持旧形态
 		"Explored (3 actions • 3 success) ▸ 23 lines",
 	);
 	assert.equal(exploredHeaderText(counts(3, 3, 0, 0)), "Explored (3 actions • 3 success)");
+});
+
+test("尾巴宽度：放得下才返回，放不下返回 null（计数优先于尾巴）", () => {
+	// 崩溃日志里的那一行：`• Explored (2 actions • 1 success • 1 running) ▸ 101 lines` = 58 列
+	// 在 50 列终端上尾巴必须放弃；58 列时刚够。
+	const c = counts(2, 1, 0, 1);
+	const widthOf = (text: string): number => [...text].length; // 纯 ASCII + 单列符号，够用
+	assert.equal(exploredResultsSegmentIfFits(c, undefined, 50, widthOf), null, "没有结果行数就不画尾巴");
+	assert.equal(exploredResultsSegmentIfFits(c, 101, 50, widthOf), null, "58 > 50：尾巴放不下");
+	assert.deepEqual(exploredResultsSegmentIfFits(c, 101, 58, widthOf), { text: " ▸ 101 lines", slot: "muted" });
+	assert.equal(exploredResultsSegmentIfFits(c, 101, 57, widthOf), null, "差一列也不行");
+	// 连计数本体都宽过终端时尾巴同样放弃（整行截断是渲染层的兜底）
+	assert.equal(exploredResultsSegmentIfFits(c, 1, 20, widthOf), null);
+	assert.equal(exploredResultsSegmentIfFits(counts(1, 1, 0, 0), 1, 41, widthOf), null, "42 列刚够，41 不行");
+	assert.deepEqual(exploredResultsSegmentIfFits(counts(1, 1, 0, 0), 1, 42, widthOf), { text: " ▸ 1 line", slot: "muted" });
 });

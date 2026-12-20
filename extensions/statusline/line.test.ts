@@ -662,8 +662,8 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 	const truncatePainted = (text: string, width: number, ellipsis: string) =>
 		measurePainted(text) <= width ? text : truncateByCodePoint(text, width, ellipsis);
 
-	it("shows the published prompt while a task is running and ends it with one ellipsis", () => {
-		const content = `${PROMPT_LABEL} Fix the statusline tests${ELLIPSIS}`;
+	it("shows the published prompt as-is while a task is running, without an extra ellipsis", () => {
+		const content = `${PROMPT_LABEL} Fix the statusline tests`;
 		const lines = composeFooterLines(
 			plain,
 			sourceOf(),
@@ -728,7 +728,7 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 		statuses.set(PROMPT_STATUS_KEY, "Fix the statusline tests");
 		const line = render();
 		assert.equal(measure(line), 120, line);
-		assert.ok(line.endsWith(`${PROMPT_LABEL} Fix the statusline tests${ELLIPSIS}`), line);
+		assert.ok(line.endsWith(`${PROMPT_LABEL} Fix the statusline tests`), line);
 	});
 
 	it("puts working stats on the left and Prompt on the right of the same row", () => {
@@ -748,7 +748,7 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 				measure,
 			).at(-1) ?? "";
 		assert.ok(line.startsWith(`${CONTEXT_TREE_PREFIX}${WORKING_STATS_WITH_TOKEN_ICON}`), line);
-		assert.ok(line.endsWith(`${PROMPT_LABEL} ${prompt}${ELLIPSIS}`), line);
+		assert.ok(line.endsWith(`${PROMPT_LABEL} ${prompt}`), line);
 		assert.equal(measure(line), 120, "Prompt 首次出现时仍靠右，但不再额外保留右侧空白");
 		assert.ok(
 			line.indexOf(PROMPT_LABEL) > measure(CONTEXT_TREE_PREFIX + WORKING_STATS_WITH_TOKEN_ICON),
@@ -769,7 +769,7 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 			paintedLine.startsWith(`${PAINTED_TREE_PREFIX}muted(${WORKING_STATS_WITH_TOKEN_ICON})`),
 			paintedLine,
 		);
-		assert.ok(paintedLine.endsWith(`accent(${PROMPT_LABEL}) dim(${prompt}${ELLIPSIS})`), paintedLine);
+		assert.ok(paintedLine.endsWith(`accent(${PROMPT_LABEL}) dim(${prompt})`), paintedLine);
 	});
 
 	it("shows the timer icon for time-only stats and switches to the token icon when tokens stream", () => {
@@ -817,7 +817,7 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 				sourceOf(),
 				gitOf("main", statuses),
 				state,
-				72,
+				66,
 				truncateByCodePoint,
 				measure,
 			).at(-1) ?? "";
@@ -901,7 +901,7 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 		);
 		const line = lines.at(-1) ?? "";
 		assert.ok(
-			line.endsWith(`accent(${PROMPT_LABEL}) dim(Fix the statusline tests${ELLIPSIS})`),
+			line.endsWith(`accent(${PROMPT_LABEL}) dim(Fix the statusline tests)`),
 			line,
 		);
 	});
@@ -954,7 +954,7 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 		);
 	});
 
-	it("keeps the prompt body under the old half-screen cap and truncates it to one ellipsis", () => {
+	it("keeps the prompt body under the old half-screen cap and truncates it with one ellipsis", () => {
 		const lines = composeFooterLines(
 			plain,
 			sourceOf(),
@@ -977,11 +977,11 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 		assert.ok(measure(body) <= 20, `正文应受半屏上限约束：${line}`);
 	});
 
-	it("always leaves exactly one trailing ellipsis, even when the source already ends with one", () => {
+	it("passes short prompt text through unchanged, including a source trailing ellipsis", () => {
 		for (const [prompt, expected] of [
-			["short", `short${ELLIPSIS}`],
+			["short", "short"],
 			[`short${ELLIPSIS}`, `short${ELLIPSIS}`],
-			[`short${ELLIPSIS}${ELLIPSIS}`, `short${ELLIPSIS}`],
+			[`short${ELLIPSIS}${ELLIPSIS}`, `short${ELLIPSIS}${ELLIPSIS}`],
 		] as const) {
 			const line =
 				composeFooterLines(
@@ -994,7 +994,6 @@ describe("composeFooterLines — Prompt/Tip third line", () => {
 					measure,
 				).at(-1) ?? "";
 			assert.ok(line.endsWith(`${PROMPT_LABEL} ${expected}`), `${JSON.stringify(prompt)} => ${line}`);
-			assert.equal(line.endsWith(`……`), false, line);
 		}
 	});
 

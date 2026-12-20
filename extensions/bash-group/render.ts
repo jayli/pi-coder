@@ -56,7 +56,36 @@ import {
 } from "./group.ts";
 import { commandOf, renderBashBody, truncateToWidth, visibleLength } from "./line.ts";
 import { summarizeBashCommand } from "./summary.ts";
-import { groupHeaderSegments, groupHeaderText, type GroupCounts } from "./title.ts";
+import { groupHeaderSegments, groupHeaderText, type GroupCounts, type HeaderSegment } from "./title.ts";
+
+/** `• Bash` 的可见宽度（圆点 1 + 空格 1 + `Bash` 4）。 */
+const BULLET_TITLE_WIDTH = 6;
+
+/**
+ * 计数分段按可见宽度截断（纯文本上截，之后再上色）。
+ *
+ * 只有 `width` 给了、且计数本体确实宽过终端时才走到：12 条 bash 的
+ * `• Bash (12 tool calls • 11 success 1 failure • 1 running)` 就 57 列 —— pi-tui
+ * 对宽过终端的行直接抛错杀进程（2026-12-20 `Explored` 组头 58 列在 50 列终端实测崩溃），
+ * 摘要那层已经让过位，计数本体也得有兜底。
+ */
+function truncateSegments(segments: HeaderSegment[], budget: number): HeaderSegment[] {
+	const out: HeaderSegment[] = [];
+	let remaining = budget;
+	for (const segment of segments) {
+		if (remaining <= 0) break;
+		const w = visibleLength(segment.text);
+		if (w <= remaining) {
+			out.push(segment);
+			remaining -= w;
+			continue;
+		}
+		const clipped = truncateToWidth(segment.text, remaining);
+		if (clipped !== "") out.push({ text: clipped, slot: segment.slot });
+		break;
+	}
+	return out;
+}
 
 /** 一个什么都不画的组件（被折叠的成员块、以及展开态的组头都用它）。 */
 export const EMPTY_COMPONENT = {
@@ -72,10 +101,16 @@ export function renderHeader(theme: any, counts: GroupCounts, summary?: string, 
 	// 前景复位，颜色不会洇到 `Bash` 上 —— 与 `Explored` / bash 命令行同一手法。
 	const dot = `${theme.getFgAnsi("text")}\u2022\u001b[39m`;
 	const title = theme.fg("toolTitle", theme.bold("Bash"));
-	const rest = groupHeaderSegments(counts)
+	const fullText = `• ${groupHeaderText(counts)}`;
+	const overflow = width !== undefined && visibleLength(fullText) > width;
+	const segments = overflow
+		? truncateSegments(groupHeaderSegments(counts), Math.max(0, width - BULLET_TITLE_WIDTH))
+		: groupHeaderSegments(counts);
+	const rest = segments
 		.map((segment) => theme.fg(segment.slot, segment.text))
 		.join("");
-	return `${dot} ${title}${rest}${renderHeaderSummary(theme, counts, summary, width)}`;
+	// 计数本体都放不下时摘要必然也放不下（renderHeaderSummary 的 budget <= 0），不再调它。
+	return `${dot} ${title}${rest}${overflow ? "" : renderHeaderSummary(theme, counts, summary, width)}`;
 }
 
 /** 摘要右端与终端右缘的最小留白（用户 2026-12-15 定：至少 3 列，不顶格）。 */

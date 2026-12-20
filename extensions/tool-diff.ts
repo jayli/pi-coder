@@ -145,6 +145,13 @@ import {
 // diff 底色自 pi 1.2.0 起改从**皮肤文件的 `vars`** 取（schema strict 化后自定义 colors
 // key 会让整份皮肤作废），见 theme-extra/colors.ts 的文件头。
 import { colorOpsFrom, type ColorOps, themeVarAnsi } from "./theme-extra/colors.ts";
+// `/diff-bar` 的落盘配置（`~/.pi/agent/diff-bar.json`）。同样放在无 index.ts 的伴生目录里。
+import {
+	DIFF_BAR_CONFIG_FILENAME,
+	diffBarConfigPath,
+	loadDiffBarConfig,
+	saveDiffBarConfig,
+} from "./tool-diff/diff-bar.ts";
 
 /**
  * 折叠态最多渲染的 diff 行数，**两个工具分开算**（用户 2026-10-26 定）。
@@ -168,8 +175,8 @@ const CONTEXT_LINES = 2;
 const EXPANDED_MAX_LINES = 150;
 /** 超过这个字符量就不做语法高亮（highlightCode 有成本） */
 const MAX_HIGHLIGHT_CHARS = 32_000;
-/** 一行最多折成几行，超出用 `›` 截断标记 */
-const MAX_WRAP_ROWS = 3;
+/** 一行最多折成几行（首行 + 至多一次续行），还要再折就用 `…` 截断（用户 2026-12-20 定） */
+const MAX_WRAP_ROWS = 2;
 /** 改动占比超过这个值就放弃行内高亮（CC Fallback.tsx 的阈值） */
 const WORD_HIGHLIGHT_CHANGE_RATIO = 0.4;
 /** 行内 LCS 的**字符数**乘积上限，超出就放弃（O(n·m) 成本，500×500 字符 ≈ 1MB DP 表） */
@@ -254,6 +261,12 @@ const INDENT = "";
  */
 const DIFF_INDENT = "  ";
 /**
+ * 行首竖线开关（用户 2026-12-20 定）：`/diff-bar on|off` 控制，默认 `true` = 画竖线。
+ * 关掉后 add / del 行的首格退回空格（宽度逐列不变，只是不画字形）。模块求值先读一次盘，
+ * `session_start` 再读一次（外面手改 `diff-bar.json` 不用重启）。
+ */
+let diffBarVisible = loadDiffBarConfig(diffBarConfigPath()).bar;
+/**
  * hunk / 空档分隔行的字形（用户 2026-10-28 定）：一整行 `┄` 换成**一颗竖着的三点**，
  * 列位与 `+` / `-` 号相同（行号槽之后、符号列之前各借一格，见 `layoutRows`）。
  * 早先是铺满整行的虚线框上下＋满行 `┄` 分隔，观感太重，现在卡片没有任何横线。
@@ -329,8 +342,8 @@ function gutterWidthOf(numWidth: number): number {
  * 两者宽度必须相等，否则 `gutterWidthOf` 按 `DIFF_INDENT.length` 算出来的槽位与实际画出来的行
  * 差几列，整行的底色 / 补白就会短一截（pi 的主屏渲染器会因为行宽不一致把卡片重排）。
  */
-function leadingCell(type: DiffLineType, fg: string): string {
-	return type === "add" || type === "del" ? `${fg}${DIFF_BAR}${FG_RESET}${DIFF_INDENT.slice(1)}` : DIFF_INDENT;
+function leadingCell(type: DiffLineType, fg: string, bar: boolean): string {
+	return bar && (type === "add" || type === "del") ? `${fg}${DIFF_BAR}${FG_RESET}${DIFF_INDENT.slice(1)}` : DIFF_INDENT;
 }
 
 /** 空白行号槽：折行续行用（不显示行号和 +- 号，只保留底色与行首竖线） */
@@ -976,7 +989,13 @@ function prepareRows(
 }
 
 /** 按宽度排版：补底色到满宽、必要时折行 */
-function layoutRows(s: Sgr, rows: readonly PreparedRow[], width: number, gutterWidth: number): string[] {
+function layoutRows(
+	s: Sgr,
+	rows: readonly PreparedRow[],
+	width: number,
+	gutterWidth: number,
+	bar: boolean,
+): string[] {
 	// 槽位 = 缩进(DIFF_INDENT) + 行号(gutterWidth) + 空格(1) + 符号(1) + 空格(1)
 	const prefixWidth = gutterWidthOf(gutterWidth);
 	const contentWidth = Math.max(1, width - prefixWidth);
@@ -1003,7 +1022,7 @@ function layoutRows(s: Sgr, rows: readonly PreparedRow[], width: number, gutterW
 		const numFg = row.type === "ctx" ? s.FG_NUM : signFg;
 		// 行首那一格：add / del 是竖线（颜色 = 该侧行号前景色），ctx 是缩进空格。两者同宽，
 		// 所以行号槽、代码列、折行位置都不动。
-		const lead = leadingCell(row.type, signFg);
+		const lead = leadingCell(row.type, signFg, bar);
 		const gutterText = `${lead}${numFg}${row.numText}${FG_RESET} ${signFg}${row.sign}${FG_RESET} `;
 		// 底色从**整行最左侧**开始下（含 `DIFF_INDENT` 那两列），槽位内部一律只用 FG_RESET
 		// （只重置前景）收尾，所以行号 / 符号的收尾不会把底色清掉 —— 缩进 + 行号槽 + 代码区
@@ -1026,7 +1045,7 @@ function layoutRows(s: Sgr, rows: readonly PreparedRow[], width: number, gutterW
 			const clipped = visibleWidth(rowText) > usable ? truncateToWidth(rowText, usable, "") : rowText;
 			const padWidth = Math.max(0, usable - visibleWidth(clipped));
 			// 标记放在底色内部，让色调铺满整行宽度而不是提前 1 列结束
-			const marker = hasMarker ? `${s.FG_CTX}›${FG_RESET}` : "";
+			const marker = hasMarker ? `${s.FG_CTX}…${FG_RESET}` : "";
 			const bodyText = clipped + " ".repeat(padWidth) + marker;
 			const body = bg === "" ? bodyText : injectBg(bodyText, bg, effectiveRanges, wordBg);
 			// 折行续行不带行号和 +- 号（codex 同款）：槽位整段留空，只靠底色表明归属，
@@ -1043,15 +1062,17 @@ function layoutRows(s: Sgr, rows: readonly PreparedRow[], width: number, gutterW
  * 语法高亮在构造时就算好了（宽度无关），不会每帧重跑。
  */
 class DiffCard {
-	private readonly cache = new Map<number, string[]>();
+	private readonly cache = new Map<string, string[]>();
 
 	constructor(private readonly layout: (width: number) => string[]) {}
 
 	render(width: number): string[] {
-		const hit = this.cache.get(width);
+		// 缓存键带上竖线开关：`/diff-bar off|on` 之后同一张卡重绘也会换上新布局
+		const key = `${width}:${diffBarVisible ? 1 : 0}`;
+		const hit = this.cache.get(key);
 		if (hit !== undefined) return hit;
 		const lines = this.layout(width);
-		this.cache.set(width, lines);
+		this.cache.set(key, lines);
 		return lines;
 	}
 
@@ -1079,7 +1100,7 @@ function buildDiffCard(
 		// `┄` 分隔（hunk / 空档一律是一颗 `⋮`，见 `layoutRows`）；行数统计已经搬到标题行的
 		// `(+N -M)`，不再多一行 `Added N lines, removed M lines` 把同一份改动报两遍。
 		if (rows.length === 0) return [];
-		const out: string[] = layoutRows(s, rows, width, gutterWidth);
+		const out: string[] = layoutRows(s, rows, width, gutterWidth, diffBarVisible);
 		if (hidden > 0) {
 			// 提示行没有底色可以靠 padding 占位，文本长了就会直接超宽，所以按宽度截断
 			out.push(
@@ -1262,6 +1283,39 @@ function resolvePath(cwd: string, path: string): string {
 
 export default function (pi: ExtensionAPI): void {
 	const cwd = process.cwd();
+
+	pi.on("session_start", async () => {
+		diffBarVisible = loadDiffBarConfig(diffBarConfigPath()).bar;
+	});
+
+	pi.registerCommand("diff-bar", {
+		description: "Diff card left bar (▏): on (default) | off",
+		handler: async (args, ctx) => {
+			const arg = args.trim().toLowerCase();
+			if (arg !== "" && arg !== "status" && arg !== "on" && arg !== "off") {
+				ctx.ui.notify(`Usage: /diff-bar on | off (currently: ${diffBarVisible ? "on" : "off"})`, "warning");
+				return;
+			}
+			if (arg === "on" || arg === "off") {
+				diffBarVisible = arg === "on";
+				try {
+					saveDiffBarConfig(diffBarConfigPath(), { bar: diffBarVisible });
+				} catch (err) {
+					ctx.ui.notify(
+						`Could not persist the diff-bar toggle (${
+							err instanceof Error ? err.message : String(err)
+						}); it still applies for this session`,
+						"warning",
+					);
+				}
+			}
+			// notify 会触发一次 requestRender；DiffCard 缓存键带开关，已渲染的卡片跟着重绘
+			ctx.ui.notify(
+				`Diff bar: ${diffBarVisible ? "on" : "off"} (${DIFF_BAR_CONFIG_FILENAME}: ${diffBarConfigPath()})`,
+				"info",
+			);
+		},
+	});
 
 	// --- edit：renderCall 只留一行标题，不显示内置那份 diff 预览 ---
 	const originalEdit = createEditToolDefinition(cwd);

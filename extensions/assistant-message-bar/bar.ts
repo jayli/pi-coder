@@ -41,11 +41,11 @@ export const BULLET_GLYPH = "\u2022";
 /** 正文到左边缘的列数（用户要的两格）。 */
 export const BODY_INDENT = 2;
 
-/** 默认取色槽：皮肤的弱化文字色（与 `user-message-bar` 的 `›` 同槽）。 */
-export const DEFAULT_COLOR_NAME = "muted";
+/** 默认取色槽：皮肤的强调色 `accent`（用户 2026-12-17 定：正文前的 `•` 从灰的 `muted` 换成 accent）。 */
+export const DEFAULT_COLOR_NAME = "accent";
 
-/** 首选槽位取不到时的兜底顺序（皮肤可能不定义 `muted`）。 */
-const FALLBACK_COLOR_NAMES = ["selectedBg", "toolDiffAdded", "text"];
+/** 首选槽位取不到时的兜底顺序（皮肤可能不定义 `accent`）。 */
+const FALLBACK_COLOR_NAMES = ["muted", "selectedBg", "toolDiffAdded", "text"];
 
 const ESC = "\u001b";
 const BEL = "\u0007";
@@ -224,7 +224,7 @@ export interface ThemeColorSource {
  * 取标记字形的 ANSI（不含字形与后面的空格）。皮肤连兜底槽位都没有时返回 `undefined` ——
  * 调用方照样画标记，只是不上色（标记是正文里的普通字符，不上色不影响任何布局）。
  *
- * 槽位既可能是前景槽（`muted`）也可能是背景槽：`Theme.fg()` 只认前景槽、拿背景槽的名字去调会抛
+ * 槽位既可能是前景槽（`accent` / `muted`）也可能是背景槽：`Theme.fg()` 只认前景槽、拿背景槽的名字去调会抛
  * `Unknown theme color`，所以背景槽这里做一次 38/48 的等值转换（两个函数除这一个数字外完全同形）。
  */
 export function resolveBulletAnsi(
@@ -347,7 +347,7 @@ export function installAssistantMessageBar(options: {
 	AssistantMessageComponent: { prototype: Record<string | symbol, unknown> };
 	/** 取当前皮肤的 Theme，渲染时求值 —— `ctx.ui.theme` 是跨 `/theme` 换肤的活 Proxy。 */
 	theme: () => ThemeColorSource | undefined;
-	/** 取色槽位名，默认 `muted`。 */
+	/** 取色槽位名，默认 `accent`。 */
 	colorName?: string;
 	/** 字形，默认 `•`（U+2022），宽度必须是一列。 */
 	glyph?: string;

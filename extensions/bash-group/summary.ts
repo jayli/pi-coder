@@ -14,14 +14,15 @@
  *   - **primary** 段（真的做了事）优先；`cd` / `echo` / `export` / 只读文本处理这类
  *     **aux** 段只在没有 primary 段时才当摘要（`cd X && npm test` → `Run tests`）。
  *   - 多段命令按顺序拼（最多三条），`Stage changes, then commit changes`。
- *   - 写重定向（`cat > f <<EOF` / `echo x >> log`）优先于读动词，报 `Write to f`。
- *   - 未知命令落 `Run <verb> [first arg]`。
+ *   - 写重定向（`cat > f <<EOF` / `echo x >> log`）优先于读动词，报 `Write to file`。
+ *   - 摘要不带被操作的文件名 / 路径（用户 2026-12-20 定）：`Run Node script`、
+ *     `Delete files`、`Change directory`，而不是把 `.../abc.js` 之类的路径塞进来。
+ *   - 未知命令落 `Run <verb>` 兜底。
  *
  * 纯函数、零 pi 依赖，`node --test` 能直跑。
  */
 
 import { segmentVerb, splitShellSegments, stripRedirects } from "../explored-group/classify.ts";
-import { shortenPath } from "../explored-group/phrases.ts";
 
 interface SegmentSummary {
 	phrase: string;
@@ -79,10 +80,6 @@ function flagValue(args: readonly string[], flag: string): string | undefined {
 	if (index < 0) return undefined;
 	const value = args[index + 1];
 	return value ? unquote(value) : undefined;
-}
-
-function showPath(token: string): string {
-	return shortenPath(token, undefined);
 }
 
 function primary(phrase: string): SegmentSummary {
@@ -207,7 +204,7 @@ function summarizeNode(args: readonly string[]): string {
 	const file = firstPositional(args, ["-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type"]);
 	if (!file) return "Run Node";
 	if (file === "-") return "Run Node script from stdin";
-	return `Run Node script ${showPath(file)}`;
+	return "Run Node script";
 }
 
 function summarizePython(args: readonly string[]): string {
@@ -224,7 +221,7 @@ function summarizePython(args: readonly string[]): string {
 	const file = firstPositional(args, ["-W", "-X"]);
 	if (!file) return "Run Python";
 	if (file === "-") return "Run Python script from stdin";
-	return `Run Python script ${showPath(file)}`;
+	return "Run Python script";
 }
 
 function summarizePip(args: readonly string[]): string {
@@ -360,7 +357,7 @@ function unwrapTimeout(args: readonly string[]): SegmentSummary | undefined {
 }
 
 function writePhrase(write: { target: string; append: boolean }): string {
-	return `${write.append ? "Append" : "Write"} to ${showPath(write.target)}`;
+	return `${write.append ? "Append" : "Write"} to file`;
 }
 
 function summarizeSegment(segment: string): SegmentSummary | undefined {
@@ -376,7 +373,7 @@ function summarizeSegment(segment: string): SegmentSummary | undefined {
 	// 其余命令带写重定向（`npm test > log` / `grep x f > out`）：有主谓的并进去，
 	// 没有主谓（或只是辅助段）就报写文件本身。
 	const action = write.append ? "append" : "write";
-	if (summary?.kind === "primary") return primary(`${summary.phrase} and ${action} to ${showPath(write.target)}`);
+	if (summary?.kind === "primary") return primary(`${summary.phrase} and ${action} to file`);
 	return primary(writePhrase(write));
 }
 
@@ -394,9 +391,8 @@ function summarizeVerb(verb: string, args: readonly string[], raw: string): Segm
 		verb === "esac" || verb === "case") return undefined;
 
 	if (verb === "cd" || verb === "pushd" || verb === "popd") {
-		const dir = firstPositional(args);
 		if (verb === "popd") return aux("Return to previous directory");
-		return aux(dir ? `Change directory to ${showPath(dir)}` : "Change directory");
+		return aux("Change directory");
 	}
 	if (verb === "export" || verb === "set" || verb === "unset" || verb === "source" || verb === ".") {
 		return aux("Set environment variables");
@@ -458,36 +454,17 @@ function summarizeVerb(verb: string, args: readonly string[], raw: string): Segm
 	if (verb === "bash" || verb === "sh" || verb === "zsh" || verb === "dash") {
 		if (args.includes("-c")) return primary("Run inline shell command");
 		const file = firstPositional(args);
-		return primary(file ? `Run script ${showPath(file)}` : `Run ${verb}`);
+		return primary(file ? "Run script" : `Run ${verb}`);
 	}
 
 	// ── 文件 / 目录操作 ───────────────────────────────────────────────
-	if (verb === "mkdir") {
-		const dir = firstPositional(args);
-		return primary(dir ? `Create directory ${showPath(dir)}` : "Create directory");
-	}
-	if (verb === "rm") {
-		const targets = positionals(args);
-		if (targets.length === 0) return primary("Delete files");
-		const shown = targets.slice(0, 2).map((target) => showPath(target)).join(", ");
-		return primary(`Delete ${shown}${targets.length > 2 ? " …" : ""}`);
-	}
-	if (verb === "rmdir") {
-		const dir = firstPositional(args);
-		return primary(dir ? `Remove directory ${showPath(dir)}` : "Remove directory");
-	}
+	if (verb === "mkdir") return primary("Create directory");
+	if (verb === "rm") return primary("Delete files");
+	if (verb === "rmdir") return primary("Remove directory");
 	if (verb === "mv" || verb === "cp") {
-		const targets = positionals(args);
-		const action = verb === "mv" ? "Move" : "Copy";
-		if (targets.length >= 2) {
-			return primary(`${action} ${showPath(targets[0]!)} to ${showPath(targets[targets.length - 1]!)}`);
-		}
 		return primary(verb === "mv" ? "Move files" : "Copy files");
 	}
-	if (verb === "touch") {
-		const file = firstPositional(args);
-		return primary(file ? `Create file ${showPath(file)}` : "Create file");
-	}
+	if (verb === "touch") return primary("Create file");
 	if (verb === "ln") {
 		return primary("Create symlink");
 	}
@@ -496,16 +473,10 @@ function summarizeVerb(verb: string, args: readonly string[], raw: string): Segm
 	if (verb === "truncate") return primary("Truncate file");
 	if (verb === "tee") {
 		const append = args.includes("-a") || args.includes("--append");
-		const file = firstPositional(args);
-		if (!file) return primary("Write output");
-		return primary(`${append ? "Append" : "Write"} to ${showPath(file)}`);
+		return primary(append ? "Append to file" : "Write to file");
 	}
 	if (verb === "sed" || verb === "perl") {
-		if (/\s-[a-zA-Z]*i/.test(raw)) {
-			const targets = positionals(args);
-			const file = targets[targets.length - 1];
-			return primary(file ? `Edit ${showPath(file)} in place` : "Edit file in place");
-		}
+		if (/\s-[a-zA-Z]*i/.test(raw)) return primary("Edit file in place");
 		return aux(AUX_PHRASES[verb]!);
 	}
 	if (verb === "awk" || verb === "gawk") return aux(AUX_PHRASES[verb]!);
@@ -535,11 +506,7 @@ function summarizeVerb(verb: string, args: readonly string[], raw: string): Segm
 		return primary(host ? `Connect to ${host}` : "Run ssh");
 	}
 	if (verb === "scp") return primary("Copy files over SSH");
-	if (verb === "rsync") {
-		const targets = positionals(args, ["-e", "--exclude", "--include", "--exclude-from", "--filter"]);
-		const dest = targets[targets.length - 1];
-		return primary(dest ? `Sync files to ${showPath(dest)}` : "Sync files");
-	}
+	if (verb === "rsync") return primary("Sync files");
 	if (verb === "kill" || verb === "pkill" || verb === "killall") {
 		const target = firstPositional(args);
 		return primary(target ? `Stop process ${target}` : "Stop process");
@@ -561,9 +528,7 @@ function summarizeVerb(verb: string, args: readonly string[], raw: string): Segm
 	if (auxPhrase) return aux(auxPhrase);
 
 	// ── 兜底 ──────────────────────────────────────────────────────────
-	const arg = firstPositional(args);
-	const head = showPath(verb) ?? verb;
-	return primary(arg ? `Run ${head} ${showPath(arg)}` : `Run ${head}`);
+	return primary(`Run ${verb}`);
 }
 
 /** 把第二条起的首字母小写（`Commit changes` → `commit changes`），全大写缩写保持原样。 */
@@ -580,11 +545,9 @@ const MAX_PHRASES = 3;
 /** 所有段落都被视为 aux / 跳过时的兜底：从首个有效段取 `Run <verb> [arg]`。 */
 function fallbackSummary(command: string): string | undefined {
 	for (const segment of splitShellSegments(command)) {
-		const { verb, args } = segmentVerb(stripRedirects(segment));
+		const { verb } = segmentVerb(stripRedirects(segment));
 		if (!verb) continue;
-		const arg = firstPositional(args);
-		const head = showPath(verb);
-		return arg ? `Run ${head} ${showPath(arg)}` : `Run ${head}`;
+		return `Run ${verb}`;
 	}
 	return undefined;
 }

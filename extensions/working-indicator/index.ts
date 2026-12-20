@@ -57,7 +57,7 @@
  *
  * 当前回合用户输入仍会压平并（必要时）异步压成一句 Prompt 摘要，但它不再挤在 spinner 行尾：
  * 这里通过 `setStatus("working-prompt", …)` 发布纯文本，由 statusline 固定在第三行显示
- * `Prompt: …`。压平规则见 `flattenPrompt`：
+ * `✦ …`。压平规则见 `flattenPrompt`：
  * 多行折成一句（行间按两侧字符决定补不补空格，CJK 折行处不插空格）、缩进 / 制表符 /
  * 连续空格折叠、ANSI 转义与零宽字符剥掉、Markdown 排版噪声（列表符号 / 引用 / 标题 /
  * 代码围栏标记行）剥掉 —— 截断针对整段而不只是第一行。几个要点：
@@ -87,7 +87,8 @@
  *     想省钱 / 提速可以 `PI_WORKING_SUMMARY_MODEL=provider/modelId` 换成便宜快的模型，
  *     或者 `PI_WORKING_SUMMARY_LLM=off` 整个关掉。
  *   - spinner 行尾只服务于 Think 文本流；数字读数与 Prompt 摘要由 statusline 第三行统一排版，
- *     沿用原来的半屏上限与尾部省略，不再需要把 working message 凑到终端整宽。
+ *     沿用原来的半屏上限，超宽截断时才由截断留下 `…`（放得下不主动补），不再需要把
+ *     working message 凑到终端整宽。
  *   - 模型请求仍用 `availableSummaryTextWidth` 计算目标长度，所以要求模型写的长度与专用行
  *     最终可显示的宽度保持一致。
  *   - 开关：`PI_WORKING_SUMMARY=off` 整段关闭；`PI_WORKING_SUMMARY_LLM=off` 只关掉
@@ -285,6 +286,7 @@ import {
 	pickTurnVerb,
 	turnMarkerTextFromEntry,
 } from "./turn-marker.ts";
+import { formatTerminalTitle } from "./terminal-title.ts";
 
 type ActivityKey = "thinking" | "tools" | "edit" | "write" | "read" | "working";
 
@@ -390,7 +392,7 @@ const SUMMARY_MAX_ATTEMPTS = 2;
  */
 const SUMMARY_MAX_TOKENS = 1024;
 /**
- * 估算 statusline 第三行左侧（读数 + `Prompt:` 标签 + 间距）占多宽的余量，只用于请求模型时
+ * 估算 statusline 第三行左侧（树形前缀 + 读数 + 间距）占多宽的余量，只用于请求模型时
  * 算目标长度。请求发生在 `input` 事件里，那时这一回合还没开始、真实读数不存在，只能按
  * `24m 21s · ↓ 13744 tokens` 这类偏长的值估一个保守值：宽终端上真正起作用的是半屏上限，
  * 这个估计只在窄终端里生效，估小了反而会让摘要被截。
@@ -719,7 +721,48 @@ export default function (pi: ExtensionAPI) {
 	let lastWorkingStats: string | null | undefined;
 
 	/**
-	 * 把当前 Prompt 摘要发布给 statusline。这里只发布原始短文本；`Prompt:` 标签、半屏上限、
+	 * 当前展示用的 Prompt 文本（摘要优先；摘要关闭 / 无提示词时为空串）。
+	 */
+	function activePromptText(): string {
+		if (!SUMMARY_ENABLED) return "";
+		return promptSummaryText ?? promptText ?? "";
+	}
+
+	/** 读会话显示名（stale ctx / 老版本宿主一律当没有）。 */
+	function sessionNameOf(ctx: ExtensionContext): string | undefined {
+		try {
+			return ctx.sessionManager?.getSessionName?.();
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * 把终端标题栏同步成当前状态（用户 2026-12-20 定，只兼容 Rex Terminal / Ghostty 内核）：
+	 * `prompt` 非空 → `π - 目录名 - 完整摘要`（直接跟 statusline 第三行的完整文本，不提前缩略、
+	 * 不主动补 `…`，缩略交给标题栏自己）；空串 → pi 自己的标题
+	 * `π - [sessionName - ]目录名`（任务结束与 pi 退出时恢复）。
+	 *
+	 * 包 try/catch：stale ctx / 老版本宿主没有 `setTitle`，不让主回合挂掉。
+	 */
+	function syncTerminalTitle(ctx: ExtensionContext | null, prompt: string): void {
+		if (ctx === null) return;
+		try {
+			// 只有交互式 TUI 有终端标题栏（print / json / rpc 不写，与 statusline 同一道闸）。
+			if (ctx.mode !== "tui") return;
+			const title = formatTerminalTitle({
+				cwd: ctx.cwd,
+				sessionName: sessionNameOf(ctx),
+				prompt,
+			});
+			ctx.ui.setTitle(title);
+		} catch {
+			// stale ctx / 老版本宿主没有 setTitle：标题栏最多不更新，不影响主回合。
+		}
+	}
+
+	/**
+	 * 把当前 Prompt 摘要发布给 statusline。这里只发布原始短文本；`✦` 标签、半屏上限、
 	 * Tip 占位与最终截断都由 statusline 统一负责，避免两个扩展各自维护一套行宽算法。
 	 */
 	function syncPromptStatus(ctx: ExtensionContext | null, visible = true): void {
@@ -1463,6 +1506,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				promptSummaryText = text;
 				syncPromptStatus(ctxRef);
+				if (turnStartedAt !== null) syncTerminalTitle(ctxRef ?? ctx, activePromptText());
 				refresh();
 			} catch {
 				// 超时 / 中断 / 网络错误 / 模型不可用：延时重试一次；第二次仍失败就一直显示
@@ -1525,6 +1569,8 @@ export default function (pi: ExtensionAPI) {
 		promptSummaryText = null;
 		promptText = SUMMARY_ENABLED ? flattenPrompt(event.text) : null;
 		syncPromptStatus(ctx);
+		// 回合进行中的 steer / followUp：标题跟着新指令走；回合外的 input 等 agent_start 再写。
+		if (turnStartedAt !== null) syncTerminalTitle(ctx, activePromptText());
 		if (SUMMARY_LLM_ENABLED && promptText !== null && promptText !== "") {
 			// 延续短语（`继续` / `ok` / `go ahead` …）单独看没有任务语义：带上上一任务的
 			// 上下文（上一回合的摘要优先，没有则退回分支里上一条 user 消息）让模型融合成
@@ -1550,6 +1596,7 @@ export default function (pi: ExtensionAPI) {
 		lastMessage = null;
 		lastWorkingStats = undefined;
 		syncPromptStatus(ctx);
+		syncTerminalTitle(ctx, activePromptText());
 		// print / json 模式没有 working loader 行，起定时器只是白跑。
 		if (ctx.hasUI) {
 			// 回合开始时装帧表：此刻 spinner 还没渲染（流式开始才出现），相位复位看不见；
@@ -1643,6 +1690,7 @@ export default function (pi: ExtensionAPI) {
 		if (promptSummaryText !== null) lastTurnSummary = promptSummaryText;
 		syncPromptStatus(ctx, false);
 		syncWorkingStats(ctx, null);
+		syncTerminalTitle(ctx, "");
 		stopActivity();
 		clearThinkFlow();
 		turnStartedAt = null;
@@ -1684,9 +1732,16 @@ export default function (pi: ExtensionAPI) {
 		resumeAfterUiPrompt();
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_info_changed", async (_event, ctx) => {
+		// pi 自己改会话名时会先调 updateTerminalTitle 覆盖标题：运行中重新钉回摘要标题，
+		// 空闲时恢复带新 sessionName 的 pi 原标题。
+		syncTerminalTitle(ctx, turnStartedAt !== null ? activePromptText() : "");
+	});
+
+	pi.on("session_shutdown", async (_event, ctx) => {
 		syncPromptStatus(ctxRef, false);
 		syncWorkingStats(ctxRef, null);
+		syncTerminalTitle(ctx, "");
 		stopActivity();
 		clearThinkFlow();
 		turnStartedAt = null;

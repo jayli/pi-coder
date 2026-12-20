@@ -160,7 +160,7 @@ const fakeTheme = {
 
 function createContext(
 	tui: FakeTui,
-	overrides: { model?: { id?: string }; thinkingLevel?: string; theme?: unknown } = {},
+	overrides: { model?: { id?: string }; thinkingLevel?: string; theme?: unknown; sessionId?: string } = {},
 ): { ctx: unknown; setHeaderCalls: number } {
 	const state = { setHeaderCalls: 0 };
 	// `headerTheme` 是 pi 交给 header 工厂的那份（真主题用例必须真的传下去，否则整条渲染路径
@@ -191,6 +191,9 @@ function createContext(
 			// 标题行现取的两截（真实 ctx 上是 live getter，可能抛，见 index.ts 里那个 try/catch）
 			model: overrides.model ?? { id: "deepseek-flash-qd" },
 			thinkingLevel: overrides.thinkingLevel ?? "max",
+			sessionManager: {
+				getSessionId: () => overrides.sessionId ?? "test-session-id",
+			},
 		},
 		setHeaderCalls: state.setHeaderCalls,
 	};
@@ -286,7 +289,7 @@ test("session_start：header 是 logo（每行缩进一格、没有 /logo 提示
 
 		const lines = (tui.headerComponent as { render(w: number): string[] }).render(80);
 		const plain = lines.map(stripAnsi);
-		const firstWordmark = plain.findIndex((line, i) => i >= 4 && line.includes("This pi harness is powered by latest"));
+		const firstWordmark = plain.findIndex((line, i) => i >= 4 && line.includes("Current Session: "));
 		const hintPresent = plain.some((line) => line.includes("commands"));
 		// 印记下面那条空行**保留**（用户 2026-10-05 定）；「提示行 → 说明段」之间那条
 		// 2026-10-05 曾去掉、2026-11-01 用户又要求加回来。提示行的去留仍不作断言
@@ -317,14 +320,14 @@ test("session_start：header 是 logo（每行缩进一格、没有 /logo 提示
 		const hintLine = plain.find((line) => line.includes("commands"));
 		if (hintLine) assert.ok(hintLine.startsWith(" interrupt"), `提示行应该缩进一格：${JSON.stringify(hintLine)}`);
 		assert.ok(
-			plain.some((line) => line.includes("This pi harness is powered by latest @bachi/pi-coder")),
-			"说明行应该是用户 2026-11-01 定的那一整句（普通字符，没有方块字形）",
+			plain.some((line) => line.includes(`Current Session: ${`test-session-id`}`)),
+			"说明行应该是当前 session id",
 		);
 		assert.equal(plain.some((line) => line.includes("/logo")), false, "`/logo toggles this header.` 提示已删掉");
 
 		// 说明段：80 列下就是那一行普通字符的文案（用户 2026-11-01 把三行方块字形换掉了）
 		assert.equal(plain.filter((line) => /[╭╰╯╴╶─]/.test(line)).length, 0, "方块字形一个都不该留");
-		assert.equal(plain.filter((line) => line.includes("@bachi/pi-coder")).length, 1, "整句只出现一次");
+		assert.equal(plain.filter((line) => line.includes("Current Session: ")).length, 1, "整句只出现一次");
 
 		// 已加载资源清单：按 pi 的顺序填，四段连同各自的空行都不该进去（含开头那个额外空行）
 		const { loadedResourcesContainer: loaded } = tui;
@@ -425,7 +428,7 @@ test("窄终端 / 超长模型 id：每一帧都不超过终端宽度（pi-tui �
 		}
 		// 说明段现在只有一行普通字符的文案，窄终端下由 clamp 兜底截断，不再有「整块退回」这回事
 		const narrow = component.render(59).map(stripAnsi);
-		assert.ok(narrow.some((line) => line.includes("@bachi/pi-coder")), "59 列下整句仍应完整（本体 52 列 + 缩进 1 列）");
+		assert.ok(narrow.some((line) => line.includes("Current Session: ")), "59 列下整句仍应完整（本体 20 列 + 缩进 1 列）");
 		// 长模型 id 真的被截（而不是把整行撑爆）：48 列下侧栏只剩 33 列可用
 		const longLine = stripAnsi(component.render(48)[1] ?? "");
 		assert.ok(longLine.endsWith("…"), `长模型 id 应该被截断：${JSON.stringify(longLine)}`);

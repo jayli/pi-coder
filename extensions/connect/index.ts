@@ -1,0 +1,734 @@
+/**
+ * connect — pi-intercom 的最简平替：关联另一个同机 pi 会话，显式发送消息、等回复，
+ * 再让本地会话带着对端返回继续动作。
+ *
+ * 每个加载了本扩展的会话在 `~/.pi/agent/connect/<sessionId>.sock` 监听一个 Unix socket
+ * （`PI_CONNECT_DIR` 可覆盖）。`/connect <sessionID>` 直接连对方 socket，不经过 broker、
+ * 无离线邮箱、无心跳/重连：对方退出（内核关闭 socket）就立刻断开。
+ *
+ * 显式发送（普通输入框文字始终留给本会话，不做任何拦截）：
+ *   - `/send <消息>`：发给当前 /connect 的会话；
+ *   - `@<sessionID> <消息>`：发给指定会话（未连接时按需打开 socket，需目标在线）。
+ *
+ * 协议是 NDJSON（一行一个 JSON 对象），三类消息见 protocol.ts：
+ *   - hello：建连后互发，确认彼此 session id；
+ *   - message：把显式发送的文本发给对端；
+ *   - reply：对端在 agent_settled 时取最后一条有效 assistant 文本回传。
+ *
+ * 连接期间输入框边框改为主题主色（见 colors.ts / border.ts）：发起方从全局登记表
+ * （`<socket dir>/colors.json`）随机选一个未被占用的主色槽位，随 hello 可选 `color` 字段告知
+ * 对端，两端同色；断开即释放恢复。多连接同屏时显示最近建立那条连接的色；颜色池用尽则不换色。
+ *
+ * 本文件的接线全部包在 try/catch 里（stale ctx / 宿主差异），不把异常漏给宿主。
+ */
+
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import {
+	createLineDecoder,
+	encodeWireMessage,
+	isValidSessionId,
+	lastAssistantReply,
+	parseAtTargetInput,
+	parseWireMessage,
+	resolveSocketDir,
+	socketPathFor,
+	type HelloWireMessage,
+	type LineDecoder,
+	type ReplyWireMessage,
+	type WireMessage,
+} from "./protocol.ts";
+import { buildColorPool, releaseColor, reserveColor } from "./colors.ts";
+import { installBorderOverride, type BorderEditorLike, type BorderThemeLike } from "./border.ts";
+
+const CONNECT_CUSTOM_TYPE = "connect";
+const STATUS_KEY = "connect";
+
+type Connection = {
+	socket: net.Socket;
+	decoder: LineDecoder;
+	peerSessionId?: string;
+	initiatedByUs: boolean;
+	/** 建连成功 / 已收到过对端数据之后才算 established；connect 失败本身不弹「已断开」。 */
+	established: boolean;
+	closed: boolean;
+	/** 建立顺序（自增）：多条连接同屏时「最近建立」的那条决定边框色。 */
+	order: number;
+	/** 连接期间占用的主题主色槽位（发起方申请或从对端 hello 采用）；无颜色时 undefined。 */
+	colorSlot?: string;
+};
+
+type PendingOutbound = {
+	connection: Connection;
+	to: string;
+};
+
+type InboundPending = {
+	id: string;
+	connection: Connection;
+	from: string;
+	/** 收到消息时当前分支的条目数：settled 时只在这个边界之后找回复，避免误拿旧回合的 assistant 文本。 */
+	branchLengthAtReceipt: number;
+};
+
+function notify(ctx: ExtensionContext | undefined, message: string, level: "info" | "warning" | "error" = "info"): void {
+	try {
+		ctx?.ui?.notify(message, level);
+	} catch {
+		// stale ctx / 无 UI
+	}
+}
+
+function sendMessageSafe(
+	pi: ExtensionAPI,
+	content: string,
+	details: Record<string, unknown>,
+	ctx: ExtensionContext | undefined,
+): void {
+	let idle = true;
+	try {
+		if (ctx && typeof ctx.isIdle === "function") idle = ctx.isIdle();
+	} catch {
+		idle = true;
+	}
+	try {
+		pi.sendMessage(
+			{ customType: CONNECT_CUSTOM_TYPE, content, display: true, details },
+			{ triggerTurn: true, deliverAs: idle ? undefined : "followUp" },
+		);
+	} catch {
+		// 宿主不支持 / stale：忽略
+	}
+}
+
+/** 取当前皮肤（`ctx.ui.theme` 是活 Proxy，换肤后跟随）；旧 ctx 作废时返回 undefined，永不抛。 */
+function liveTheme(ctx: ExtensionContext | undefined): BorderThemeLike | undefined {
+	try {
+		const theme = (ctx as { ui?: { theme?: unknown } } | undefined)?.ui?.theme;
+		if (theme && typeof theme === "object") return theme as BorderThemeLike;
+	} catch {
+		// stale ctx / 非 TUI 模式
+	}
+	return undefined;
+}
+
+/** 取当前皮肤的角色表（配色池来源），拿不到返回 undefined。 */
+function liveThemeColors(ctx: ExtensionContext | undefined): unknown {
+	try {
+		return (ctx as { ui?: { theme?: { colors?: unknown } } } | undefined)?.ui?.theme?.colors;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 编辑器工厂的幂等标记（同一工厂不重复嵌套包装）。 */
+const EDITOR_WRAPPER = Symbol.for("pi.connect.editorWrapper");
+
+type EditorFactoryLike = (tui: unknown, theme: unknown, keybindings: unknown) => BorderEditorLike | undefined;
+
+type DefaultEditorCtor = new (tui: unknown, theme: unknown, keybindings: unknown) => BorderEditorLike;
+
+/** 动态 import 的默认编辑器构造器（仅在没有任何自定义编辑器工厂时用）。 */
+let defaultEditorCtor: DefaultEditorCtor | null | undefined;
+
+async function loadDefaultEditorCtor(): Promise<DefaultEditorCtor | undefined> {
+	if (defaultEditorCtor !== undefined) return defaultEditorCtor ?? undefined;
+	try {
+		const mod = (await import("@earendil-works/pi-coding-agent")) as { CustomEditor?: DefaultEditorCtor };
+		defaultEditorCtor = typeof mod.CustomEditor === "function" ? mod.CustomEditor : null;
+	} catch {
+		// 直接 node import 的测试环境 / 老版本 pi：拿不到构造器
+		defaultEditorCtor = null;
+	}
+	return defaultEditorCtor ?? undefined;
+}
+export default function connectExtension(pi: ExtensionAPI): void {
+	let generation = 0;
+	let sessionId: string | undefined;
+	let socketDir = "";
+	let listenerPath: string | undefined;
+	let server: net.Server | undefined;
+	let activeConnection: Connection | undefined;
+	let lastCtx: ExtensionContext | undefined;
+	const connections = new Set<Connection>();
+	const pendingOutbound = new Map<string, PendingOutbound>();
+	let inboundPending: InboundPending[] = [];
+	/** 连接建立序号：每条连接自增，用于「最近建立」判定。 */
+	let connectionSeq = 0;
+	/** 当前输入框边框应显示的槽位（最近建立且带颜色的连接）；无连接色时 undefined。 */
+	let currentBorderSlot: string | undefined;
+	let activeTui: { requestRender?: () => void } | undefined;
+
+	const refreshBorder = (): void => {
+		let best: Connection | undefined;
+		for (const connection of connections) {
+			if (connection.closed || !connection.colorSlot) continue;
+			if (!best || connection.order > best.order) best = connection;
+		}
+		currentBorderSlot = best?.colorSlot;
+		try {
+			activeTui?.requestRender?.();
+		} catch {
+			// stale tui
+		}
+	};
+
+	/** 连接断开时释放它占用的配色登记（同一 peer 还有别的存活连接时保留）。 */
+	const releaseConnectionColor = (connection: Connection): void => {
+		const slot = connection.colorSlot;
+		if (!slot) return;
+		connection.colorSlot = undefined;
+		if (!sessionId || !connection.peerSessionId) return;
+		const stillUsedByPeer = [...connections].some(
+			(item) => item !== connection && !item.closed && item.peerSessionId === connection.peerSessionId,
+		);
+		if (stillUsedByPeer) return;
+		try {
+			const dir = socketDir || resolveSocketDir();
+			releaseColor(dir, [sessionId, connection.peerSessionId]);
+		} catch {
+			// 登记表不可写：不影响断开
+		}
+	};
+
+	const updateStatus = (): void => {
+		if (!lastCtx) return;
+		try {
+			if (!lastCtx.hasUI) return;
+			const peer = activeConnection && !activeConnection.closed ? activeConnection.peerSessionId : undefined;
+			if (!peer) {
+				lastCtx.ui.setStatus(STATUS_KEY, undefined);
+				return;
+			}
+			const waiting = [...pendingOutbound.values()].some((item) => item.connection === activeConnection);
+			lastCtx.ui.setStatus(STATUS_KEY, waiting ? `→ ${peer} (waiting)` : `→ ${peer}`);
+		} catch {
+			// stale ctx
+		}
+	};
+
+	/** 发起方为连接申请一个全局未占用的主色槽位（失败/池耗尽时不改色）。 */
+	const reserveConnectionColor = (connection: Connection, peerId: string, ctx?: ExtensionContext): void => {
+		if (connection.colorSlot) return;
+		if (!sessionId) return;
+		try {
+			const dir = socketDir || resolveSocketDir();
+			const pool = buildColorPool(liveThemeColors(ctx ?? lastCtx));
+			if (pool.length === 0) return;
+			const allocation = reserveColor(dir, pool, [sessionId, peerId]);
+			if (!allocation) return;
+			connection.colorSlot = allocation.slot;
+			refreshBorder();
+		} catch {
+			// 配色失败不影响连接
+		}
+	};
+
+	const installEditorWrapper = (ctx: ExtensionContext, ctor?: DefaultEditorCtor): boolean => {
+		try {
+			if (!ctx.hasUI) return false;
+			const ui = ctx.ui as unknown as {
+				getEditorComponent?: () => EditorFactoryLike | undefined;
+				setEditorComponent?: (factory: EditorFactoryLike | undefined) => void;
+			};
+			if (typeof ui.setEditorComponent !== "function") return false;
+			const previous = typeof ui.getEditorComponent === "function" ? ui.getEditorComponent() : undefined;
+			if (previous && (previous as unknown as Record<symbol, unknown>)[EDITOR_WRAPPER]) return false;
+			if (!previous && typeof ctor !== "function") return false;
+			const factory: EditorFactoryLike = (tui, theme, keybindings) => {
+				activeTui = tui as { requestRender?: () => void } | undefined;
+				let editor: BorderEditorLike | undefined;
+				if (previous) editor = previous(tui, theme, keybindings);
+				else if (ctor) editor = new ctor(tui, theme, keybindings);
+				if (!editor) return undefined;
+				installBorderOverride(
+					editor,
+					() => currentBorderSlot,
+					() => liveTheme(lastCtx),
+				);
+				return editor;
+			};
+			(factory as unknown as Record<symbol, unknown>)[EDITOR_WRAPPER] = true;
+			ui.setEditorComponent(factory);
+			refreshBorder();
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	const isEditorWrapped = (ctx: ExtensionContext): boolean => {
+		try {
+			const ui = ctx.ui as unknown as { getEditorComponent?: () => unknown };
+			const previous = typeof ui.getEditorComponent === "function" ? ui.getEditorComponent() : undefined;
+			return Boolean(previous && (previous as Record<symbol, unknown>)[EDITOR_WRAPPER]);
+		} catch {
+			return false;
+		}
+	};
+
+	const clearConnection = (connection: Connection, reason: string): void => {
+		if (connection.closed) return;
+		connection.closed = true;
+		connections.delete(connection);
+		const wasActive = activeConnection === connection;
+		if (wasActive) activeConnection = undefined;
+		// 该连接上还没回的请求：给本会话注入一条错误回复，避免永久等待。
+		const failed = [...pendingOutbound.entries()].filter(([, pending]) => pending.connection === connection);
+		for (const [id, pending] of failed) {
+			pendingOutbound.delete(id);
+			sendMessageSafe(
+				pi,
+				`**Reply from session ${pending.to} failed**: ${reason}`,
+				{ kind: "reply-error", id, from: pending.to },
+				lastCtx,
+			);
+		}
+		// 该连接上没回出去的入站消息：丢弃（对端已断开，无从回传）。
+		inboundPending = inboundPending.filter((item) => item.connection !== connection);
+		releaseConnectionColor(connection);
+		refreshBorder();
+		if (wasActive && connection.established) {
+			const peer = connection.peerSessionId ?? "peer";
+			notify(lastCtx, `与 ${peer} 的连接已断开（${reason}）`, "warning");
+		}
+		updateStatus();
+	};
+
+	const handleLine = (connection: Connection, line: string): void => {
+		const wire: WireMessage | undefined = parseWireMessage(line);
+		if (!wire) return;
+		if (wire.type === "hello") {
+			connection.peerSessionId = wire.sessionId;
+			connection.established = true;
+			if (wire.color && connection.colorSlot === undefined) {
+				// 发起方申请并随 hello 带来的槽位（或双方同时发起时对方先登记的那个）
+				connection.colorSlot = wire.color;
+				refreshBorder();
+			}
+			if (connection.initiatedByUs && activeConnection === connection) updateStatus();
+			return;
+		}
+		if (wire.type === "message") {
+			let branchLengthAtReceipt = 0;
+			try {
+				const branch = lastCtx?.sessionManager?.getBranch?.();
+				if (Array.isArray(branch)) branchLengthAtReceipt = branch.length;
+			} catch {
+				// stale ctx
+			}
+			inboundPending.push({ id: wire.id, connection, from: wire.from, branchLengthAtReceipt });
+			sendMessageSafe(
+				pi,
+				`**From session ${wire.from}**\n\n${wire.text}`,
+				{ kind: "message", id: wire.id, from: wire.from },
+				lastCtx,
+			);
+			return;
+		}
+		if (wire.type === "reply") {
+			const pending = pendingOutbound.get(wire.id);
+			if (!pending) return;
+			pendingOutbound.delete(wire.id);
+			const from = wire.from?.trim() || pending.to;
+			if (wire.error) {
+				sendMessageSafe(
+					pi,
+					`**Reply from session ${from} failed**: ${wire.error}`,
+					{ kind: "reply-error", id: wire.id, from },
+					lastCtx,
+				);
+			} else {
+				sendMessageSafe(
+					pi,
+					`**Reply from session ${from}**\n\n${wire.text ?? ""}`,
+					{ kind: "reply", id: wire.id, from },
+					lastCtx,
+				);
+			}
+			updateStatus();
+		}
+	};
+
+	const attachConnection = (socket: net.Socket, initiatedByUs: boolean): Connection => {
+		const connection: Connection = {
+			socket,
+			decoder: createLineDecoder(
+				(line) => {
+					if (connection.closed) return;
+					handleLine(connection, line);
+				},
+				() => {
+					clearConnection(connection, "对端消息过长");
+					try {
+						socket.destroy();
+					} catch {
+						// ignore
+					}
+				},
+			),
+			initiatedByUs,
+			established: !initiatedByUs,
+			closed: false,
+			order: ++connectionSeq,
+		};
+		connections.add(connection);
+		socket.on("data", (chunk) => {
+			if (connection.closed) return;
+			connection.decoder.push(chunk);
+		});
+		socket.on("error", (error: NodeJS.ErrnoException) => {
+			clearConnection(connection, error?.code ?? error?.message ?? "连接出错");
+		});
+		socket.on("close", () => {
+			clearConnection(connection, "对端已退出");
+		});
+		return connection;
+	};
+
+	const sendHello = (connection: Connection): void => {
+		if (!sessionId) return;
+		const hello: HelloWireMessage = { type: "hello", sessionId };
+		if (connection.colorSlot) hello.color = connection.colorSlot;
+		try {
+			connection.socket.write(encodeWireMessage(hello));
+		} catch {
+			// ignore
+		}
+	};
+
+	const closeActiveConnection = (reason: string): void => {
+		const connection = activeConnection;
+		if (!connection) return;
+		activeConnection = undefined;
+		clearConnection(connection, reason);
+		try {
+			connection.socket.destroy();
+		} catch {
+			// ignore
+		}
+	};
+
+	const shutdownSession = (): void => {
+		generation += 1;
+		for (const connection of [...connections]) {
+			connection.closed = true;
+			releaseConnectionColor(connection);
+			try {
+				connection.socket.destroy();
+			} catch {
+				// ignore
+			}
+		}
+		connections.clear();
+		activeConnection = undefined;
+		pendingOutbound.clear();
+		inboundPending = [];
+		currentBorderSlot = undefined;
+		refreshBorder();
+		if (server) {
+			try {
+				server.close();
+			} catch {
+				// ignore
+			}
+			server = undefined;
+		}
+		if (listenerPath) {
+			try {
+				fs.unlinkSync(listenerPath);
+			} catch {
+				// 已删 / 不存在
+			}
+			listenerPath = undefined;
+		}
+		try {
+			if (lastCtx?.hasUI) lastCtx.ui.setStatus(STATUS_KEY, undefined);
+		} catch {
+			// stale ctx
+		}
+		lastCtx = undefined;
+	};
+
+	const startListener = (ctx: ExtensionContext): void => {
+		const myGeneration = generation;
+		sessionId = ctx.sessionManager.getSessionId();
+		socketDir = resolveSocketDir();
+		if (!isValidSessionId(sessionId)) {
+			notify(ctx, `connect: 当前 session id 不合法（${sessionId}），不监听`, "error");
+			return;
+		}
+		try {
+			fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+			try {
+				fs.chmodSync(socketDir, 0o700);
+			} catch {
+				// 非致命
+			}
+		} catch (error) {
+			notify(ctx, `connect: 无法创建 socket 目录 ${socketDir}：${String(error)}`, "error");
+			return;
+		}
+		const path = socketPathFor(socketDir, sessionId);
+		// macOS 的 sun_path 约 104 字节：超了 listen 会直接报 ENAMETOOLONG，提前给清楚提示。
+		if (Buffer.byteLength(path, "utf8") > 100) {
+			notify(ctx, `connect: socket 路径过长（${path}），无法监听`, "error");
+			return;
+		}
+		try {
+			if (fs.existsSync(path)) {
+				const stat = fs.lstatSync(path);
+				if (stat.isSocket()) {
+					fs.unlinkSync(path);
+				} else {
+					notify(ctx, `connect: ${path} 已存在且不是 socket，跳过监听`, "error");
+					return;
+				}
+			}
+		} catch (error) {
+			notify(ctx, `connect: 清理旧 socket 失败：${String(error)}`, "warning");
+		}
+		const created = net.createServer((socket) => {
+			if (generation !== myGeneration) {
+				try {
+					socket.destroy();
+				} catch {
+					// ignore
+				}
+				return;
+			}
+			const connection = attachConnection(socket, false);
+			sendHello(connection);
+		});
+		created.on("error", (error) => {
+			notify(lastCtx, `connect: 监听 ${path} 失败：${error.message}`, "error");
+		});
+		created.listen(path, () => {
+			if (generation !== myGeneration) {
+				try {
+					created.close();
+				} catch {
+					// ignore
+				}
+				return;
+			}
+			try {
+				fs.chmodSync(path, 0o600);
+			} catch {
+				// 非致命
+			}
+		});
+		server = created;
+		listenerPath = path;
+	};
+
+	const connectToPeer = (targetId: string, ctx: ExtensionCommandContext | ExtensionContext): Promise<Connection | undefined> => {
+		if (!isValidSessionId(targetId)) {
+			notify(ctx, `connect: 不合法的 session id：${targetId}`, "error");
+			return Promise.resolve(undefined);
+		}
+		if (targetId === sessionId) {
+			notify(ctx, "connect: 不能连接到自己", "warning");
+			return Promise.resolve(undefined);
+		}
+		if (activeConnection && !activeConnection.closed) {
+			if (activeConnection.peerSessionId === targetId) {
+				return Promise.resolve(activeConnection);
+			}
+			closeActiveConnection("重新连接");
+		}
+		if (!socketDir) socketDir = resolveSocketDir();
+		const path = socketPathFor(socketDir, targetId);
+		const socket = net.createConnection({ path });
+		const connection = attachConnection(socket, true);
+		connection.peerSessionId = targetId;
+		activeConnection = connection;
+		updateStatus();
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (ok: boolean): void => {
+				if (settled) return;
+				settled = true;
+				resolve(ok && !connection.closed ? connection : undefined);
+			};
+			socket.once("connect", () => {
+				if (connection.closed) return finish(false);
+				connection.peerSessionId = targetId;
+				connection.established = true;
+				reserveConnectionColor(connection, targetId, ctx as ExtensionContext);
+				sendHello(connection);
+				notify(ctx, `connect: 已连接到 ${targetId}`, "info");
+				updateStatus();
+				finish(true);
+			});
+			socket.once("error", (error: NodeJS.ErrnoException) => {
+				const reason =
+					error?.code === "ENOENT" || error?.code === "ECONNREFUSED"
+						? `会话 ${targetId} 不在线（未监听 socket）`
+						: `连接 ${targetId} 失败：${error?.message ?? error}`;
+				if (activeConnection === connection) activeConnection = undefined;
+				notify(ctx, `connect: ${reason}`, "error");
+				clearConnection(connection, reason);
+				finish(false);
+			});
+		});
+	};
+
+	const peerSocketExists = (targetId: string): boolean => {
+		if (!socketDir) socketDir = resolveSocketDir();
+		try {
+			return fs.existsSync(socketPathFor(socketDir, targetId));
+		} catch {
+			return false;
+		}
+	};
+
+	/** 把一条显式发送的消息写到指定连接并登记等待回复；失败时清理并返回 false。 */
+	const sendMessageToConnection = (connection: Connection, text: string, ctx: ExtensionContext | undefined): boolean => {
+		if (connection.closed || connection.socket.destroyed) return false;
+		const id = randomUUID();
+		pendingOutbound.set(id, { connection, to: connection.peerSessionId ?? "peer" });
+		try {
+			connection.socket.write(encodeWireMessage({ type: "message", id, from: sessionId ?? "", text }));
+		} catch {
+			pendingOutbound.delete(id);
+			clearConnection(connection, "发送失败");
+			return false;
+		}
+		if (ctx) lastCtx = ctx;
+		updateStatus();
+		return true;
+	};
+
+	/**
+	 * `@<sessionID>` 直发需要的连接：已连着目标就直接用，否则按需连上
+	 * （目标 socket 不存在则返回 undefined，调用方当作普通输入放行）。
+	 */
+	const connectForAtTarget = async (targetId: string, ctx: ExtensionContext): Promise<Connection | undefined> => {
+		if (!isValidSessionId(targetId) || targetId === sessionId) return undefined;
+		const existing = activeConnection;
+		if (existing && !existing.closed && !existing.socket.destroyed && existing.peerSessionId === targetId) {
+			return existing;
+		}
+		if (!peerSocketExists(targetId)) return undefined;
+		return connectToPeer(targetId, ctx);
+	};
+
+	pi.registerCommand("connect", {
+		description: "连接到另一个 pi 会话（/connect <sessionID>），用 /send <消息> 或 @<sessionID> <消息> 发给它",
+		handler: async (args, ctx) => {
+			const target = args.trim();
+			if (!target) {
+				const peer = activeConnection && !activeConnection.closed ? activeConnection.peerSessionId : undefined;
+				const state = peer ? `已连接到 ${peer}` : "未连接";
+				notify(ctx, `当前会话：${sessionId ?? "(unknown)"} · ${state}`, "info");
+				return;
+			}
+			await connectToPeer(target, ctx);
+		},
+	});
+
+	pi.registerCommand("send", {
+		description: "向已连接的会话发消息并等回复（/send <消息>）",
+		handler: async (args, ctx) => {
+			const text = args.trim();
+			if (!text) {
+				notify(ctx, "用法：/send <消息>（先 /connect <sessionID>）", "warning");
+				return;
+			}
+			const connection = activeConnection;
+			if (!connection || connection.closed || connection.socket.destroyed) {
+				notify(ctx, "connect: 当前未连接（先 /connect <sessionID>）", "warning");
+				return;
+			}
+			if (!sendMessageToConnection(connection, text, ctx)) {
+				notify(ctx, "connect: 发送失败", "error");
+			}
+		},
+	});
+
+	pi.registerCommand("disconnect", {
+		description: "断开与另一个 pi 会话的 connect 连接",
+		handler: async (_args, ctx) => {
+			const targets = [...connections].filter((connection) => !connection.closed);
+			if (targets.length === 0) {
+				notify(ctx, "connect: 当前未连接", "info");
+				return;
+			}
+			const peers = targets.map((connection) => connection.peerSessionId ?? "peer");
+			if (activeConnection && !activeConnection.closed) {
+				closeActiveConnection("主动断开");
+			} else {
+				for (const connection of targets) {
+					clearConnection(connection, "主动断开");
+					try {
+						connection.socket.destroy();
+					} catch {
+						// ignore
+					}
+				}
+			}
+			notify(ctx, `connect: 已断开与 ${peers[0]} 的连接`, "info");
+		},
+	});
+
+	pi.on("session_start", async (_event, ctx) => {
+		shutdownSession();
+		lastCtx = ctx;
+		startListener(ctx);
+		let ctor: DefaultEditorCtor | undefined = defaultEditorCtor ?? undefined;
+		const installed = installEditorWrapper(ctx, ctor);
+		if (!installed && !isEditorWrapped(ctx)) {
+			ctor = await loadDefaultEditorCtor();
+			installEditorWrapper(ctx, ctor);
+		}
+		// 其他扩展（如 prompt-editor）可能在本 handler 之后覆盖工厂：下一个宏任务再包一次
+		const timer = setTimeout(() => {
+			try {
+				installEditorWrapper(ctx, ctor);
+			} catch {
+				// ctx 可能已失效
+			}
+		}, 0);
+		timer.unref?.();
+	});
+
+	pi.on("session_shutdown", () => {
+		shutdownSession();
+	});
+
+	pi.on("input", async (event, ctx) => {
+		if (event.source !== "interactive") return { action: "continue" as const };
+		const parsed = parseAtTargetInput(event.text ?? "");
+		if (!parsed) return { action: "continue" as const };
+		const connection = await connectForAtTarget(parsed.target, ctx);
+		if (!connection) return { action: "continue" as const };
+		if (!sendMessageToConnection(connection, parsed.message, ctx)) return { action: "continue" as const };
+		return { action: "handled" as const };
+	});
+
+	pi.on("agent_settled", async (_event, ctx) => {
+		if (inboundPending.length === 0) return;
+		const entries = (ctx.sessionManager?.getBranch?.() ?? []) as unknown[];
+		const batch = inboundPending;
+		inboundPending = [];
+		for (const item of batch) {
+			if (item.connection.closed || item.connection.socket.destroyed) continue;
+			const payload = lastAssistantReply(entries.slice(item.branchLengthAtReceipt));
+			const wire: ReplyWireMessage = {
+				type: "reply",
+				id: item.id,
+				from: sessionId ?? "",
+				...(payload.text !== undefined ? { text: payload.text } : {}),
+				...(payload.error !== undefined ? { error: payload.error } : {}),
+			};
+			try {
+				item.connection.socket.write(encodeWireMessage(wire));
+			} catch {
+				// 对端已断开：忽略
+			}
+		}
+	});
+}

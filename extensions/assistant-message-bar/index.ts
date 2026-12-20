@@ -22,7 +22,7 @@
  * 或 `Text` 渲染，`bar.ts` 按 `markdownSlots` 的 kind 把行区间划开，thinking 与空行一格不碰。
  *
  * `PI_ASSISTANT_MESSAGE_BAR=off` 关闭；`PI_ASSISTANT_MESSAGE_BAR_COLOR=<皮肤槽位名>` 换标记颜色
- * （默认 `muted`，即皮肤的弱化文字色，与用户消息的 `›` 同槽）。
+ * （默认 `accent`，即皮肤的强调色）。
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";

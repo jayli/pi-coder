@@ -127,7 +127,7 @@ export const LEADING_INDENT = " ";
 export const CONTEXT_TREE_PREFIX = `${LEADING_INDENT}  └ `;
 /** 本扩展自己的 setStatus key（清残留用，渲染时也跳过）。 */
 export const STATUSLINE_KEY = "statusline";
-export const PROMPT_LABEL = "Prompt:";
+export const PROMPT_LABEL = "\u2726";
 export const TIP_LABEL = "Tip:";
 /** working-stats 只有时间时的前缀图标（用户 2026-12-17 定：从 `⏲` U+23F2 换成 `◴` U+25F4）。 */
 export const WORKING_TIME_ICON = "\u25f4";
@@ -205,7 +205,8 @@ export function formatMainLine(
  * 尾巴上（`<状态区> | ⚙ bg_1 running 12s · <命令>`）一直顶到行尾，超宽部分由行尾的 `…` 折叠。
  * dock 仍接在第二行尾。第三行固定以树形前缀 `   └ ` 开头（用户 2026-12-17 定）：任务运行时
  * 左侧显示时长 · token 读数（无括号、muted，如 `◴ 0m 23s` / `ϟ 0m 23s · ↓ 4550 tokens`），
- * 右侧显示 `Prompt: …`（标签 accent、正文 dim；正文末尾恒有一个 `…`）；空闲时显示
+ * 右侧显示 `✦ …`（`✦` 走 accent、正文走 dim；正文放得下时原样显示、不再主动补 `…`，
+ * 超宽截断时才留下一个）；空闲时显示
  * 左对齐的英文 `Tip: …`。Prompt 文本沿用原先 spinner 摘要的半屏上限；文本不变时位置粘住，
  * 左侧读数增长到撞上时才右移、读数缩短不回跳；文本变化（如异步摘要替换较长的原文）后按新
  * 正文宽度重新贴右；所有内容都在本行内从尾部截断。
@@ -254,7 +255,8 @@ export function composeFooterLines(
  *
  * Prompt 仍受半屏上限约束（沿用原 spinner 行尾摘要的长度口径），首次出现时靠右；之后
  * 文本不变时位置粘住：左侧读数增长到撞上时才右移，读数缩短不回跳；文本变化（如异步摘要
- * 替换较长的原文）后按新正文宽度重新贴右。正文末尾恒有一个 `…`，没有语法上的右侧留白。
+ * 替换较长的原文）后按新正文宽度重新贴右。正文放得下时原样显示、不再主动补 `…`，超宽时
+ * 由截断留下一个 `…`；没有语法上的右侧留白。
  * Tip 可用整行余宽并保持左对齐。所有内容都先收进行宽，再由 `composeFooterLines` 的出口
  * 兜底一次，因而永远不会折行。
  */
@@ -301,7 +303,7 @@ function formatContextLine(
 			width,
 			Math.max(existingAnchor ?? preferredStart, leftWidth + 1),
 		);
-		// 至少给 Prompt 留 `Prompt: ` + 末尾那一个 `…`；连这个都放不下时左侧读数优先。
+		// 至少给 Prompt 留 `✦ ` + 一格正文（无 Prompt 时是占位 `…`）；连这个都放不下时左侧读数优先。
 		const minPromptWidth = prefixWidth + 1;
 		if (promptStart + minPromptWidth > width) {
 			return truncate(leftContent, width, ELLIPSIS);
@@ -309,8 +311,8 @@ function formatContextLine(
 		if (prompt !== "" || existingAnchor !== undefined) {
 			state.promptAnchor = { width, column: promptStart, text: prompt };
 		}
-		// 正文继续受原 spinner 摘要的半屏上限约束。它始终以 `…` 收尾：没超宽时主动补一个，
-		// 被截断时由 truncate 留下一个，绝不叠成 `……`。末尾不再补任何右侧空白。
+		// 正文继续受原 spinner 摘要的半屏上限约束。放得下时原样显示、不再主动补 `…`；
+		// 超宽时由 truncate 从尾部截断并留下一个 `…`。末尾不再补任何右侧空白。
 		const bodyBudget = Math.min(bodyMaxWidth, Math.max(0, width - promptStart - prefixWidth));
 		const fitted = formatPromptBody(prompt, bodyBudget, truncate, measure);
 		const content = `${prefix}${dim(theme, fitted)}`;
@@ -326,8 +328,8 @@ function formatContextLine(
 }
 
 /**
- * Prompt 正文的显示值。行尾恒有一个 `…`；放得下时主动补，放不下时让注入的 `truncate`
- * 留下一个。先清掉原文自带的尾部省略号，避免模型摘要以 `…` 结尾时叠出 `……`。
+ * Prompt 正文的显示值。无 Prompt 时用 `…` 作加载占位；有正文且放得下时原样返回，不再
+ * 主动补 `…`（用户 2026-12-20 定）；超宽时才让注入的 `truncate` 截断并留下一个 `…`。
  */
 function formatPromptBody(
 	text: string,
@@ -336,9 +338,9 @@ function formatPromptBody(
 	measure: (text: string) => number,
 ): string {
 	if (maxWidth <= 0) return "";
-	const tailed = `${text.replace(/(?:…)+$/u, "")}${ELLIPSIS}`;
-	if (measure(tailed) <= maxWidth) return tailed;
-	return truncate(tailed, maxWidth, ELLIPSIS);
+	if (text === "") return ELLIPSIS;
+	if (measure(text) <= maxWidth) return text;
+	return truncate(text, maxWidth, ELLIPSIS);
 }
 
 /** footer 发布值来自别的扩展；先折成单行，保证一个换行也不会把固定行数撑大。 */

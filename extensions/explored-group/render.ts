@@ -135,11 +135,11 @@
  * 行数上限不是冗余：2026-10-20 先按「组里几条就画几行」改过一版（commit 40367a2），
  * 用户实际体验后判定更差、当天要求恢复 —— 别再把 `… +N` 当废弃逻辑删掉。
  */
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { phrasePiecesForToolCall } from "./phrases.ts";
 import { countsFor, groupOf, resultLinesFor, type Group, type GroupMember } from "./registry.ts";
-import { joinPieces, shrinkPieces, type PhrasePiece } from "./shrink.ts";
-import { exploredHeaderSegments, exploredResultsSegment } from "./title.ts";
+import { ELLIPSIS, joinPieces, shrinkPieces, type PhrasePiece } from "./shrink.ts";
+import { exploredHeaderSegments, exploredResultsSegmentIfFits } from "./title.ts";
 
 /** 分组最多画几行成员（超出的折成最上面一行 `… +N`，保留最新的 N 行）；展开态不折。 */
 export const GROUP_MAX_ROWS = 5;
@@ -647,13 +647,18 @@ export function createGroupTree(options: {
 			const theme = options.theme;
 			const dot = `${theme.getFgAnsi(groupDotSlot(group))}\u2022\u001b[39m`;
 			const title = theme.fg("toolTitle", theme.bold(TITLE));
-			const segments = exploredHeaderSegments(countsFor(group));
-			const resultLines = resultLinesFor(group);
-			if (resultLines !== undefined) segments.push(exploredResultsSegment(resultLines));
+			const counts = countsFor(group);
+			const segments = exploredHeaderSegments(counts);
+			// 尾巴先看放不放得下：放不下就不画（计数比尾巴重要）。整行仍超宽（极窄终端）
+			// 时下面再截断 —— pi-tui 对宽过终端的行是直接抛错杀进程的（2026-12-20 实测
+			// 50 列终端上 `• Explored (2 actions • 1 success • 1 running) ▸ 101 lines` 58 列崩溃）。
+			const tail = exploredResultsSegmentIfFits(counts, resultLinesFor(group), width, visibleWidth);
+			if (tail) segments.push(tail);
 			const rest = segments
 				.map((segment) => theme.fg(segment.slot, segment.text))
 				.join("");
-			const lines: string[] = [`${dot} ${title}${rest}`];
+			const header = `${dot} ${title}${rest}`;
+			const lines: string[] = [visibleWidth(header) > width ? truncateToWidth(header, width, ELLIPSIS) : header];
 
 			const rowBudget = Math.max(1, width - 4); // 左边距 2 + `└ ` 2
 			const rows = layoutRows(buildEntries(group, options.cwd), rowBudget);

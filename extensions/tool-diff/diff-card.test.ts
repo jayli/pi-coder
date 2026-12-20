@@ -91,6 +91,10 @@ interface ToolDefinitionLike {
 	) => RenderComponent;
 }
 
+interface CommandLike {
+	handler: (args: string, ctx: unknown) => Promise<void>;
+}
+
 interface PiApi {
 	discoverAndLoadExtensions: (
 		configuredPaths: string[],
@@ -98,7 +102,7 @@ interface PiApi {
 		agentDir?: string,
 		eventBus?: unknown,
 	) => Promise<{
-		extensions: Array<{ tools: Map<string, { definition: ToolDefinitionLike }> }>;
+		extensions: Array<{ tools: Map<string, { definition: ToolDefinitionLike }>; commands: Map<string, CommandLike> }>;
 		errors: Array<{ path: string; error: string }>;
 	}>;
 	createEventBus: () => unknown;
@@ -109,7 +113,9 @@ const piEntry = findPiEntry();
 let pi: PiApi | undefined;
 let theme: ThemeLike | undefined;
 let tools: Map<string, { definition: ToolDefinitionLike }> | undefined;
+let commands: Map<string, CommandLike> | undefined;
 let projectDir = "";
+let diffBarConfigFile = "";
 let cleanup: (() => void) | undefined;
 
 if (piEntry) {
@@ -122,12 +128,23 @@ if (piEntry) {
 	projectDir = path.join(root, "project");
 	fs.mkdirSync(agentDir);
 	fs.mkdirSync(projectDir);
-	cleanup = () => fs.rmSync(root, { recursive: true, force: true });
+	diffBarConfigFile = path.join(root, "diff-bar.json");
+	// 隔离 `/diff-bar` 的落盘文件：不能读 / 写用户真实的 `~/.pi/agent/diff-bar.json`
+	// （环境变量必须全程留着 —— 命令处理器是执行时才读路径的）
+	const prevConfig = process.env.PI_DIFF_BAR_CONFIG;
+	process.env.PI_DIFF_BAR_CONFIG = diffBarConfigFile;
+	cleanup = () => {
+		if (prevConfig === undefined) delete process.env.PI_DIFF_BAR_CONFIG;
+		else process.env.PI_DIFF_BAR_CONFIG = prevConfig;
+		fs.rmSync(root, { recursive: true, force: true });
+	};
 
 	const loaded = await pi.discoverAndLoadExtensions([EXTENSION_PATH], projectDir, agentDir, pi.createEventBus());
 	assert.deepEqual(loaded.errors, [], "pi 的扩展加载器不应该报错");
 	tools = loaded.extensions[0]?.tools;
 	assert.ok(tools, "本扩展必须注册工具");
+	commands = loaded.extensions[0]?.commands;
+	assert.ok(commands, "本扩展必须注册 /diff-bar 命令");
 }
 
 test.after(() => cleanup?.());
@@ -226,7 +243,7 @@ test("ctx 行没有竖线（行首仍是缩进空格，代码列与 add / del �
 	assert.equal(plain(addLine).indexOf("+ const value"), ctxColumn - 2, "add 行的符号与 ctx 行正文同一列（符号前还有 `▏ ` 两格）");
 });
 
-test("折行续行也带同一条竖线（续行走的是 blankGutter 分支）", { skip }, () => {
+test("折行续行也带同一条竖线（续行走的是 blankGutter 分支），至多折一次后多余用 `…` 截断", { skip }, () => {
 	assert.ok(theme);
 	const longPatch = [
 		"--- a/x.ts",
@@ -237,13 +254,13 @@ test("折行续行也带同一条竖线（续行走的是 blankGutter 分支）"
 	].join("\n");
 	const lines = renderCard("edit", { patch: longPatch }, 30);
 	const addedRows = lines.filter((line) => line.startsWith(theme.getBgAnsi("toolSuccessBg")));
-	assert.ok(addedRows.length >= 3, `长新增行该折成多行（实得 ${addedRows.length}）`);
+	assert.equal(addedRows.length, 2, `长新增行首行 + 至多一次续行（实得 ${addedRows.length}）`);
 	for (const line of addedRows) {
 		assert.ok(line.includes(barCell(theme, "add")), `折行续行也要有竖线：${JSON.stringify(plain(line))}`);
 	}
-	// 续行不重复行号：竖线后面直接是空白行号槽
-	const continuation = addedRows.slice(2);
-	for (const line of continuation) assert.match(plain(line), /^\u258F\s{3,}a+/, "续行的行号槽留空");
+	// 续行不重复行号：竖线后面直接是空白行号槽；末尾用 `…` 截断（不再折第三次）
+	const continuation = addedRows.slice(1);
+	for (const line of continuation) assert.match(plain(line), /^\u258F\s{3,}a+…$/, "续行的行号槽留空且行尾是 `…`");
 });
 
 /**
@@ -615,4 +632,59 @@ test("标题行尾部有红绿条：绿 = 新增、红 = 删除，固定 12 列"
 	// 没有改动时不该凭空多出一条空条
 	const noop = plain(renderTitle("edit", { args: { path: "src/a.ts", edits: [{ oldText: "a", newText: "a" }] } })[0] ?? "");
 	assert.equal(noop.includes("["), false, `零改动不画条：${JSON.stringify(noop)}`);
+});
+
+/**
+ * `/diff-bar on|off`（用户 2026-12-20 定）：diff 卡片 add / del 行行首竖线 `▏` 的运行期开关。
+ * 关掉后竖线那格退回空格、列位与行宽逐列不变；配置落盘到 `diff-bar.json`（测试里用
+ * `PI_DIFF_BAR_CONFIG` 指到临时目录，不碰 `~/.pi/agent`）。
+ */
+test("/diff-bar on|off：关掉竖线后首格退回空格，宽度不变，且落盘", { skip }, async () => {
+	assert.ok(theme && commands);
+	const command = commands.get("diff-bar");
+	assert.ok(command, "扩展应当注册 /diff-bar");
+
+	const notices: Array<{ message: string; type?: string }> = [];
+	const ctx = { ui: { notify: (message: string, type?: string) => notices.push({ message, type }) } };
+
+	// 默认 on：add / del 行首格是竖线
+	const before = renderCard("edit", { patch: PATCH }, 60);
+	assert.ok(before.some((line) => line.includes(barCell(theme!, "add"))), "默认应画竖线");
+
+	// off：同一条 patch 重画后不再有 `▏`，行宽仍是 60，符号列位置不动
+	await command.handler("off", ctx);
+	assert.ok(notices.at(-1)?.message.includes("Diff bar: off"), `应提示当前为 off：${JSON.stringify(notices)}`);
+	const afterOff = renderCard("edit", { patch: PATCH }, 60);
+	assert.equal(afterOff.some((line) => plain(line).includes(BAR)), false, "off 后不该再出现竖线");
+	for (const line of afterOff) assert.equal(widthOf(line), 60, "关竖线后行宽必须仍精确等于渲染宽度");
+	const addOff = afterOff.find((line) => plain(line).includes("+ const value"))!;
+	const addOn = before.find((line) => plain(line).includes("+ const value"))!;
+	assert.equal(plain(addOff).indexOf("+"), plain(addOn).indexOf("+"), "关竖线后符号列位置不变（首格退回空格）");
+	assert.equal(fs.readFileSync(diffBarConfigFile, "utf8").trim(), JSON.stringify({ bar: false }, null, 2), "off 应落盘 bar:false");
+
+	// 已渲染过的同一张卡片：缓存键带开关，翻开关后重画跟着变
+	const definition = tools!.get("edit")!.definition;
+	const component = definition.renderResult!(
+		{ content: [{ type: "text", text: "ok" }], details: { patch: PATCH } },
+		{ expanded: false, isPartial: false, cwd: projectDir },
+		theme,
+		{ args: { path: "x.ts" }, cwd: projectDir, isError: false, executionStarted: true, invalidate() {}, state: {} },
+	);
+	const cachedFirst = component.render(60);
+	assert.equal(cachedFirst.some((line) => plain(line).includes(BAR)), false, "off 态新卡片不含竖线");
+	await command.handler("on", ctx);
+	const cachedSecond = component.render(60);
+	assert.ok(cachedSecond.some((line) => plain(line).includes(BAR)), "on 后同一张已缓存卡片应重画回竖线");
+
+	// on：恢复竖线 + 落盘 bar:true
+	const afterOn = renderCard("edit", { patch: PATCH }, 60);
+	assert.ok(afterOn.some((line) => line.includes(barCell(theme!, "add"))), "on 后恢复竖线");
+	assert.equal(fs.readFileSync(diffBarConfigFile, "utf8").trim(), JSON.stringify({ bar: true }, null, 2), "on 应落盘 bar:true");
+
+	// 无参数 / status：只报当前状态；非法参数给用法提示（不改状态）
+	await command.handler("", ctx);
+	assert.ok(notices.at(-1)?.message.includes("Diff bar: on"), "无参数应报当前状态");
+	await command.handler("bogus", ctx);
+	assert.equal(notices.at(-1)?.type, "warning", "非法参数应给 warning");
+	assert.ok(notices.at(-1)?.message.includes("Usage: /diff-bar on | off"), "非法参数应给用法");
 });

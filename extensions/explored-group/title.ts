@@ -107,6 +107,28 @@ export function exploredResultsSegment(lines: number): HeaderSegment {
 	return { text: ` ▸ ${value} ${value === 1 ? "line" : "lines"}`, slot: "muted" };
 }
 
+/**
+ * 尾巴放得进整行才要：`▸ N lines` 只在 `• Explored` + 计数 + 尾巴 ≤ `width` 时返回，
+ * 否则 `null`（不画尾巴 —— 计数比尾巴重要，先牺牲它）。
+ *
+ * 宽度量度由调用方注入（渲染侧传 pi-tui 的 `visibleWidth`），这里只量**纯文本**
+ * （圆点 + 标题 + 分段），上色后的 ANSI 不参与。计数本体在极窄终端仍可能放不下 ——
+ * 那一步由渲染层用 `truncateToWidth` 兜底整行（pi-tui 对宽于终端的行直接抛错杀进程）。
+ */
+export function exploredResultsSegmentIfFits(
+	counts: GroupCounts,
+	resultLines: number | undefined,
+	width: number,
+	widthOf: (text: string) => number,
+): HeaderSegment | null {
+	if (resultLines === undefined) return null;
+	const tail = exploredResultsSegment(resultLines);
+	// 与渲染出来的行同形：圆点 + 空格 + 标题 + 计数分段（不含尾巴）
+	const line = `• ${exploredHeaderText(counts)}`;
+	if (widthOf(line) + widthOf(tail.text) > width) return null;
+	return tail;
+}
+
 /** 完整的 `Explored` 组头文字（含标题，不含圆点）；给了 resultLines 就拼上结果行数尾巴。 */
 export function exploredHeaderText(counts: GroupCounts, resultLines?: number): string {
 	const segments = exploredHeaderSegments(counts);

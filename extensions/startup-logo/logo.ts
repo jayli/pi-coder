@@ -52,15 +52,13 @@ export const MARK_GLYPH_WIDTH = MARK_COLS * MARK_CELL.length;
 export const MARK_WIDTH = MARK_INDENT.length + MARK_GLYPH_WIDTH;
 
 /**
- * 说明行的句子：`This pi harness is powered by latest @bachi/pi-coder`
+ * 说明行的句子：`Current Session: <session id>`。
  *
- * 拆成「前缀 + 包名」两截导出，是因为两截的样式不同（见 `poweredByLines`）：前缀走 `dim`，
- * 包名加粗走前景色。`POWERED_BY_SENTENCE` 是它们的纯文本拼接，给测试断言「渲染出来的到底是
- * 哪一句」用，不必各处再抄一遍字符串。
+ * 拆成「前缀 + 会话 id」两截导出，是因为两截的样式不同（见 `sessionLines`）：前缀走 `dim`，
+ * 会话 id 加粗走前景色。`CURRENT_SESSION_PREFIX` 是给测试拼期望用的前缀。
  */
-export const POWERED_BY_PREFIX = "This pi harness is powered by latest ";
-export const POWERED_BY_PACKAGE = "@bachi/pi-coder";
-export const POWERED_BY_SENTENCE = `${POWERED_BY_PREFIX}${POWERED_BY_PACKAGE}`;
+export const CURRENT_SESSION_PREFIX = "Current Session: ";
+export const CURRENT_SESSION_UNKNOWN = "(unknown)";
 
 /** 单格查询（越界当作空格），给单测和调试用。 */
 export function markCellFilled(row: number, col: number): boolean {
@@ -123,7 +121,7 @@ export interface HeaderSections {
 	logo: readonly string[];
 	/** 已着色的快捷键提示行（内置 header 那一行紧凑版）。 */
 	hints?: string;
-	/** 已着色的说明行（见 `poweredByLines`）。 */
+	/** 已着色的说明行（见 `sessionLines`）。 */
 	onboarding?: readonly string[];
 	/**
 	 * 顶部是否补一条空行（默认不补）。
@@ -175,19 +173,15 @@ export interface HeaderTheme {
 }
 
 /**
- * 说明行：`This pi harness is powered by latest @bachi/pi-coder`（用户 2026-11-01 定）。
+ * 说明行：`Current Session: <session id>`（用户 2026-12-20 定，替换原来的 pi-coder 文案）。
  *
- * 只有一行普通字符 —— 之前那三行方块字形（`╭─╮…`）已按用户要求换掉，所以这里不再有
- * 「宽终端画字形 / 窄终端退回整句」两种形态，`width` 入参也随之去掉：超宽由 `index.ts`
- * 的 `clampText` 统一兜底（与提示行同一口径），本函数不需要 `truncateToWidth`
- * （`logo.ts` 也不 import pi-tui，见文件头）。
- *
- * 样式分两截（用户 2026-11-01 定）：句子前缀走 `dim`，包名 `@bachi/pi-coder` **加粗 + 前景色**
- * （`text` 槽，即终端默认前景，不是 `accent`）。加粗包在色段外面，与 `formatTitleLine` 里
- * `bold(fg("accent", "pi"))` 的写法同构。
+ * 只有一行普通字符；样式仍分两截（沿用原说明行的风格）：`Current Session: ` 走 `dim`，
+ * 会话 id 加粗 + 前景色（`text` 槽）。会话 id 拿不到时显示 `Current Session: (unknown)`，
+ * 不让整行消失。
  */
-export function poweredByLines(theme: HeaderTheme): string[] {
-	return [`${theme.fg("dim", POWERED_BY_PREFIX)}${theme.bold(theme.fg("text", POWERED_BY_PACKAGE))}`];
+export function sessionLines(theme: HeaderTheme, sessionId: string | undefined): string[] {
+	const id = typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : CURRENT_SESSION_UNKNOWN;
+	return [`${theme.fg("dim", CURRENT_SESSION_PREFIX)}${theme.bold(theme.fg("text", id))}`];
 }
 
 /**

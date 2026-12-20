@@ -78,7 +78,7 @@ const STARTUP_LOGO_SUPPRESSED_KEY = Symbol.for("litellm-any.pi-startup-logo.boot
  *
  * 只有它为真时才需要自己补那条空行：`startup-logo` 静音内置 header 之后 pi 走 minimal 分支，
  * 连内置 header **下方**那条 `Spacer(1)` 也一起没了（内置分支是 `Spacer(1) + header +
- * Spacer(1)`），于是那句 `This pi harness is powered by latest @bachi/` 字形的最后一行与消息框
+ * Spacer(1)`），于是说明段最后一行文字与消息框
  * 之间一点缝都没有。内置 header 还在时 pi 自己会给那条缝，再补就是两条。
  */
 export function startupLogoOwnsHeader(): boolean {
