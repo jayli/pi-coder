@@ -18,6 +18,10 @@ This is a working setup, not a collection of demos. Every extension is used dail
 
 **Three sessions side by side in Rex**.
 
+## Sessions can talk to each other
+
+Two pi sessions on the same machine can be linked: `/connect <sessionID>` pairs them, `/send <message>` hands a message to the peer, and its answer comes back into your session. Plain input always stays local, and the input box border takes a shared color while a pair is connected.
+
 ## What it looks like
 
 A startup header, a statusline (main row, status row, and a `   └ ` prompt/tip context row), a `›` prompt, and a diff renderer that paints whole lines.
@@ -114,7 +118,7 @@ All five are laid out side by side in the [palette reference](https://raw.githac
 
 ### Commands
 
-`/ask` `/background` `/bash-preview` `/bash-timeout` `/clear` `/exit` `/goal` `/init` `/memory` `/plan` `/plan-status` `/recap` `/rewind` `/sandbox-boundary` `/tasks` `/theme` `/thinkflow` `/voice` `/worktree`
+`/ask` `/background` `/bash-preview` `/bash-timeout` `/clear` `/connect` `/disconnect` `/exit` `/goal` `/init` `/memory` `/plan` `/plan-status` `/recap` `/rewind` `/sandbox-boundary` `/send` `/tasks` `/theme` `/thinkflow` `/voice` `/worktree`
 
 `/mcp` is **not** one of them: MCP is pi's own built-in extension (`builtin:mcp`) since pi 0.99.1, and this package no longer ships an MCP extension of its own — the retired implementation conflicted with the built-in over the `/mcp` registration. See [docs/extensions.md](docs/extensions.md#mcp-servers--pis-built-in-extension-not-this-packages).
 
