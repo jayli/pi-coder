@@ -20,7 +20,7 @@ This is a working setup, not a collection of demos. Every extension is used dail
 
 ## Sessions can talk to each other
 
-Two pi sessions on the same machine can be linked: `/connect <sessionID>` pairs them, `/send <message>` hands a message to the peer, and its answer comes back into your session. Plain input always stays local, and the input box border takes a shared color while a pair is connected.
+Two pi sessions on the same machine can be linked: `/connect <sessionID>` pairs them, `/send <message>` hands a message to the peer, and its answer comes back into your session. Plain input always stays local, and the input box border takes a shared color while a pair is connected. Best used in [Rex](https://www.superlogical.com/rex), where the sessions sit side by side in their own windows.
 
 ## What it looks like
 
