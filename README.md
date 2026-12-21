@@ -16,9 +16,7 @@ This is a working setup, not a collection of demos. Every extension is used dail
 
 ![Three pi-coder sessions side by side in Rex](https://cdn.jsdelivr.net/gh/jayli/pi-coder@main/assets/rex-three-sessions.png)
 
-**Three sessions side by side in Rex** — one mid-turn, one syncing, one settled. The title bar carries the prompt summary, tool calls fold into grouped blocks, and the statusline tracks the turn.
-
-**Watch it work** — [demo-server-https.gif](https://cdn.jsdelivr.net/gh/jayli/pi-coder@main/assets/demo-server-https.gif): a 168 s session at **2× speed** — a GPU-timer ledger report (`docs/2026-12-11-gpu-timer-ledger-measurement-report.md`) being verified against its logs and corrected: a stream of `Run cd ~/jaylli/mc-heavy && node -e` bash checks whose truncated bodies report mismatch counts (§4.1 / §4.2 / §6.2 / §6.4), inline `Edit` diffs patching table rows (including a failed edit that reports `No changes made`), the `Explored` grouping folding read-only lookups (`Read /###`, `Search "^x" in /tmp/droprate.log`) into one block, the thinking line narrating each step (including catching a fabricated p99 column), the closing three core conclusions, and the `✻ Flickering for 12m 31s · done 10:18 AM` turn marker. Along the way the four-item task list sits above the `›` input box and the two-row statusline tracks `Ctx`, `main (+602 -0)` and `◆ 13 checkpoints`. GitHub will not embed it (6.9 MB, over the 5 MiB limit of the image proxy it routes every off-domain image through), so the link opens it in the browser.
+**Three sessions side by side in Rex**.
 
 ## What it looks like
 
