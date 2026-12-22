@@ -3,11 +3,12 @@
  * 再让本地会话带着对端返回继续动作。
  *
  * 每个加载了本扩展的会话在 `~/.pi/agent/connect/<sessionId>.sock` 监听一个 Unix socket
- * （`PI_CONNECT_DIR` 可覆盖）。`/connect <sessionID>` 直接连对方 socket，不经过 broker、
- * 无离线邮箱、无心跳/重连：对方退出（内核关闭 socket）就立刻断开。
+ * （`PI_CONNECT_DIR` 可覆盖）。`/link <sessionID>` 直接连对方 socket，不经过 broker、
+ * 无离线邮箱、无心跳/重连：对方退出（内核关闭 socket）就立刻断开；`/link` 不带参数列出
+ * 当前目录正在运行的其他会话供选择，`/unlink` 断链。
  *
  * 显式发送（普通输入框文字始终留给本会话，不做任何拦截）：
- *   - `/send <消息>`：发给当前 /connect 的会话；
+ *   - `/send <消息>`：发给当前 link 的会话；
  *   - `@<sessionID> <消息>`：发给指定会话（未连接时按需打开 socket，需目标在线）。
  *
  * 协议是 NDJSON（一行一个 JSON 对象），三类消息见 protocol.ts：
@@ -15,9 +16,10 @@
  *   - message：把显式发送的文本发给对端；
  *   - reply：对端在 agent_settled 时取最后一条有效 assistant 文本回传。
  *
- * 连接期间输入框边框改为主题主色（见 colors.ts / border.ts）：发起方从全局登记表
- * （`<socket dir>/colors.json`）随机选一个未被占用的主色槽位，随 hello 可选 `color` 字段告知
- * 对端，两端同色；断开即释放恢复。多连接同屏时显示最近建立那条连接的色；颜色池用尽则不换色。
+ * 连接期间输入框边框改为固定优先级颜色（见 colors.ts / border.ts）：warning → syntaxString
+ * → thinkingHigh → accent，发起方从全局登记表（`<socket dir>/colors.json`）依次取第一个
+ * 未被占用的候选槽位，随 hello 可选 `color` 字段告知对端，两端同色；断开即释放恢复。
+ * 多连接同屏时显示最近建立那条连接的色；候选全被占用时才复用占用最少的颜色。
  *
  * 本文件的接线全部包在 try/catch 里（stale ctx / 宿主差异），不把异常漏给宿主。
  */
@@ -42,6 +44,7 @@ import {
 } from "./protocol.ts";
 import { buildColorPool, releaseColor, reserveColor } from "./colors.ts";
 import { installBorderOverride, type BorderEditorLike, type BorderThemeLike } from "./border.ts";
+import { listOnlineSessions, removeSessionMetadata, sessionMetadataPath, writeSessionMetadata } from "./sessions.ts";
 
 const CONNECT_CUSTOM_TYPE = "connect";
 const STATUS_KEY = "connect";
@@ -149,6 +152,9 @@ export default function connectExtension(pi: ExtensionAPI): void {
 	let sessionId: string | undefined;
 	let socketDir = "";
 	let listenerPath: string | undefined;
+	let metadataPath: string | undefined;
+	/** 本次监听的会话元数据起点（session_info_changed 重写时沿用，不重置排序）。 */
+	let sessionStartedAt: number | undefined;
 	let server: net.Server | undefined;
 	let activeConnection: Connection | undefined;
 	let lastCtx: ExtensionContext | undefined;
@@ -444,6 +450,10 @@ export default function connectExtension(pi: ExtensionAPI): void {
 			}
 			listenerPath = undefined;
 		}
+		if (metadataPath) {
+			if (sessionId) removeSessionMetadata(socketDir || resolveSocketDir(), sessionId);
+			metadataPath = undefined;
+		}
 		try {
 			if (lastCtx?.hasUI) lastCtx.ui.setStatus(STATUS_KEY, undefined);
 		} catch {
@@ -505,6 +515,23 @@ export default function connectExtension(pi: ExtensionAPI): void {
 		created.on("error", (error) => {
 			notify(lastCtx, `connect: 监听 ${path} 失败：${error.message}`, "error");
 		});
+		const writeMetadata = (): void => {
+			if (!sessionId) return;
+			try {
+				const startedAt = sessionStartedAt ?? Date.now();
+				sessionStartedAt = startedAt;
+				writeSessionMetadata(socketDir, {
+					sessionId,
+					cwd: currentCwd(ctx),
+					pid: process.pid,
+					name: currentSessionName(ctx),
+					startedAt,
+				});
+				metadataPath = sessionMetadataPath(socketDir, sessionId);
+			} catch {
+				// metadata 写失败不影响监听
+			}
+		};
 		created.listen(path, () => {
 			if (generation !== myGeneration) {
 				try {
@@ -519,18 +546,54 @@ export default function connectExtension(pi: ExtensionAPI): void {
 			} catch {
 				// 非致命
 			}
+			writeMetadata();
 		});
 		server = created;
 		listenerPath = path;
 	};
 
+	const currentCwd = (ctx: ExtensionContext | undefined): string => {
+		try {
+			return ctx?.cwd ?? ctx?.sessionManager?.getCwd?.() ?? "";
+		} catch {
+			return "";
+		}
+	};
+
+	const currentSessionName = (ctx: ExtensionContext | undefined): string | undefined => {
+		try {
+			const name = ctx?.sessionManager?.getSessionName?.();
+			return typeof name === "string" && name.trim() !== "" ? name.trim() : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+
+	const relinkMetadata = (ctx: ExtensionContext): void => {
+		if (!sessionId || !socketDir || !listenerPath) return;
+		try {
+			const startedAt = sessionStartedAt ?? Date.now();
+			sessionStartedAt = startedAt;
+			writeSessionMetadata(socketDir, {
+				sessionId,
+				cwd: currentCwd(ctx),
+				pid: process.pid,
+				name: currentSessionName(ctx),
+				startedAt,
+			});
+			metadataPath = sessionMetadataPath(socketDir, sessionId);
+		} catch {
+			// metadata 写失败不影响连接
+		}
+	};
+
 	const connectToPeer = (targetId: string, ctx: ExtensionCommandContext | ExtensionContext): Promise<Connection | undefined> => {
 		if (!isValidSessionId(targetId)) {
-			notify(ctx, `connect: 不合法的 session id：${targetId}`, "error");
+			notify(ctx, `link: 不合法的 session id：${targetId}`, "error");
 			return Promise.resolve(undefined);
 		}
 		if (targetId === sessionId) {
-			notify(ctx, "connect: 不能连接到自己", "warning");
+			notify(ctx, "link: 不能连接到自己", "warning");
 			return Promise.resolve(undefined);
 		}
 		if (activeConnection && !activeConnection.closed) {
@@ -559,7 +622,7 @@ export default function connectExtension(pi: ExtensionAPI): void {
 				connection.established = true;
 				reserveConnectionColor(connection, targetId, ctx as ExtensionContext);
 				sendHello(connection);
-				notify(ctx, `connect: 已连接到 ${targetId}`, "info");
+				notify(ctx, `link: 已连接到 ${targetId}`, "info");
 				updateStatus();
 				finish(true);
 			});
@@ -569,7 +632,7 @@ export default function connectExtension(pi: ExtensionAPI): void {
 						? `会话 ${targetId} 不在线（未监听 socket）`
 						: `连接 ${targetId} 失败：${error?.message ?? error}`;
 				if (activeConnection === connection) activeConnection = undefined;
-				notify(ctx, `connect: ${reason}`, "error");
+				notify(ctx, `link: ${reason}`, "error");
 				clearConnection(connection, reason);
 				finish(false);
 			});
@@ -616,45 +679,60 @@ export default function connectExtension(pi: ExtensionAPI): void {
 		return connectToPeer(targetId, ctx);
 	};
 
-	pi.registerCommand("connect", {
-		description: "连接到另一个 pi 会话（/connect <sessionID>），用 /send <消息> 或 @<sessionID> <消息> 发给它",
+	pi.registerCommand("link", {
+		description: "链接到另一个 pi 会话（/link <sessionID>；不带参数时列出当前目录正在运行的会话），用 /send <消息> 或 @<sessionID> <消息> 发给它，/unlink 断链",
 		handler: async (args, ctx) => {
-			const target = args.trim();
+			let target = args.trim();
 			if (!target) {
-				const peer = activeConnection && !activeConnection.closed ? activeConnection.peerSessionId : undefined;
-				const state = peer ? `已连接到 ${peer}` : "未连接";
-				notify(ctx, `当前会话：${sessionId ?? "(unknown)"} · ${state}`, "info");
-				return;
+				const dir = socketDir || resolveSocketDir();
+				const sessions = await listOnlineSessions(dir, currentCwd(ctx), sessionId);
+				if (sessions.length === 0) {
+					const peer = activeConnection && !activeConnection.closed ? activeConnection.peerSessionId : undefined;
+					const state = peer ? `已连接到 ${peer}` : "未连接";
+					notify(ctx, `当前目录没有其他正在运行的会话（当前会话：${sessionId ?? "(unknown)"} · ${state}）`, "info");
+					return;
+				}
+				const ui = ctx.ui as unknown as { select?: (title: string, options: string[]) => Promise<string | undefined> };
+				if (!ui || typeof ui.select !== "function") {
+					notify(ctx, `可链接的会话：${sessions.map((item) => item.sessionId).join(", ")}`, "info");
+					return;
+				}
+				const labels = sessions.map((item) => (item.name ? `${item.sessionId} — ${item.name}` : item.sessionId));
+				const chosen = await ui.select("Link to session (current directory)", labels);
+				if (!chosen) return;
+				const index = labels.indexOf(chosen);
+				if (index < 0) return;
+				target = sessions[index]!.sessionId;
 			}
 			await connectToPeer(target, ctx);
 		},
 	});
 
 	pi.registerCommand("send", {
-		description: "向已连接的会话发消息并等回复（/send <消息>）",
+		description: "向已链接的会话发消息并等回复（/send <消息>）",
 		handler: async (args, ctx) => {
 			const text = args.trim();
 			if (!text) {
-				notify(ctx, "用法：/send <消息>（先 /connect <sessionID>）", "warning");
+				notify(ctx, "用法：/send <消息>（先 /link <sessionID>）", "warning");
 				return;
 			}
 			const connection = activeConnection;
 			if (!connection || connection.closed || connection.socket.destroyed) {
-				notify(ctx, "connect: 当前未连接（先 /connect <sessionID>）", "warning");
+				notify(ctx, "link: 当前未连接（先 /link <sessionID>）", "warning");
 				return;
 			}
 			if (!sendMessageToConnection(connection, text, ctx)) {
-				notify(ctx, "connect: 发送失败", "error");
+				notify(ctx, "link: 发送失败", "error");
 			}
 		},
 	});
 
-	pi.registerCommand("disconnect", {
-		description: "断开与另一个 pi 会话的 connect 连接",
+	pi.registerCommand("unlink", {
+		description: "断开与另一个 pi 会话的 link 连接",
 		handler: async (_args, ctx) => {
 			const targets = [...connections].filter((connection) => !connection.closed);
 			if (targets.length === 0) {
-				notify(ctx, "connect: 当前未连接", "info");
+				notify(ctx, "link: 当前未连接", "info");
 				return;
 			}
 			const peers = targets.map((connection) => connection.peerSessionId ?? "peer");
@@ -670,13 +748,14 @@ export default function connectExtension(pi: ExtensionAPI): void {
 					}
 				}
 			}
-			notify(ctx, `connect: 已断开与 ${peers[0]} 的连接`, "info");
+			notify(ctx, `link: 已断开与 ${peers[0]} 的连接`, "info");
 		},
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		shutdownSession();
 		lastCtx = ctx;
+		sessionStartedAt = undefined;
 		startListener(ctx);
 		let ctor: DefaultEditorCtor | undefined = defaultEditorCtor ?? undefined;
 		const installed = installEditorWrapper(ctx, ctor);
@@ -697,6 +776,10 @@ export default function connectExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		shutdownSession();
+	});
+
+	pi.on("session_info_changed", (_event, ctx) => {
+		relinkMetadata(ctx);
 	});
 
 	pi.on("input", async (event, ctx) => {

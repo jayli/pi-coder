@@ -29,8 +29,8 @@
  * ## 只动正文块
  *
  * thinking 行（pi 用另一个 `Markdown` 或 `Text` 渲染，仍在 1 格内边距上）与 pi 自己插的空行
- * 一格不碰。调用方按 `contentContainer.childLines.parts` 把每个正文块的**行区间**划好再传进来
- * （`textBlockRanges`）。
+ * 一格不碰。调用方按 `contentContainer.childLines` 把每个正文块的**行区间**划好再传进来
+ * （`textBlockRanges`，两种布局都认：pi-tui ≤1.10 的 `parts`、≥1.11 的 `entries`）。
  *
  * 本模块不 import pi / pi-tui：行数组与取色源都由调用方注入，`node --test` 能直跑。
  */
@@ -286,7 +286,21 @@ interface MarkdownSlotLike {
 
 interface ContentContainerLike {
 	children?: unknown[];
-	childLines?: { width: number; children: unknown[]; parts: string[][] };
+	childLines?: ChildLinesLike;
+}
+
+/**
+ * `Container.childLines` 的两种形状：
+ *   - pi-tui ≤1.10：普通对象 `{width, children, parts, lines}`，`parts[i]` 就是第 i 个孩子的行；
+ *   - pi-tui ≥1.11：`ChildLines` 类 `{width, children, entries, height, joined}`，`entries[i]` 是
+ *     `{kind:"lines", lines}` 或 `{kind:"nested", childLines}`（纯 Container 子组件不再拍平）。
+ */
+interface ChildLinesLike {
+	width: number;
+	children: unknown[];
+	parts?: string[][];
+	entries?: Array<{ kind?: string; lines?: string[]; childLines?: ChildLinesLike }>;
+	height?: number;
 }
 
 export interface AssistantLike {
@@ -294,12 +308,32 @@ export interface AssistantLike {
 	contentContainer?: ContentContainerLike;
 }
 
+/** 一个子布局占几行：`entries` 形态按项算（nested 递归），`parts` 形态直接数长度。 */
+function layoutHeight(layout: ChildLinesLike): number {
+	if (Array.isArray(layout.entries)) {
+		let total = 0;
+		for (const entry of layout.entries) total += entryHeight(entry);
+		return total;
+	}
+	if (typeof layout.height === "number") return layout.height;
+	return layout.parts?.reduce((sum, part) => sum + (part?.length ?? 0), 0) ?? 0;
+}
+
+/** 单项高度：`lines` 数行数，`nested` 递归子布局。认不出的项算 0 行（不抛）。 */
+function entryHeight(entry: { kind?: string; lines?: string[]; childLines?: ChildLinesLike } | undefined): number {
+	if (!entry) return 0;
+	if (entry.kind === "nested") return entry.childLines ? layoutHeight(entry.childLines) : 0;
+	return entry.lines?.length ?? 0;
+}
+
 /**
  * 正文块在整条消息行数组里占的区间（`[start, end)`）。
  *
- * 按渲染后的子布局算：`contentContainer.childLines.parts[i]` 就是第 i 个孩子的行，累加即得偏移。
+ * 按渲染后的子布局算：第 i 个孩子占的行数累加即得偏移。两种布局都认 —— pi-tui ≤1.10 的
+ * `parts[i].length`，≥1.11 的 `entries[i]`（`lines` 数行数、`nested` 递归子布局高度）。
  * 判据只用公开的 `markdownSlots`（`kind === "text"` 的那些 `Markdown` 实例）与 `children` 的
  * 身份比较，不读任何私有字段名 —— pi 改了内部结构时退化成「找不到区间」，即不画标记，不抛。
+ * 正文块自己是纯 Container（`nested`）时，只要它的子布局里含那个 `Markdown` 就同样划出区间。
  */
 export function textBlockRanges(component: AssistantLike): Array<[number, number]> {
 	const texts = new Set<unknown>();
@@ -312,11 +346,25 @@ export function textBlockRanges(component: AssistantLike): Array<[number, number
 	const ranges: Array<[number, number]> = [];
 	let offset = 0;
 	for (const [index, child] of layout.children.entries()) {
-		const count = layout.parts[index]?.length ?? 0;
-		if (texts.has(child)) ranges.push([offset, offset + count]);
+		const entry = layout.entries?.[index];
+		const count = layout.entries ? entryHeight(entry) : (layout.parts?.[index]?.length ?? 0);
+		if (texts.has(child) || (entry?.kind === "nested" && layoutHasText(entry.childLines, texts))) {
+			ranges.push([offset, offset + count]);
+		}
 		offset += count;
 	}
 	return ranges;
+}
+
+/** 子布局里（含更深的嵌套）是否含某个正文 `Markdown`。 */
+function layoutHasText(layout: ChildLinesLike | undefined, texts: Set<unknown>): boolean {
+	if (!layout) return false;
+	for (const [index, child] of layout.children.entries()) {
+		if (texts.has(child)) return true;
+		const entry = layout.entries?.[index];
+		if (entry?.kind === "nested" && layoutHasText(entry.childLines, texts)) return true;
+	}
+	return false;
 }
 
 /**

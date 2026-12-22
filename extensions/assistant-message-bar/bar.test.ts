@@ -166,10 +166,95 @@ test("textBlockRanges：按 contentContainer 的子布局算行区间，只挑 k
 	assert.deepEqual(textBlockRanges(component), [[3, 6]]);
 });
 
+/**
+ * pi-tui 1.11.0 起 `Container.childLines` 从 `{width, children, parts, lines}` 换成 `ChildLines`
+ * 类（`{width, children, entries, height, joined}`）：`parts[i]` 变成 `entries[i]`，且每项是
+ * `{kind:"lines", lines}` 或 `{kind:"nested", childLines}`（纯 Container 子组件不再拍平）。
+ * 只认 `parts` 的旧实现读 `layout.parts[index]` 直接 TypeError ⇒ 整条消息一个标记都不画
+ * （2026-12-22 实测：同一份扩展在 1.10.0 有 `•`、1.11.0 没有）。
+ */
+test("textBlockRanges：pi-tui 1.11.0 的 entries 布局（kind=lines）与 parts 等价", () => {
+	const thinkingMarkdown = { name: "thinking" };
+	const textMarkdown = { name: "text" };
+	const children = [{ name: "spacer" }, thinkingMarkdown, { name: "spacer" }, textMarkdown];
+	const component = {
+		markdownSlots: [
+			{ kind: "thinking", markdown: thinkingMarkdown },
+			{ kind: "text", markdown: textMarkdown },
+		],
+		contentContainer: {
+			children,
+			childLines: {
+				width: 40,
+				children,
+				entries: [
+					{ kind: "lines", lines: [""] },
+					{ kind: "lines", lines: [" think"] },
+					{ kind: "lines", lines: [""] },
+					{ kind: "lines", lines: [" a", "", " b"] },
+				],
+			},
+		},
+	};
+	assert.deepEqual(textBlockRanges(component), [[3, 6]]);
+});
+
+/** 嵌套项按它自己的高度计入偏移，否则它后面的正文块区间会整体错位。 */
+test("textBlockRanges：entries 里的 nested 项按子布局高度累计偏移", () => {
+	const textMarkdown = { name: "text" };
+	const nestedChildLines = {
+		width: 40,
+		children: [{ name: "inner" }],
+		entries: [{ kind: "lines", lines: [" x", " y"] }],
+		height: 2,
+	};
+	const children = [{ name: "container" }, textMarkdown];
+	const component = {
+		markdownSlots: [{ kind: "text", markdown: textMarkdown }],
+		contentContainer: {
+			children,
+			childLines: {
+				width: 40,
+				children,
+				entries: [
+					{ kind: "nested", childLines: nestedChildLines },
+					{ kind: "lines", lines: [" a", " b"] },
+				],
+			},
+		},
+	};
+	assert.deepEqual(textBlockRanges(component), [[2, 4]]);
+});
+
+/** 正文块自己就是纯 Container（nested）时也要认出来：区间按子布局高度算。 */
+test("textBlockRanges：正文块本身是 nested 项时也划出区间", () => {
+	const textMarkdown = { name: "text" };
+	const nestedChildLines = {
+		width: 40,
+		children: [textMarkdown],
+		entries: [{ kind: "lines", lines: [" a", "", " b"] }],
+		height: 3,
+	};
+	const children = [{ name: "spacer" }, { name: "container" }];
+	const component = {
+		markdownSlots: [{ kind: "text", markdown: textMarkdown }],
+		contentContainer: {
+			children,
+			childLines: {
+				width: 40,
+				children,
+				entries: [{ kind: "lines", lines: [""] }, { kind: "nested", childLines: nestedChildLines }],
+			},
+		},
+	};
+	assert.deepEqual(textBlockRanges(component), [[1, 4]]);
+});
+
 test("textBlockRanges：形状不认识时退化成空（不抛）", () => {
 	assert.deepEqual(textBlockRanges({}), []);
 	assert.deepEqual(textBlockRanges({ markdownSlots: [{ kind: "text", markdown: {} }] }), []);
 	assert.deepEqual(textBlockRanges({ contentContainer: { childLines: { width: 1, children: [], parts: [] } } }), []);
+	assert.deepEqual(textBlockRanges({ contentContainer: { childLines: { width: 1, children: [], entries: [] } } }), []);
 });
 
 test("decorateMessageLines：多个正文块各标一个，thinking 区间一格不碰", () => {

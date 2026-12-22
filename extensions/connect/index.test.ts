@@ -8,6 +8,7 @@
  */
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,6 +73,7 @@ interface FakeCtx {
 	editor: FakeEditor | undefined;
 	/** `tui.requestRender` 被调次数。 */
 	getRenders: () => number;
+	setSelect: (result: string | undefined, onCall?: (title: string, options: string[]) => void) => void;
 }
 
 /** 造一份假皮肤：`fg` 输出 `<slot:text>`，`colors` 是角色表（值用字符串即可被 colorKey 识别）。 */
@@ -89,7 +91,13 @@ function makeEditorFactory(): (tui: unknown, theme: unknown, kb: unknown) => Fak
 
 function createFakeCtx(
 	sessionId: string,
-	options: { idle?: boolean; branch?: unknown[]; theme?: FakeTheme; editorFactory?: (tui: unknown, theme: unknown, kb: unknown) => FakeEditor } = {},
+	options: {
+		idle?: boolean;
+		branch?: unknown[];
+		theme?: FakeTheme;
+		editorFactory?: (tui: unknown, theme: unknown, kb: unknown) => FakeEditor;
+		cwd?: string;
+	} = {},
 ): FakeCtx {
 	const notifies: Array<{ message: string; level?: string }> = [];
 	const statuses = new Map<string, string | undefined>();
@@ -97,11 +105,17 @@ function createFakeCtx(
 	let editorFactory: ((tui: unknown, theme: unknown, kb: unknown) => FakeEditor) | undefined = options.editorFactory ?? makeEditorFactory();
 	let editor: FakeEditor | undefined;
 	let renders = 0;
+	let selectResult: string | undefined;
+	let selectHandler: ((title: string, options: string[]) => void) | undefined;
 	const uiState = {
 		get theme() {
 			if (options.theme) return options.theme;
 			// 没给 theme 的既有用例：返回 undefined（connect 不分配颜色）
 			return undefined;
+		},
+		async select(title: string, options: string[]) {
+			selectHandler?.(title, options);
+			return selectResult;
 		},
 		notify(message: string, level?: string) {
 			notifies.push({ message, level });
@@ -127,11 +141,14 @@ function createFakeCtx(
 	const ctx = {
 		mode: "tui",
 		hasUI: true,
-		cwd: "/tmp/connect-test",
+		cwd: options.cwd ?? "/tmp/connect-test",
 		isIdle: () => options.idle ?? true,
 		ui: uiState,
 		sessionManager: {
 			getSessionId: () => sessionId,
+			getCwd: () => options.cwd ?? "/tmp/connect-test",
+			getSessionDir: () => undefined,
+			getSessionName: () => undefined,
 			getBranch: () => options.branch ?? [],
 		},
 	};
@@ -144,6 +161,10 @@ function createFakeCtx(
 			return editor;
 		},
 		getRenders: () => renders,
+		setSelect(result, onCall) {
+			selectResult = result;
+			selectHandler = onCall;
+		},
 	};
 }
 
@@ -191,6 +212,7 @@ function makeInstance(
 		branch?: unknown[];
 		theme?: FakeTheme;
 		editorFactory?: (tui: unknown, theme: unknown, kb: unknown) => FakeEditor;
+		cwd?: string;
 	} = {},
 ): Instance {
 	const extension = createFakePi();
@@ -259,13 +281,13 @@ test("session_start 监听自己的 socket 文件；同一会话重入不会留�
 	}
 });
 
-test("/connect 不合法 / 连接自己 / 目标不在线：都给出明确提示，不进已连接态", async () => {
+test("/link 不合法 / 连接自己 / 目标不在线：都给出明确提示，不进已连接态", async () => {
 	const workspace = makeWorkspace();
 	process.env.PI_CONNECT_DIR = workspace.dir;
 	try {
 		const instance = makeInstance("solo-2");
 		await instance.start();
-		const connect = instance.extension.commands.get("connect")!;
+		const connect = instance.extension.commands.get("link")!;
 		await connect("bad id", instance.ctx.ctx);
 		assert.ok(instance.ctx.notifies.some((n) => n.message.includes("不合法") && n.level === "error"));
 		await connect("solo-2", instance.ctx.ctx);
@@ -283,7 +305,7 @@ test("/connect 不合法 / 连接自己 / 目标不在线：都给出明确提�
 test("已连接后：/send 把消息发给对端并触发对端 sendMessage；对端 settled 回传最终 assistant 文本；本端再注入并触发继续", async () => {
 	const { caller, peer, cleanup } = await setupPair();
 	try {
-		await caller.extension.commands.get("connect")!("peer-2", caller.ctx.ctx);
+		await caller.extension.commands.get("link")!("peer-2", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-2");
 		assert.ok(caller.ctx.notifies.some((n) => n.message.includes("已连接到 peer-2")));
 
@@ -327,7 +349,7 @@ test("对端在忙时：入站消息以 followUp 排队，不打断当前回合"
 		await caller.start();
 		await busyPeer.start();
 		await waitFor(() => fs.existsSync(path.join(workspace.dir, "peer-4.sock")));
-		await caller.extension.commands.get("connect")!("peer-4", caller.ctx.ctx);
+		await caller.extension.commands.get("link")!("peer-4", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-4");
 		await caller.extension.commands.get("send")!("排队", caller.ctx.ctx);
 		const injected = await waitFor(() => busyPeer.messages().find((m) => m.message.customType === "connect"));
@@ -352,7 +374,7 @@ test("已连接时普通文本仍留给本会话；斜杠命令、extension 来�
 		const peer = makeInstance("peer-x");
 		await peer.start();
 		await waitFor(() => fs.existsSync(path.join(workspace.dir, "peer-x.sock")));
-		await instance.extension.commands.get("connect")!("peer-x", instance.ctx.ctx);
+		await instance.extension.commands.get("link")!("peer-x", instance.ctx.ctx);
 		await waitFor(() => instance.ctx.statuses.get("connect") === "→ peer-x");
 		// 连上之后，普通文本照样留在本会话（方案 B）
 		const plain = await emit(instance.extension, "input", { type: "input", text: "普通文本", source: "interactive" }, instance.ctx.ctx);
@@ -422,7 +444,7 @@ test("/send 未连接或空参数：给提示且不发送", async () => {
 test("对端退出（shutdown）→ 本端立即断开、清状态栏，未回的请求以错误回复收尾", async () => {
 	const { caller, peer, cleanup } = await setupPair();
 	try {
-		await caller.extension.commands.get("connect")!("peer-2", caller.ctx.ctx);
+		await caller.extension.commands.get("link")!("peer-2", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-2");
 		await caller.extension.commands.get("send")!("等你的回复", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-2 (waiting)");
@@ -439,17 +461,27 @@ test("对端退出（shutdown）→ 本端立即断开、清状态栏，未回�
 	}
 });
 
-test("/disconnect 主动断开并通知；无参 /connect 显示本会话 id 与状态", async () => {
-	const { caller, cleanup } = await setupPair();
+test("/unlink 主动断开并通知；无参 /link 列出当前目录运行中的会话并可选中建联", async () => {
+	const { caller, workspace, cleanup } = await setupPair();
 	try {
-		await caller.extension.commands.get("connect")!("peer-2", caller.ctx.ctx);
+		await waitFor(() => fs.existsSync(path.join(workspace.dir, "peer-2.meta.json")));
+		await caller.extension.commands.get("link")!("peer-2", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-2");
-		await caller.extension.commands.get("connect")!("", caller.ctx.ctx);
-		assert.ok(caller.ctx.notifies.some((n) => n.message.includes("当前会话：caller-1") && n.message.includes("已连接到 peer-2")));
 
-		await caller.extension.commands.get("disconnect")!("", caller.ctx.ctx);
+		// 无参 /link：列出当前目录正在运行的会话（排除自己），选中 peer-2 后建联
+		await caller.extension.commands.get("unlink")!("", caller.ctx.ctx);
 		assert.equal(caller.ctx.statuses.get("connect"), undefined);
 		assert.ok(caller.ctx.notifies.some((n) => n.message.includes("已断开与 peer-2")));
+		let seenOptions: string[] | undefined;
+		caller.ctx.setSelect("peer-2", (_title, options) => {
+			seenOptions = options;
+		});
+		await caller.extension.commands.get("link")!("", caller.ctx.ctx);
+		assert.deepEqual(seenOptions, ["peer-2"], "列表只含当前目录运行中的其他会话");
+		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-2");
+
+		await caller.extension.commands.get("unlink")!("", caller.ctx.ctx);
+		assert.equal(caller.ctx.statuses.get("connect"), undefined);
 		// 断开后输入框文本恢复放行
 		const pass = await emit(caller.extension, "input", { type: "input", text: "本地继续", source: "interactive" }, caller.ctx.ctx);
 		assert.deepEqual(pass, [{ action: "continue" }]);
@@ -458,10 +490,78 @@ test("/disconnect 主动断开并通知；无参 /connect 显示本会话 id 与
 	}
 });
 
+test("无参 /link 的选单只含真能连上的会话：被杀掉的会话残留 socket 不进列表", async () => {
+	const { caller, peer, workspace, cleanup } = await setupPair();
+	try {
+		await waitFor(() => fs.existsSync(path.join(workspace.dir, "peer-2.meta.json")));
+		// 模拟对端进程被 SIGKILL / 终端被关：session_shutdown 没跑，socket inode 与元数据都留着
+		const peerSocket = path.join(workspace.dir, "peer-2.sock");
+		const orphanDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-connect-orphan-e2e-"));
+		const orphanSocket = path.join(orphanDir, "orphan-peer.sock");
+		const child = spawn(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`import net from "node:net";const s=net.createServer();s.listen(${JSON.stringify(orphanSocket)},()=>console.log("up"));setInterval(()=>{},1000);`,
+			],
+			{ stdio: ["ignore", "pipe", "ignore"] },
+		);
+		await new Promise<void>((resolve, reject) => {
+			child.stdout.once("data", () => resolve());
+			child.once("exit", () => reject(new Error("orphan child exited early")));
+		});
+		child.kill("SIGKILL");
+		await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+		// 把这份真残留搬进 socket 目录（保持 inode 类型：用 link 而不是复制内容）
+		const planted = path.join(workspace.dir, "orphan-peer.sock");
+		fs.linkSync(orphanSocket, planted);
+		fs.writeFileSync(
+			path.join(workspace.dir, "orphan-peer.meta.json"),
+			JSON.stringify({ sessionId: "orphan-peer", cwd: "/tmp/connect-test", pid: process.pid, startedAt: 1 }),
+			"utf8",
+		);
+		fs.rmSync(orphanDir, { recursive: true, force: true });
+		assert.equal(fs.lstatSync(planted).isSocket(), true);
+
+		let seenOptions: string[] | undefined;
+		caller.ctx.setSelect(undefined, (_title, options) => {
+			seenOptions = options;
+		});
+		await caller.extension.commands.get("link")!("", caller.ctx.ctx);
+		assert.deepEqual(seenOptions, ["peer-2"], "残留 socket 不得进选单，活着的对端要在");
+		assert.equal(fs.existsSync(planted), false, "确证死亡的残留应被回收");
+		assert.equal(fs.existsSync(peerSocket), true, "活对端的 socket 不能被删");
+	} finally {
+		await cleanup();
+	}
+});
+
+test("无参 /link 的探活不打扰对端：不注入消息、不改对端状态栏、不弹断开通知", async () => {
+	const { caller, peer, workspace, cleanup } = await setupPair();
+	try {
+		await waitFor(() => fs.existsSync(path.join(workspace.dir, "peer-2.meta.json")));
+		const beforeMessages = peer.messages().length;
+		const beforeNotifies = peer.ctx.notifies.length;
+		caller.ctx.setSelect(undefined);
+		await caller.extension.commands.get("link")!("", caller.ctx.ctx);
+		await sleep(50);
+		assert.equal(peer.messages().length, beforeMessages, "探活不得给对端注入任何消息");
+		assert.equal(peer.ctx.statuses.get("connect"), undefined, "探活不得把对端置为已连接");
+		assert.equal(
+			peer.ctx.notifies.slice(beforeNotifies).some((n) => n.message.includes("已断开")),
+			false,
+			"探活的瞬时连接不得让对端弹断开通知",
+		);
+	} finally {
+		await cleanup();
+	}
+});
+
 test("对端 aborted / error 时回传 error，不把半截文本当回复", async () => {
 	const { caller, peer, cleanup } = await setupPair();
 	try {
-		await caller.extension.commands.get("connect")!("peer-2", caller.ctx.ctx);
+		await caller.extension.commands.get("link")!("peer-2", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-2");
 		await caller.extension.commands.get("send")!("干活", caller.ctx.ctx);
 		await waitFor(() => peer.messages().find((m) => m.message.customType === "connect"));
@@ -493,9 +593,9 @@ test("两个会话可分别互相连接；同一时间只有一条 activeConnect
 		for (const id of ["node-a", "node-b", "node-c"]) {
 			await waitFor(() => fs.existsSync(path.join(workspace.dir, `${id}.sock`)));
 		}
-		await a.extension.commands.get("connect")!("node-b", a.ctx.ctx);
+		await a.extension.commands.get("link")!("node-b", a.ctx.ctx);
 		await waitFor(() => a.ctx.statuses.get("connect") === "→ node-b");
-		await a.extension.commands.get("connect")!("node-c", a.ctx.ctx);
+		await a.extension.commands.get("link")!("node-c", a.ctx.ctx);
 		await waitFor(() => a.ctx.statuses.get("connect") === "→ node-c");
 		await a.extension.commands.get("send")!("发给 c", a.ctx.ctx);
 		const toC = await waitFor(() => c.messages().find((m) => m.message.customType === "connect"));
@@ -510,13 +610,14 @@ test("两个会话可分别互相连接；同一时间只有一条 activeConnect
 	}
 });
 
-/** 测试用皮肤：三个可自选的主色槽 + dim/muted（与它们不同值）。 */
+/** 测试用皮肤：四个固定优先级候选槽（warning → syntaxString → thinkingHigh → accent）+ dim/muted。 */
 const TEST_THEME_COLORS: Record<string, unknown> = {
 	dim: "#000001",
 	muted: "#000002",
-	accent: "#111111",
-	success: "#222222",
-	error: "#333333",
+	warning: "#aaaaaa",
+	syntaxString: "#bbbbbb",
+	thinkingHigh: "#cccccc",
+	accent: "#dddddd",
 };
 
 /** 读取编辑器当前的边框着色函数。 */
@@ -542,7 +643,7 @@ test("连接后两端输入框边框用同一个主题主色；断开后恢复 p
 		assert.equal(borderOf(caller)("─"), "orig(─)");
 		assert.equal(borderOf(peer)("─"), "orig(─)");
 
-		await caller.extension.commands.get("connect")!("color-peer", caller.ctx.ctx);
+		await caller.extension.commands.get("link")!("color-peer", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ color-peer");
 		// 两端用同一个槽位、同一种着色
 		const callerBorder = await waitFor(() => {
@@ -554,9 +655,9 @@ test("连接后两端输入框边框用同一个主题主色；断开后恢复 p
 			return painted.startsWith("<") ? painted : undefined;
 		});
 		assert.equal(callerBorder, peerBorder, "配对两端边框色必须一致");
-		assert.match(callerBorder, /^<(accent|success|error):─>$/);
+		assert.equal(callerBorder, "<warning:─>", "首对建联用 warning");
 		// 断开后两端恢复原始边框色
-		await caller.extension.commands.get("disconnect")!("", caller.ctx.ctx);
+		await caller.extension.commands.get("unlink")!("", caller.ctx.ctx);
 		await waitFor(() => borderOf(caller)("─") === "orig(─)");
 		await waitFor(() => borderOf(peer)("─") === "orig(─)");
 	} finally {
@@ -577,17 +678,17 @@ test("pi 重新赋 borderColor（thinking 档位 / bash 模式）时仍保持连
 		await caller.start();
 		await peer.start();
 		await waitFor(() => fs.existsSync(path.join(workspace.dir, "think-peer.sock")));
-		await caller.extension.commands.get("connect")!("think-peer", caller.ctx.ctx);
+		await caller.extension.commands.get("link")!("think-peer", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ think-peer");
 		await waitFor(() => borderOf(caller)("─").startsWith("<"));
 
 		// 模拟 pi 在连接期间重新赋值（如切 thinking 档）：getter 仍返回连接色
 		const editor = caller.ctx.editor as unknown as { borderColor: unknown };
 		editor.borderColor = (text: string) => `pi-later(${text})`;
-		assert.match(borderOf(caller)("─"), /^<(accent|success|error):─>$/);
+		assert.equal(borderOf(caller)("─"), "<warning:─>");
 
 		// 断开：恢复为 pi 最新赋的值，而不是安装时的 orig
-		await caller.extension.commands.get("disconnect")!("", caller.ctx.ctx);
+		await caller.extension.commands.get("unlink")!("", caller.ctx.ctx);
 		await waitFor(() => borderOf(caller)("─") === "pi-later(─)");
 	} finally {
 		await caller.shutdown();
@@ -597,74 +698,80 @@ test("pi 重新赋 borderColor（thinking 档位 / bash 模式）时仍保持连
 	}
 });
 
-test("全局不重复：另一对连接拿到不同的槽位；池用尽后新连接不改色；释放的颜色可被复用", async () => {
+test("固定优先级：依次用 warning / syntaxString / thinkingHigh / accent；占满后复用占用最少的颜色；释放的颜色优先复用", async () => {
 	const workspace = makeWorkspace();
 	process.env.PI_CONNECT_DIR = workspace.dir;
-	const theme = makeFakeTheme(TEST_THEME_COLORS); // 池：accent / success / error 三个
+	const theme = makeFakeTheme(TEST_THEME_COLORS);
 	const a = makeInstance("pool-a", { theme });
 	const b = makeInstance("pool-b", { theme });
 	const c = makeInstance("pool-c", { theme });
 	const d = makeInstance("pool-d", { theme });
 	const e = makeInstance("pool-e", { theme });
 	const f = makeInstance("pool-f", { theme });
+	const g = makeInstance("pool-g", { theme });
+	const h = makeInstance("pool-h", { theme });
 	try {
-		for (const inst of [a, b, c, d, e, f]) await inst.start();
-		for (const inst of [a, b, c, d, e, f]) {
+		for (const inst of [a, b, c, d, e, f, g, h]) await inst.start();
+		for (const inst of [a, b, c, d, e, f, g, h]) {
 			await waitFor(() => fs.existsSync(path.join(workspace.dir, `${inst.sessionId}.sock`)));
 		}
-		await a.extension.commands.get("connect")!("pool-b", a.ctx.ctx);
-		await c.extension.commands.get("connect")!("pool-d", c.ctx.ctx);
+		await a.extension.commands.get("link")!("pool-b", a.ctx.ctx);
+		await c.extension.commands.get("link")!("pool-d", c.ctx.ctx);
 		await waitFor(() => borderOf(a)("─").startsWith("<"));
 		await waitFor(() => borderOf(c)("─").startsWith("<"));
-		const first = borderOf(a)("─");
-		const second = borderOf(c)("─");
-		assert.notEqual(first, second, "两对连接不能用同一个颜色");
+		assert.equal(borderOf(a)("─"), "<warning:─>", "第一对用 warning");
+		assert.equal(borderOf(c)("─"), "<syntaxString:─>", "第二对用 syntaxString");
 
-		// 第三对：占满最后一个槽
-		await e.extension.commands.get("connect")!("pool-f", e.ctx.ctx);
+		// 第三对：thinkingHigh
+		await e.extension.commands.get("link")!("pool-f", e.ctx.ctx);
 		await waitFor(() => borderOf(e)("─").startsWith("<"));
-		const third = borderOf(e)("─");
-		assert.equal(new Set([first, second, third]).size, 3, "三对连接三个不同颜色");
+		assert.equal(borderOf(e)("─"), "<thinkingHigh:─>");
 
-		// 第四对（再来一对）时池已满：不换色，保持原始边框
-		const g = makeInstance("pool-g", { theme });
-		const h = makeInstance("pool-h", { theme });
-		try {
-			await g.start();
-			await h.start();
-			await waitFor(() => fs.existsSync(path.join(workspace.dir, "pool-h.sock")));
-			await g.extension.commands.get("connect")!("pool-h", g.ctx.ctx);
-			await waitFor(() => g.ctx.statuses.get("connect") === "→ pool-h");
-			await waitFor(() => borderOf(h)("─") !== undefined);
-			assert.equal(borderOf(g)("─"), "orig(─)", "池用尽后不改色");
-			assert.equal(borderOf(h)("─"), "orig(─)", "池用尽后对端也不改色");
-		} finally {
-			await g.shutdown();
-			await h.shutdown();
-		}
+		// 第四对：accent（最后一个空闲候选）
+		await g.extension.commands.get("link")!("pool-h", g.ctx.ctx);
+		await waitFor(() => g.ctx.statuses.get("connect") === "→ pool-h");
+		await waitFor(() => borderOf(g)("─").startsWith("<"));
+		assert.equal(borderOf(g)("─"), "<accent:─>");
 
-		// 释放第一对 → 它的颜色可被新连接复用
-		await a.extension.commands.get("disconnect")!("", a.ctx.ctx);
-		await b.extension.commands.get("disconnect")!("", b.ctx.ctx);
-		await waitFor(() => borderOf(a)("─") === "orig(─)");
-		await waitFor(() => borderOf(b)("─") === "orig(─)");
+		// 第五对（再来一对）时候选全被占用：复用占用最少的 warning
 		const i = makeInstance("pool-i", { theme });
 		const j = makeInstance("pool-j", { theme });
 		try {
 			await i.start();
 			await j.start();
 			await waitFor(() => fs.existsSync(path.join(workspace.dir, "pool-j.sock")));
-			await i.extension.commands.get("connect")!("pool-j", i.ctx.ctx);
+			await i.extension.commands.get("link")!("pool-j", i.ctx.ctx);
 			await waitFor(() => i.ctx.statuses.get("connect") === "→ pool-j");
 			await waitFor(() => borderOf(i)("─").startsWith("<"));
-			const reused = borderOf(i)("─");
-			assert.equal(reused, first, "释放的颜色可被新连接复用");
+			assert.equal(borderOf(i)("─"), "<warning:─>", "全部占用后复用 warning");
+			await waitFor(() => borderOf(j)("─") === "<warning:─>");
+			assert.equal(borderOf(j)("─"), "<warning:─>", "两端仍然同色");
 		} finally {
 			await i.shutdown();
 			await j.shutdown();
 		}
+
+		// 释放第一对（warning）→ 新连接优先复用 warning
+		await a.extension.commands.get("unlink")!("", a.ctx.ctx);
+		await b.extension.commands.get("unlink")!("", b.ctx.ctx);
+		await waitFor(() => borderOf(a)("─") === "orig(─)");
+		await waitFor(() => borderOf(b)("─") === "orig(─)");
+		const k = makeInstance("pool-k", { theme });
+		const l = makeInstance("pool-l", { theme });
+		try {
+			await k.start();
+			await l.start();
+			await waitFor(() => fs.existsSync(path.join(workspace.dir, "pool-l.sock")));
+			await k.extension.commands.get("link")!("pool-l", k.ctx.ctx);
+			await waitFor(() => k.ctx.statuses.get("connect") === "→ pool-l");
+			await waitFor(() => borderOf(k)("─").startsWith("<"));
+			assert.equal(borderOf(k)("─"), "<warning:─>", "释放的 warning 重新成为空闲候选");
+		} finally {
+			await k.shutdown();
+			await l.shutdown();
+		}
 	} finally {
-		for (const inst of [a, b, c, d, e, f]) await inst.shutdown();
+		for (const inst of [a, b, c, d, e, f, g, h]) await inst.shutdown();
 		delete process.env.PI_CONNECT_DIR;
 		workspace.cleanup();
 	}
@@ -685,11 +792,11 @@ test("同一会话多条连接：边框用最近建立那条的颜色；它断�
 			await waitFor(() => fs.existsSync(path.join(workspace.dir, `${id}.sock`)));
 		}
 		// one 连 hub
-		await one.extension.commands.get("connect")!("multi-hub", one.ctx.ctx);
+		await one.extension.commands.get("link")!("multi-hub", one.ctx.ctx);
 		await waitFor(() => borderOf(hub)("─").startsWith("<"));
 		const colorOne = borderOf(hub)("─");
 		// two 连 hub（后建立）→ hub 切到 two 的颜色
-		await two.extension.commands.get("connect")!("multi-hub", two.ctx.ctx);
+		await two.extension.commands.get("link")!("multi-hub", two.ctx.ctx);
 		await waitFor(() => borderOf(hub)("─") !== colorOne);
 		const colorTwo = borderOf(hub)("─");
 		assert.notEqual(colorTwo, colorOne, "两条连接颜色不同");
@@ -697,10 +804,10 @@ test("同一会话多条连接：边框用最近建立那条的颜色；它断�
 		assert.equal(borderOf(one)("─"), colorOne);
 
 		// two 断开 → hub 回退到 one 的颜色
-		await two.extension.commands.get("disconnect")!("", two.ctx.ctx);
+		await two.extension.commands.get("unlink")!("", two.ctx.ctx);
 		await waitFor(() => borderOf(hub)("─") === colorOne);
 		// one 也断开 → hub 恢复原始色
-		await one.extension.commands.get("disconnect")!("", one.ctx.ctx);
+		await one.extension.commands.get("unlink")!("", one.ctx.ctx);
 		await waitFor(() => borderOf(hub)("─") === "orig(─)");
 	} finally {
 		await hub.shutdown();
@@ -720,7 +827,7 @@ test("未配置主题（ctx.ui.theme 不可用）：连接不报错也不改色"
 		await caller.start();
 		await peer.start();
 		await waitFor(() => fs.existsSync(path.join(workspace.dir, "notheme-peer.sock")));
-		await caller.extension.commands.get("connect")!("notheme-peer", caller.ctx.ctx);
+		await caller.extension.commands.get("link")!("notheme-peer", caller.ctx.ctx);
 		await waitFor(() => caller.ctx.statuses.get("connect") === "→ notheme-peer");
 		assert.equal(borderOf(caller)("─"), "orig(─)");
 		assert.equal(borderOf(peer)("─"), "orig(─)");
@@ -768,7 +875,7 @@ async function findPiLibraryEntry(): Promise<string | undefined> {
 const piEntry = await findPiLibraryEntry();
 const piSkip = piEntry === undefined ? "找不到本机 pi 的库入口（装过 pi 才有）" : false;
 
-test("真 pi 扩展加载器能加载本扩展（注册面：commands/connect/disconnect + 四个事件）", { skip: piSkip, timeout: 30_000 }, async () => {
+test("真 pi 扩展加载器能加载本扩展（注册面：commands/link/send/unlink + 事件）", { skip: piSkip, timeout: 30_000 }, async () => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-connect-loader-"));
 	const socketDir = path.join(root, "sockets");
 	process.env.PI_CONNECT_DIR = socketDir;
@@ -791,10 +898,10 @@ test("真 pi 扩展加载器能加载本扩展（注册面：commands/connect/di
 		assert.deepEqual(loaded.errors, [], "pi 的扩展加载器不应该报错");
 		assert.equal(loaded.extensions.length, 1);
 		const ext = loaded.extensions[0]!;
-		for (const command of ["connect", "send", "disconnect"]) {
+		for (const command of ["link", "send", "unlink"]) {
 			assert.ok(ext.commands.has(command), `应该注册了 /${command}`);
 		}
-		for (const event of ["session_start", "session_shutdown", "input", "agent_settled"]) {
+		for (const event of ["session_start", "session_shutdown", "input", "agent_settled", "session_info_changed"]) {
 			assert.ok(ext.handlers.get(event)?.length, `应该注册了 ${event}`);
 		}
 

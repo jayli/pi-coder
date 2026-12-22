@@ -480,12 +480,12 @@ describe("STATUS_PRIORITY", () => {
 describe("formatExtensionStatuses", () => {
 	it("joins statuses set by other extensions", () => {
 		const statuses = new Map([
-			["cwd", " 📁 /Users/bachi/jaylli/litellm-any"],
+			["cwd", " 📁 /Users/example/litellm-any"],
 			["rewind", "◆ 3 checkpoints"],
 		]);
 		assert.equal(
 			formatExtensionStatuses(plain, gitOf("main", statuses)),
-			"📁 /Users/bachi/jaylli/litellm-any | ◆ 3 checkpoints",
+			"📁 /Users/example/litellm-any | ◆ 3 checkpoints",
 		);
 	});
 
@@ -542,13 +542,13 @@ describe("formatExtensionStatuses", () => {
 		// 注册顺序是 cwd → rewind → plan-mode（加载目录字母序），但模式指示要靠前：
 		// 它跟着会变长的路径 / 计数，而第二行超长只截断不折行，放尾部会被挤掉。
 		const statuses = new Map([
-			["cwd", " 📁 /Users/bachi/jaylli/litellm-any"],
+			["cwd", " 📁 /Users/example/litellm-any"],
 			["rewind", "◆ 3 checkpoints"],
 			["plan-mode", "⏵ bypass"],
 		]);
 		assert.equal(
 			formatExtensionStatuses(plain, gitOf("main", statuses)),
-			"⏵ bypass | 📁 /Users/bachi/jaylli/litellm-any | ◆ 3 checkpoints",
+			"⏵ bypass | 📁 /Users/example/litellm-any | ◆ 3 checkpoints",
 		);
 	});
 
@@ -626,7 +626,7 @@ describe("composeFooterLines", () => {
 	});
 
 	it("truncates an over-long line and leaves a short one intact", () => {
-		// 这一条走的是「没有 diff 计数可钉」的回退路（不在 git 仓库）；钉计数的行为见下一节。
+		// 不在 git 仓库（没有计数可钉）：超宽时走压缩阶梯，百分比受保护、模型段从尾部截断。
 		const { calls, truncate } = recorder();
 		const lines = composeFooterLines(
 			plain,
@@ -637,10 +637,9 @@ describe("composeFooterLines", () => {
 			truncate,
 			measure,
 		);
-		assert.equal(calls[0]?.width, 20);
 		assert.equal(calls[0]?.ellipsis, ELLIPSIS);
 		assert.equal([...(lines[0] ?? "")].length, 20, lines[0]);
-		assert.ok(lines[0]?.endsWith(ELLIPSIS), lines[0]);
+		assert.ok(lines[0]?.endsWith("0.0%"), `百分比受保护、落在行尾：${lines[0]}`);
 		assert.equal(lines[0]?.includes("\n"), false);
 		assert.equal(lines[1], " 📁 /tmp/repo");
 	});
@@ -1340,16 +1339,19 @@ describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）
 	}
 
 	it("把计数钉在最右列，分支名被截断", () => {
+		// 宽 50 落在阶梯 L3：`Ctx` 标签已掉、分支名被截，计数与百分比都不参与让位。
 		const line = render(50);
 		assert.equal([...line].length, 50, line);
 		assert.ok(line.endsWith("(+3 -23)"), `计数必须在行尾：${line}`);
 		assert.ok(line.includes(ELLIPSIS), `分支名该被截断：${line}`);
+		assert.ok(line.includes("0.0%"), `百分比必须完整：${line}`);
 		// 铺满 + 右对齐：省略号与计数之间只有一格间隔。
 		assert.ok(line.endsWith(`${ELLIPSIS} (+3 -23)`), line);
 	});
 
 	it("终端越宽，被保住的模型段与分支前缀越多，计数位置不变", () => {
-		for (const width of [46, 60, 80]) {
+		// 60 / 80 都还在 L2（`Ctx` 标签 + 截断的分支名），模型段完整。
+		for (const width of [60, 80]) {
 			const line = render(width);
 			assert.equal([...line].length, width, `${width}: ${line}`);
 			assert.ok(line.endsWith("(+3 -23)"), `${width}: ${line}`);
@@ -1376,7 +1378,7 @@ describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）
 		assert.equal(line.includes("(+3"), false, line);
 	});
 
-	it("不在 git 仓库时没有计数可钉，仍是普通截断", () => {
+	it("不在 git 仓库时没有计数可钉，阶梯照走、百分比仍在行尾", () => {
 		const lines = composeFooterLines(
 			plain,
 			sourceOf(),
@@ -1387,7 +1389,8 @@ describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）
 			measure,
 		);
 		assert.equal([...(lines[0] ?? "")].length, 20, lines[0]);
-		assert.ok(lines[0]?.endsWith(ELLIPSIS), lines[0]);
+		assert.ok(lines[0]?.endsWith("0.0%"), lines[0]);
+		assert.ok(lines[0]?.includes(ELLIPSIS), `模型段该被截断：${lines[0]}`);
 	});
 
 	it("着色槽不变：括号 dim、新增 success、删除 error", () => {
@@ -1416,5 +1419,199 @@ describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）
 		);
 		assert.equal(lines.length, 3);
 		assert.equal(lines[1], " 📁 /tmp/repo");
+	});
+});
+
+/**
+ * 主行的压缩阶梯（用户 2026-12-21 定）：**`Ctx` 百分比与 `(+a -b)` 同等优先、全程不参与让位**。
+ *
+ * 起因是旧行为把两者都放在「从尾部截断」的路径上：计数靠钉到最右列保住了，而夹在中间的
+ * 百分比会被整段吃掉 —— 模型段却一个字符都不让。现在改成按固定阶梯让位，命中第一个装得下的
+ * 即定稿：L1 末段状态 → L2 分支名 → L3 `Ctx` 标签 → L4 分支整段 → L5 模型段。
+ *
+ * 下面的 fixture 就是用户给的示例（`deepseek-flash-qd/max/1M`、`70%`、`(+4560 -1101)`），
+ * 阶梯边界是量出来的（`node /tmp/probe3.mjs`）：L0 ≥115 / L2 64–114 / L3 60–63 / L4 49–59 /
+ * L5 20–48 / 宽 ≤19 连「百分比 + 计数」都放不下 ⇒ 回退。
+ */
+describe("composeFooterLines — 主行压缩阶梯（用户 2026-12-21 定）", () => {
+	const BRANCH = "feat/kv9-carbine-and-rainy-lighting-with-a-very-long-name";
+	const STAT = { added: 4560, deleted: 1101 };
+	const STAT_TEXT = "(+4560 -1101)";
+	const PERCENT_TEXT = "70.0%";
+	const MODEL_ID = "deepseek-flash-qd";
+	const FULL_MODEL = `${MODEL_ICON} ${MODEL_ID}/max/1M`;
+
+	function render(
+		width: number,
+		overrides: Partial<StatuslineState> = {},
+		source: StatuslineSource = sourceOf(70, { id: MODEL_ID }, "max", 1_000_000),
+	) {
+		const lines = composeFooterLines(
+			plain,
+			source,
+			gitOf(BRANCH),
+			stateOf({ diffStat: STAT, ...overrides }),
+			width,
+			truncateByCodePoint,
+			measure,
+		);
+		return lines[0] ?? "";
+	}
+
+	it("L0：装得下时逐字节不动", () => {
+		assert.equal(
+			render(120),
+			` ${FULL_MODEL} | Ctx ${PERCENT_TEXT} | \u2325 ${BRANCH} ${STAT_TEXT}`,
+		);
+	});
+
+	it("L1：末段状态先让位，其余三段一个字节不动", () => {
+		// streaming 时全尺寸多一段 `| thinking`（宽 126）；降到 125 时它第一个掉，
+		// 模型段 / `Ctx` 标签 / 分支名一个字节都不动。
+		const fits = render(130, { streaming: true });
+		assert.ok(fits.endsWith("| thinking"), `宽 130 该装得下：${fits}`);
+		const squeezed = render(125, { streaming: true });
+		assert.equal(squeezed.includes("thinking"), false, squeezed);
+		assert.equal(squeezed.includes(ELLIPSIS), false, `分支名不该被截：${squeezed}`);
+		assert.ok(squeezed.startsWith(` ${FULL_MODEL} | Ctx ${PERCENT_TEXT} | \u2325 ${BRANCH}`), squeezed);
+		assert.ok(squeezed.endsWith(STAT_TEXT), squeezed);
+	});
+
+	it("L2：分支名从尾部截断，`Ctx` 标签与模型段都还在", () => {
+		const line = render(80);
+		assert.equal([...line].length, 80, line);
+		assert.ok(line.startsWith(` ${FULL_MODEL} | Ctx ${PERCENT_TEXT} | \u2325 `), line);
+		assert.ok(line.endsWith(`${ELLIPSIS} ${STAT_TEXT}`), line);
+	});
+
+	it("L3：掉 `Ctx` 标签（数字保持一位小数），把省下的列给分支名", () => {
+		// 宽 60–63 是 L3；宽 64 还够放标签，所以那个边界正好是判据。
+		const line = render(60);
+		assert.equal([...line].length, 60, line);
+		assert.equal(line.includes("Ctx"), false, `标签该掉：${line}`);
+		assert.ok(line.includes(`| ${PERCENT_TEXT} | \u2325 feat/`), line);
+		assert.ok(line.endsWith(`${ELLIPSIS} ${STAT_TEXT}`), line);
+		assert.equal(render(64).includes("Ctx"), true, "宽 64 标签还放得下");
+	});
+
+	it("窄预算下分支用尽剩余列，而不是整段消失（用户 2026-12-21 复报）", () => {
+		// 用户实拍：`🅼 deepseek-flash-qd/max/1M | 16.3%        (+0 -0)` —— 明明还剩 4 列，
+		// 却因为 MIN_BRANCH_WIDTH=8 被整段丢掉，剩下 8 个空格全成了空白。
+		// 现在：窄预算丢掉装饰性 `⌥ ` 图标，把剩余列全给分支名。
+		const lineAt = (width: number) =>
+			composeFooterLines(
+				plain,
+				sourceOf(16.3, { id: MODEL_ID }, "max", 1_000_000),
+				gitOf("main"),
+				stateOf({ diffStat: { added: 0, deleted: 0 } }),
+				width,
+				truncateByCodePoint,
+				measure,
+			)[0] ?? "";
+		const at50 = lineAt(50);
+		assert.equal([...at50].length, 50, at50);
+		assert.ok(at50.includes("| main "), `宽 50 分支名该完整显示：${at50}`);
+		assert.ok(at50.endsWith("main (+0 -0)"), at50);
+		assert.equal(at50.includes("\u2325"), false, `窄预算下丢图标、把列让给名字：${at50}`);
+		// 宽 48 只剩 2 列：至少留 1 列名字 + `…`，不能整段消失。
+		const at48 = lineAt(48);
+		assert.equal([...at48].length, 48, at48);
+		assert.ok(at48.endsWith("m… (+0 -0)"), `宽 48: ${at48}`);
+		assert.ok(at48.includes("16.3%"), at48);
+	});
+
+	it("L4：分支整段去掉，模型段与百分比完整", () => {
+		// 宽 49–53 是 L4：分支连 2 列（`x…`）都放不下了。
+		for (const width of [49, 50, 52]) {
+			const line = render(width);
+			assert.equal([...line].length, width, `${width}: ${line}`);
+			assert.equal(line.includes("\u2325"), false, `${width} 分支该整段丢：${line}`);
+			assert.equal(line.includes(ELLIPSIS), false, `${width} 模型段不该被截：${line}`);
+			assert.ok(line.startsWith(` ${FULL_MODEL} | ${PERCENT_TEXT}`), `${width}: ${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `${width}: ${line}`);
+		}
+	});
+
+	it("L5：模型段从尾部截断，百分比与计数仍完整（用户给的示例形态）", () => {
+		const line = render(46);
+		assert.equal([...line].length, 46, line);
+		assert.ok(line.startsWith(` ${MODEL_ICON} ${MODEL_ID}/ma${ELLIPSIS} | ${PERCENT_TEXT}`), line);
+		assert.ok(line.endsWith(STAT_TEXT), line);
+	});
+
+	it("L5 极端：连模型段都放不下时整段丢，只留百分比 + 计数", () => {
+		for (const width of [20, 24]) {
+			const line = render(width);
+			assert.equal([...line].length, width, `${width}: ${line}`);
+			assert.equal(line.includes(MODEL_ICON), false, `${width}: ${line}`);
+			assert.ok(line.includes(PERCENT_TEXT), `${width}: ${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `${width}: ${line}`);
+		}
+	});
+
+	it("百分比与计数在任何宽度下都不被截断（直到连它们自己都放不下）", () => {
+		// 宽 20 是「百分比 + 计数」仍放得下的最窄档；宽 19 起回退到旧的两级。
+		for (let width = 20; width <= 120; width++) {
+			const line = render(width);
+			assert.ok(line.includes(PERCENT_TEXT), `w=${width} 百分比丢了：${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `w=${width} 计数不在行尾：${line}`);
+			assert.ok([...line].length <= width, `w=${width} 超宽：${line}`);
+		}
+		for (const width of [16, 18]) {
+			// 回退档：计数还在（靠 pinDiffStat），百分比保不住。
+			const line = render(width);
+			assert.ok([...line].length <= width, `w=${width} 超宽：${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `w=${width} 计数仍该在：${line}`);
+		}
+	});
+
+	it("估算值 `~42.0%` 与 `?` 同样受保护", () => {
+		const estimating: StatuslineSource = {
+			model: { id: MODEL_ID },
+			thinkingLevel: "max",
+			getContextUsage: () => ({ percent: null, contextWindow: 1_000_000 }),
+			getEstimatedContextUsage: () => ({ tokens: 420_000, contextWindow: 1_000_000 }),
+		};
+		for (const width of [36, 46, 60]) {
+			const line = render(width, {}, estimating);
+			assert.ok(line.includes("~42.0%"), `w=${width}: ${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `w=${width}: ${line}`);
+		}
+		const unknown = render(46, {}, sourceOf(null, { id: MODEL_ID }, "max", 1_000_000));
+		assert.ok(unknown.includes("?"), unknown);
+		assert.ok(unknown.endsWith(STAT_TEXT), unknown);
+	});
+
+	it("不在 git 仓库时没有计数可钉，阶梯照走", () => {
+		// 没有计数 ⇒ 不钉行尾、不补空（宽 30 正好被模型段截断填满）。
+		const lines = composeFooterLines(
+			plain,
+			sourceOf(70, { id: MODEL_ID }, "max", 1_000_000),
+			gitOf(null),
+			stateOf(),
+			30,
+			truncateByCodePoint,
+			measure,
+		);
+		const line = lines[0] ?? "";
+		assert.equal([...line].length, 30, line);
+		assert.ok(line.endsWith(PERCENT_TEXT), line);
+		assert.ok(line.includes(ELLIPSIS), `模型段该被截：${line}`);
+		assert.equal(line.includes("\u2325"), false, line);
+	});
+
+	it("着色槽不变：百分比仍按 70/90 档上色，计数仍 success/error", () => {
+		const lines = composeFooterLines(
+			painted,
+			sourceOf(70, { id: MODEL_ID }, "max", 1_000_000),
+			gitOf(BRANCH),
+			stateOf({ diffStat: STAT }),
+			200,
+			truncateByCodePoint,
+			measure,
+		);
+		const line = lines[0] ?? "";
+		assert.ok(line.includes(`dim(Ctx) warning(${PERCENT_TEXT})`), line);
+		assert.ok(line.endsWith("dim(()success(+4560)dim( )error(-1101)dim())"), line);
 	});
 });

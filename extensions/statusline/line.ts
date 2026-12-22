@@ -180,13 +180,25 @@ export function formatMainLine(
 	state: StatuslineState,
 	options: MainLineOptions = {},
 ): string {
-	const branch = git.getGitBranch();
 	// 一次读两处用：上下文徽标与 `Ctx x%` 的分母必须是同一个窗口（虚拟模型的限额解析走它）。
-	const usage = readContextUsage(source);
+	// 超宽路径（`renderMainLine`）只读一次再往下传 —— 估算档会跑 `buildSessionProjection()`，
+	// 读两次就是白跑一遍整份会话投影。
+	return joinSegments(theme, source, git, state, readContextUsage(source), options);
+}
+
+/** 主行四段的拼接（模型 | Ctx | 分支 | 状态）；`usage` 由调用方读一次后传进来。 */
+function joinSegments(
+	theme: StatuslineTheme,
+	source: StatuslineSource,
+	git: StatuslineGitSource,
+	state: StatuslineState,
+	usage: ContextReading | undefined,
+	options: MainLineOptions = {},
+): string {
 	const segments = [
 		formatModelSegment(theme, source, usage?.contextWindow),
 		formatContextSegment(theme, usage),
-		formatBranchSegment(theme, branch, state.diffStat, options.includeDiffStat !== false),
+		formatBranchSegment(theme, git.getGitBranch(), state.diffStat, options.includeDiffStat !== false),
 		formatStateSegment(theme, git, state),
 	].filter((segment): segment is string => Boolean(segment));
 	return segments.join(dim(theme, SEPARATOR));
@@ -356,19 +368,17 @@ function readDockRows(value: string | undefined): string[] {
 }
 
 /**
- * 主行：装得下就逐字节照旧；装不下时把 `(+a -b)` **钉在最右列**。
+ * 主行：装得下就逐字节照旧；装不下时走 `fitMainLine` 的压缩阶梯。
  *
- * 用户 2026-11-23 定的优先顺序：分支名可以被缩（它长），行变更计数不行 —— 它是「这轮改了多少」
- * 的唯一读数。旧形态里计数跟在分支名后面，整行一过 `truncateToWidth` 先掉的就是它。
- *
- * 做法不是真去盖字（那要按列切 ANSI 字符串，宽字符 / 超链接全得自己算），而是截断 + 补空：
- * 先把不带计数的整行截到 `width - 计数宽`，中间用空格补齐，计数落在最右列。可见结果与
- * 「把右边的字用计数遮掉」逐个字形相同，而宽度仍然一行一格不超。
+ * 用户 2026-12-21 定：**`Ctx` 的百分比与 `(+a -b)` 同等优先，两者全程不参与让位**。
+ * 旧形态里两者都在「从尾部截断」的路径上（`pinDiffStat` 把不带计数的整行从尾部截掉），
+ * 计数靠钉到最右列保住了，而夹在中间的百分比会被整段吃掉 —— 模型段却一个字符都不让。
+ * 现在改成按固定阶梯让位，命中第一个装得下的即定稿（详见 `fitMainLine`）。
  *
  * 三种回退：
- * - 主行本来就装得下（常见情况）—— 计数照旧紧跟分支名，一行不动；
- * - 不在 git 仓库（没有计数可钉）—— 普通截断；
- * - 连计数自己都放不下（极窄终端）—— 普通截断，不留半截计数。
+ * - 主行本来就装得下（常见情况）—— 逐字节不动；
+ * - 阶梯走完仍然放不下「百分比 + 计数」（极窄终端）—— 退回 `pinDiffStat` 保计数；
+ * - 连计数自己都放不下 —— 普通截断，不留半截计数。
  */
 function renderMainLine(
 	theme: StatuslineTheme,
@@ -379,10 +389,131 @@ function renderMainLine(
 	truncate: (text: string, width: number, ellipsis: string) => string,
 	measure: (text: string) => number,
 ): string {
-	const full = `${LEADING_INDENT}${formatMainLine(theme, source, git, state)}`;
+	const usage = readContextUsage(source);
+	const full = `${LEADING_INDENT}${joinSegments(theme, source, git, state, usage)}`;
 	if (measure(full) <= width) return full;
-	const pinned = pinDiffStat(theme, source, git, state, width, truncate, measure);
+	const fitted = fitMainLine(theme, source, git, state, usage, width, truncate, measure);
+	if (fitted !== undefined) return fitted;
+	const pinned = pinDiffStat(theme, source, git, state, usage, width, truncate, measure);
 	return pinned ?? truncate(full, width, ELLIPSIS);
+}
+
+/** 分支名截断后的最小预算（`⌥ ` + 5 列名字 + `…`）：带图标截断至少得这么多列。 */
+const MIN_BRANCH_WIDTH = 8;
+/** 窄预算（带图标截不下时）退化成「只要名字」的最小列数：1 列名字 + `…`。 */
+const MIN_BRANCH_NAME_WIDTH = 2;
+/** 模型段截断后的最小预算（`🅼 ` + 1 列名字 + `…`）：再窄就整段丢，只留百分比。 */
+const MIN_MODEL_WIDTH = 4;
+
+/**
+ * 主行的压缩阶梯（用户 2026-12-21 定）：**百分比与 `(+a -b)` 是保护段，永不截断**，
+ * 其余部分按下面的顺序逐级让位，命中第一个装得下的即定稿。
+ *
+ * | 级 | 形态 | 让位的是什么 |
+ * | --- | --- | --- |
+ * | L1 | `model \| Ctx x% \| ⌥ branch` | 末段状态（`thinking` / 工具名 —— working-indicator 另有一份） |
+ * | L2 | 同上，分支名带 `…` | 分支名：从尾部截断；**截到不足 `MIN_BRANCH_WIDTH` 就落到 L3** |
+ * | L3 | `model \| x% \| ⌥ branch…` | `Ctx ` 标签（**数字保持一位小数**，只是少 4 列零信息标签），省下的列再给分支名一次机会 |
+ * | L3b | `model \| x% \| name…` | 分支的 `⌥ ` 图标（2 列装饰）：剩下多少列全给名字，至少 1 列名字 + `…`（用户 2026-12-21 复报） |
+ * | L4 | `model \| x%` | 分支：连 `name…` 都放不下（余量 ≤1 列）才整段丢 |
+ * | L5 | `model… \| x%` → `x%` | 模型段从尾部截断；预算不足 `MIN_MODEL_WIDTH` 就整段丢 |
+ *
+ * L2 先于 L3 是刻意的：标签丢了就认不出那个百分比是上下文，而截断分支名只损失名字的后半截。
+ * L5 是用户点名的最后一级 ——「如果空间还不够，就压缩 `deepseek-flash-qd/max/1M` 这个部分」。
+ *
+ * 计数钉在最右列、中间至少一格间隔（沿用 `pinDiffStat` 的预算口径）；不在 git 仓库时
+ * 没有计数可钉，阶梯照走、只是没有右钉的尾巴。**装不下「百分比 + 计数」时返回 `undefined`**，
+ * 交给调用方的 `pinDiffStat` → 普通截断两级回退。
+ */
+function fitMainLine(
+	theme: StatuslineTheme,
+	source: StatuslineSource,
+	git: StatuslineGitSource,
+	state: StatuslineState,
+	usage: ContextReading | undefined,
+	width: number,
+	truncate: (text: string, width: number, ellipsis: string) => string,
+	measure: (text: string) => number,
+): string | undefined {
+	const branch = git.getGitBranch();
+	const separator = dim(theme, SEPARATOR);
+	const stat = branch === null ? undefined : formatDiffStat(theme, state.diffStat);
+	const statWidth = stat === undefined ? 0 : measure(stat);
+	const indentWidth = measure(LEADING_INDENT);
+	// 计数钉在行尾时，head 之后至少要留一格间隔（`LEADING_INDENT` 正好 1 列）。
+	const contentBudget = width - indentWidth - (stat === undefined ? 0 : statWidth + indentWidth);
+	if (contentBudget <= 0) return undefined;
+
+	const model = formatModelSegment(theme, source, usage?.contextWindow);
+	const labeled = formatContextSegment(theme, usage);
+	const percent = formatContextPercent(theme, usage);
+	const branchHead = branch === null ? undefined : formatBranchSegment(theme, branch, state.diffStat, false);
+
+	/** 拼一段装得下的正文；超预算返回 `undefined`（这一级不出）。 */
+	const join = (parts: Array<string | undefined>): string | undefined => {
+		const content = parts.filter((part): part is string => Boolean(part)).join(separator);
+		return measure(content) <= contentBudget ? content : undefined;
+	};
+	/** 把分支段截到「前缀宽 + 分隔符」之外剩下的预算里；不够最小宽度就返回 `undefined`。 */
+	const fitBranch = (prefixWidth: number): string | undefined => {
+		if (branchHead === undefined) return undefined;
+		const room = contentBudget - prefixWidth - measure(separator);
+		if (room < MIN_BRANCH_WIDTH) return undefined;
+		const fitted = truncate(branchHead, room, ELLIPSIS);
+		return measure(fitted) <= room ? fitted : undefined;
+	};
+	/**
+	 * 窄预算退一步：丢掉装饰性的 `⌥ ` 图标，把剩下多少列全给分支名（用户 2026-12-21 复报：
+	 * 明明还剩 4 列却因为不到 `MIN_BRANCH_WIDTH` 把分支整段丢了，空出来的全是空格）。
+	 * 放得下完整名字就原样给，否则 `truncate` 从尾部补 `…`；余量不足 `MIN_BRANCH_NAME_WIDTH` 才不出。
+	 */
+	const fitBranchCompact = (prefixWidth: number): string | undefined => {
+		if (branch === null) return undefined;
+		const room = contentBudget - prefixWidth - measure(separator);
+		if (room < MIN_BRANCH_NAME_WIDTH) return undefined;
+		const fitted = truncate(theme.fg("accent", branch), room, ELLIPSIS);
+		return measure(fitted) <= room ? fitted : undefined;
+	};
+	/** 正文 → 整行：计数钉在最右列（没有计数时左对齐、不补空）。 */
+	const finish = (content: string): string => {
+		const head = `${LEADING_INDENT}${content}`;
+		if (stat === undefined) return head;
+		const gap = " ".repeat(Math.max(1, width - measure(head) - statWidth));
+		return `${head}${gap}${stat}`;
+	};
+
+	// L1：末段状态让位（`thinking` / 工具名另有 working-indicator 那一份）。
+	const l1 = join([model, labeled, branchHead]);
+	if (l1 !== undefined) return finish(l1);
+
+	// L2：分支名从尾部截断（`Ctx ` 标签还在）；截不到最小宽度就落到 L3。
+	const l2Branch = fitBranch(measure([model, labeled].join(separator)));
+	if (l2Branch !== undefined) {
+		const l2 = join([model, labeled, l2Branch]);
+		if (l2 !== undefined) return finish(l2);
+	}
+
+	// L3：掉 `Ctx ` 标签（数字保持一位小数），省下的 4 列再给分支名一次机会；
+	// 带图标仍截不起时退到 L3b：丢掉 `⌥ ` 图标，把剩下的列全给名字。
+	const l3Prefix = measure([model, percent].join(separator));
+	const l3Branch = fitBranch(l3Prefix) ?? fitBranchCompact(l3Prefix);
+	if (l3Branch !== undefined) {
+		const l3 = join([model, percent, l3Branch]);
+		if (l3 !== undefined) return finish(l3);
+	}
+
+	// L4：分支整段去掉（连 `name…` 都放不下）。
+	const l4 = join([model, percent]);
+	if (l4 !== undefined) return finish(l4);
+
+	// L5：模型段从尾部截断；连最小宽度都不到就整段丢，只留百分比。
+	const room = contentBudget - measure(percent) - measure(separator);
+	if (room >= MIN_MODEL_WIDTH) {
+		const l5 = join([truncate(model, room, ELLIPSIS), percent]);
+		if (l5 !== undefined) return finish(l5);
+	}
+	const bare = join([percent]);
+	return bare === undefined ? undefined : finish(bare);
 }
 
 function pinDiffStat(
@@ -390,6 +521,7 @@ function pinDiffStat(
 	source: StatuslineSource,
 	git: StatuslineGitSource,
 	state: StatuslineState,
+	usage: ContextReading | undefined,
 	width: number,
 	truncate: (text: string, width: number, ellipsis: string) => string,
 	measure: (text: string) => number,
@@ -400,7 +532,7 @@ function pinDiffStat(
 	const statWidth = measure(stat);
 	if (statWidth >= available) return undefined;
 	const head = truncate(
-		`${LEADING_INDENT}${formatMainLine(theme, source, git, state, { includeDiffStat: false })}`,
+		`${LEADING_INDENT}${joinSegments(theme, source, git, state, usage, { includeDiffStat: false })}`,
 		available - statWidth,
 		ELLIPSIS,
 	);
@@ -552,9 +684,19 @@ function formatModelSegment(
 }
 
 function formatContextSegment(theme: StatuslineTheme, usage: ContextReading | undefined): string {
+	return `${dim(theme, "Ctx")} ${formatContextPercent(theme, usage)}`;
+}
+
+/**
+ * 只画百分比读数（`0.0%` / `~42.0%` / `?`），不带 `Ctx ` 标签。
+ *
+ * 这是压缩阶梯 L3 用的形态（用户 2026-12-21 定）：标签是 4 列零信息，数字才是读数本身 ——
+ * 空间不够时丢标签、**数字保持一位小数**，绝不为了省列把 `70.0%` 压成 `70%` 或截成半截。
+ */
+function formatContextPercent(theme: StatuslineTheme, usage: ContextReading | undefined): string {
 	const percent = usage?.percent ?? null;
 	const percentText = percent === null ? "?" : `${usage?.estimated ? "~" : ""}${percent.toFixed(1)}%`;
-	return `${dim(theme, "Ctx")} ${theme.fg(contextColor(percent), percentText)}`;
+	return theme.fg(contextColor(percent), percentText);
 }
 
 /**

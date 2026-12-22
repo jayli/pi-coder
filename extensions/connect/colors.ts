@@ -1,5 +1,5 @@
 /**
- * connect 边框配色的纯逻辑：主色池、去重、排除 dim/muted、选空闲槽、
+ * connect 边框配色的纯逻辑：固定品牌优先级候选池、去重、排除 dim/muted、选空闲槽、
  * 全局登记表（`<connect dir>/colors.json`）的读写/残留清理/占用/释放。
  *
  * 刻意只依赖 Node stdlib + protocol.ts（不 import pi），全部可 `node --test` 直跑。
@@ -10,37 +10,14 @@ import path from "node:path";
 import { socketPathFor } from "./protocol.ts";
 
 /**
- * 主色槽位 = pi-theme-from-palette 的 22 个主色去掉背景槽 `selectedBg`（剩下的 21 个都是前景色，
- * 画在边框上可见）。`dim`/`muted` 本就不在列表里；若某套皮肤的主色槽解析出的色值等于当前
- * dim 或 muted，`buildColorPool` 会再排除。
+ * 连接边框配色候选（固定优先级）：warning → syntaxString（String 色）→ thinkingHigh（high 色）→
+ * accent。第一对建联占 warning，后续依次占用空闲候选；四个都被占用后才复用。
  */
-export const PRIMARY_COLOR_SLOTS = [
-	"accent",
-	"borderAccent",
-	"border",
-	"success",
-	"error",
-	"warning",
-	"toolTitle",
-	"mdHeading",
-	"mdLink",
-	"mdCode",
-	"mdListBullet",
-	"bashMode",
-	"syntaxComment",
-	"syntaxKeyword",
-	"syntaxFunction",
-	"syntaxVariable",
-	"syntaxString",
-	"syntaxNumber",
-	"syntaxType",
-	"syntaxOperator",
-	"syntaxPunctuation",
-] as const;
+export const BORDER_COLOR_SLOTS = ["warning", "syntaxString", "thinkingHigh", "accent"] as const;
 
-export type PrimaryColorSlot = (typeof PRIMARY_COLOR_SLOTS)[number];
+export type BorderColorSlot = (typeof BORDER_COLOR_SLOTS)[number];
 
-export type ColorPoolEntry = { slot: PrimaryColorSlot; color: string };
+export type ColorPoolEntry = { slot: BorderColorSlot; color: string };
 
 export type ColorAllocation = { slot: string; color: string; pair: [string, string]; pid?: number };
 
@@ -70,8 +47,8 @@ export function colorKey(value: unknown): string | undefined {
 }
 
 /**
- * 从当前主题的角色表（`ctx.ui.theme.colors`）解析主色池：按色值去重（保留先出现的槽），
- * 排除与 dim / muted 同值的槽。缺槽 / 值不可解析时跳过。
+ * 从当前主题的角色表（`ctx.ui.theme.colors`）解析配色池：按固定优先级排列、按色值去重
+ *（保留先出现的槽，即优先级高的槽）、排除与 dim / muted 同值的槽。缺槽 / 值不可解析时跳过。
  */
 export function buildColorPool(colors: unknown): ColorPoolEntry[] {
 	if (!colors || typeof colors !== "object") return [];
@@ -80,7 +57,7 @@ export function buildColorPool(colors: unknown): ColorPoolEntry[] {
 	const muted = colorKey(table.muted);
 	const seen = new Set<string>();
 	const pool: ColorPoolEntry[] = [];
-	for (const slot of PRIMARY_COLOR_SLOTS) {
+	for (const slot of BORDER_COLOR_SLOTS) {
 		const key = colorKey(table[slot]);
 		if (key === undefined || key === dim || key === muted) continue;
 		if (seen.has(key)) continue;
@@ -100,23 +77,36 @@ export function normalizePair(a: string, b: string): [string, string] {
 	return a <= b ? [a, b] : [b, a];
 }
 
+/** 一个候选槽已被多少条分配占用（按槽名或色值匹配都算占用；一条分配只计一次）。 */
+function allocationLoad(entry: ColorPoolEntry, allocations: ColorAllocation[]): number {
+	let count = 0;
+	for (const item of allocations) {
+		if (item.slot === entry.slot || item.color === entry.color) count += 1;
+	}
+	return count;
+}
+
 /**
- * 在没被占用的槽里随机挑一个（按槽名与色值都可能已占用 —— 换肤后同色不同槽也不给）。
- * 全部被占用或池为空时返回 undefined。
+ * 按固定优先级选配色：先按列表顺序取第一个未被占用的槽（按槽名与色值都算占用 ——
+ * 换肤后同色不同槽也不给）；全部被占用时，允许复用，取当前占用条数最少的槽（并列取列表靠前者）。
+ * 池为空时返回 undefined。
  */
-export function pickUnusedSlot(
-	pool: ColorPoolEntry[],
-	allocations: ColorAllocation[],
-	random: () => number = Math.random,
-): ColorPoolEntry | undefined {
+export function pickUnusedSlot(pool: ColorPoolEntry[], allocations: ColorAllocation[]): ColorPoolEntry | undefined {
 	if (pool.length === 0) return undefined;
 	const usedSlots = new Set(allocations.map((item) => item.slot));
 	const usedColors = new Set(allocations.map((item) => item.color));
 	const free = pool.filter((entry) => !usedSlots.has(entry.slot) && !usedColors.has(entry.color));
-	if (free.length === 0) return undefined;
-	const raw = Math.floor(random() * free.length);
-	const index = Number.isFinite(raw) ? Math.min(free.length - 1, Math.max(0, raw)) : 0;
-	return free[index];
+	if (free.length > 0) return free[0];
+	let best = pool[0]!;
+	let bestLoad = allocationLoad(best, allocations);
+	for (const entry of pool.slice(1)) {
+		const load = allocationLoad(entry, allocations);
+		if (load < bestLoad) {
+			best = entry;
+			bestLoad = load;
+		}
+	}
+	return best;
 }
 
 /** 读登记表：文件缺失 / 损坏 / 形状不对都返回空数组（容忍并逐项过滤）。 */
@@ -261,14 +251,14 @@ function withLock<T>(dir: string, fn: () => T): T {
 export type ReserveOptions = {
 	/** 某会话的 socket 是否还在；默认看 `<dir>/<id>.sock` 是否存在。 */
 	socketExists?: (sessionId: string) => boolean;
-	random?: () => number;
 	/** 某 pid 是否还活着；默认 `process.kill(pid, 0)`。 */
 	pidAlive?: (pid: number) => boolean;
 };
 
 /**
  * 发起方为自己的 pair 申请一个颜色（锁内完成）：读登记表 → 清理失效条目 → 已有同一 pair
- * 则复用 → 否则挑一个未占用槽写入 → 全部占用返回 undefined（不写新条目）。
+ * 且仍是候选列表里的槽则复用（同步为新皮肤下的色值）→ 否则按固定优先级挑一个写入。
+ * 候选全被占用时仍会挑占用最少的候选复用；只有池为空才返回 undefined。
  */
 export function reserveColor(
 	dir: string,
@@ -276,7 +266,7 @@ export function reserveColor(
 	pair: [string, string],
 	options: ReserveOptions = {},
 ): ColorAllocation | undefined {
-	const random = options.random ?? Math.random;
+	if (pool.length === 0) return undefined;
 	const socketExists = options.socketExists ?? ((id: string) => fs.existsSync(socketPathFor(dir, id)));
 	const pidAlive = options.pidAlive ?? isPidAlive;
 	return withLock(dir, () => {
@@ -285,15 +275,17 @@ export function reserveColor(
 		const normalizedPair = normalizePair(pair[0], pair[1]);
 		const existing = current.find((item) => pairKey(item.pair[0], item.pair[1]) === pairKey(...normalizedPair));
 		if (existing) {
-			// 清理后的表与文件不同步时落盘一次，把失效条目抹掉
-			if (current.length !== raw.length) writeAllocations(dir, current);
-			return existing;
+			const entry = pool.find((candidate) => candidate.slot === existing.slot);
+			if (entry) {
+				const refreshed: ColorAllocation = { ...existing, color: entry.color };
+				const next = refreshed.color === existing.color ? current : addAllocation(current, refreshed);
+				if (next !== current || current.length !== raw.length) writeAllocations(dir, next);
+				return refreshed;
+			}
 		}
-		const picked = pickUnusedSlot(pool, current, random);
-		if (!picked) {
-			if (current.length !== raw.length) writeAllocations(dir, current);
-			return undefined;
-		}
+		const others = current.filter((item) => pairKey(item.pair[0], item.pair[1]) !== pairKey(...normalizedPair));
+		const picked = pickUnusedSlot(pool, others);
+		if (!picked) return undefined;
 		const allocation: ColorAllocation = { slot: picked.slot, color: picked.color, pair: normalizedPair, pid: process.pid };
 		writeAllocations(dir, addAllocation(current, allocation));
 		return allocation;
