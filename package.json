@@ -1,6 +1,6 @@
 {
   "name": "@bachi/pi-coder",
-  "version": "2.6.12",
+  "version": "2.6.13",
   "description": "A complete Pi coding-agent environment: 46 TUI extensions, 5 themes, a theme-authoring skill and the global config files that make them work together.",
   "type": "module",
   "license": "MIT",
@@ -48,8 +48,7 @@
     ],
     "themes": [
       "./themes"
-    ],
-    "image": "https://cdn.jsdelivr.net/gh/jayli/pi-coder@main/assets/demo-server-https.gif"
+    ]
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

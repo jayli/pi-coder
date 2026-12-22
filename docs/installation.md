@@ -107,6 +107,8 @@ If you copied the shipped `config/settings.json`, both are already listed in its
 
 `superpowers` is a **pi package** carrying an extension plus 15 skills, and pi pulls it to `~/.pi/agent/git/github.com/jayli/superpowers/`. It replaces the older manual arrangement (skills copied into `~/.agents/skills/` and found by pi's native scan), so nothing needs copying by hand.
 
+Subagents are gone as of 2026-12-16 (upstream removed `pi-subagents`); the replacement is the bundled [`connect/`](extensions.md#connect--pairing-two-pi-sessions) extension — linked pi sessions, each a full session with its own context and tools, driven by `/link` and `/send`.
+
 Two extensions behave differently without them:
 
 - `web-search-tree` is a no-op without `pi-web-access` — its three tool blocks never appear.

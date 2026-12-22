@@ -2,6 +2,18 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
+## 2.6.13 — 2026-12-22
+
+Documentation only: the README and the docs now state that **subagents are gone and replaced by the subsession model** — linked pi sessions through [`connect/`](extensions/connect/) (`/link` / `/send`) — which has become the everyday, must-have replacement for subagent delegation. **No code change**: `package.json` moves 2.6.12 → **2.6.13**, extension count stays **46** and the suite stays **3246** tests.
+
+### Changed
+
+- **`README.md`** — the `## Sessions can talk to each other` section opens with a short paragraph stating that subagents are deleted outright and replaced by linked subsessions through `connect/` (each is a full pi session with its own context, tools and transcript — a peer rather than a spawned child), and the companion-packages line adds that subagents were removed and replaced by linked subsessions.
+- **`docs/extensions.md`** — the `connect/` section states that this is the replacement for subagent delegation as well as for `pi-intercom`.
+- **`docs/configuration.md`** — the `packages` row records that `pi-subagents` was dropped on 2026-12-16 and that `connect/`'s subsessions are its successor; the `subagents.*` paragraph says the same.
+- **`docs/installation.md`** — the companion-packages note adds that subagents were removed upstream and that `connect/` (this package) is the replacement.
+- **`package.json`** — `version` 2.6.12 → **2.6.13**.
+
 ## 2.6.12 — 2026-12-22
 
 Snapshot sync of the upstream `clients/pi` window `727c1fe..269d553` (five commits, 2026-12-21 → 2026-12-22), plus a README cleanup. Extension count unchanged at **46**; the suite moves **3211 → 3246** tests on the unflagged runner (flagged **3197 → 3214**). The window renames the session-linking commands, makes `/clear` keep the session, protects the statusline's context percentage, and fixes the assistant-message marker on **pi-tui 1.11.0** — the pi this machine now resolves.

@@ -19,6 +19,8 @@ This is a working setup, not a collection of demos. Every extension is used dail
 
 ## Sessions can talk to each other
 
+**Subagents are gone, replaced by subsessions through [`connect/`](extensions/connect/).** A linked session is a full pi session with its own context, tools and transcript, so it is a peer rather than a child that has to be spawned and reaped — it has become the everyday, must-have replacement for subagents.
+
 Two pi sessions on the same machine can be linked: `/link` lists the sessions in this directory that are actually reachable and pairs you with the one you pick, `/send <message>` hands a message to the peer, and its answer comes back into your session. Plain input always stays local, and the input box border takes a shared color while a pair is linked. Best used in [Rex](https://www.superlogical.com/rex), where the sessions sit side by side in their own windows.
 
 ## What it looks like
@@ -48,7 +50,7 @@ pi install npm:pi-web-access              # pi_web_search / fetch_content / sour
 pi install git:github.com/jayli/superpowers   # the skills the global AGENTS.md and plan mode refer to
 ```
 
-Both are already listed in the shipped `config/settings.json`'s `packages` array, which is what pi reads to install them. (`pi-subagents` was dropped upstream on 2026-12-16 along with `subagent-log-guard`, `below-editor-after-statusline` and `recap/subagents.ts`.)
+Both are already listed in the shipped `config/settings.json`'s `packages` array, which is what pi reads to install them. (`pi-subagents` was dropped upstream on 2026-12-16 along with `subagent-log-guard`, `below-editor-after-statusline` and `recap/subagents.ts`; subagents were removed outright and replaced by linked subsessions through [`connect/`](extensions/connect/).)
 
 **`superpowers` is a pi package, not a skills directory.** It carries both an extension (a one-time persistent injection of the `using-superpowers` bootstrap) and 15 skills (`brainstorming`, `systematic-debugging`, `test-driven-development`, `writing-plans`, …), and pi pulls it to `~/.pi/agent/git/github.com/jayli/superpowers/`. That **replaced** the older manual arrangement — skills copied into `~/.agents/skills/` and found by pi's native scan — so there is nothing to copy by hand any more. Two extensions behave differently without it: `plan-mode`'s brainstorming mutual-exclusion gate can never fire (it detects a `read` of a `brainstorming/SKILL.md` path), and `verify-loop`'s completion discipline has no `verification-before-completion` skill to point at.
 
