@@ -2,6 +2,17 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
+## 2.6.15 — 2026-12-23
+
+README rewrite and license change: the documentation now **leads with the Rex adaptation** and condenses the 46-extension reference into a categorized index pointing at [docs/extensions.md](docs/extensions.md), and the package switches from MIT to **MITNC-1.0** (the MIT + NO CLAUDE License, <https://github.com/the-shop/mitnc>). Extension count stays **46** and the suite stays **3246** tests.
+
+### Changed
+
+- **`README.md`** — restructured for readability: a badges line (MITNC-1.0 + npm) at the top, a one-line statement in the intro that **pi-coder is specially adapted for Rex and is at its best in the Rex terminal**, the `## Optimized for Rex` section kept as the headline adaptation pitch, clearer sections (`What it looks like`, `Install`, `What you get`, `Global config files`, `Requirements`, `Documentation`, `Development`, `License`), and the 46-row long-cell extension table split into four role-based tables (Tool rendering and diffs / TUI chrome / Workflow / Model and tooling) with one-line summaries; per-feature detail stays in [docs/extensions.md](docs/extensions.md). The environment-switch table is trimmed to the most-used switches, with the full table linked. Two stale entries fixed: the retired `PI_DESTRUCTIVE_GUARD` row is dropped and `PI_ASSISTANT_MESSAGE_BAR_COLOR`'s default corrected to `accent`.
+- **`LICENSE`** — replaced with the **MITNC-1.0** license text (Copyright (c) 2026 lijing00333 (jayli)), SPDX identifier `LicenseRef-MITNC-1.0`; it grants MIT-style rights to everyone **except Anthropic, PBC and its affiliates/pipelines**, with the text-and-data-mining opt-out.
+- **`package.json`** — `license` `MIT` → **`SEE LICENSE IN LICENSE`** (npm's metadata field for a custom license; the valid SPDX identifier is `LicenseRef-MITNC-1.0`), `version` 2.6.14 → **2.6.15**.
+- **`docs/development.md`** — the suggested license badge in the publishing section is now `License: MITNC-1.0` (shields.io red badge).
+
 ## 2.6.14 — 2026-12-23
 
 One file synced from the upstream `clients/pi` snapshot (`e870e88`): **`simple-task`'s task-line truncation marker changed from the three ASCII dots `...` to a single `…`** (matching the overflow glyph). Extension count stays **46**, the suite count is unchanged.

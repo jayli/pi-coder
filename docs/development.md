@@ -299,7 +299,7 @@ Once the package exists on npm, two optional additions become safe (they render 
 
    ```markdown
    ![npm](https://img.shields.io/npm/v/@bachi/pi-coder?style=for-the-badge)
-   ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)
+   ![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg?style=for-the-badge)
    ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-blue?style=for-the-badge)
    ```
 
