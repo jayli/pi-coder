@@ -2,6 +2,15 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
+## 2.6.14 — 2026-12-23
+
+One file synced from the upstream `clients/pi` snapshot (`e870e88`): **`simple-task`'s task-line truncation marker changed from the three ASCII dots `...` to a single `…`** (matching the overflow glyph). Extension count stays **46**, the suite count is unchanged.
+
+### Changed
+
+- **`extensions/simple-task/widget.ts`** — `GLYPHS.truncation` is now `"…"` (was `"..."`), and the header comment records the 2026-12-22 decision against pi-tasks' three-dot default. This is the marker `truncateToWidth` appends to a task row clipped at the terminal width.
+- **`package.json`** — `version` 2.6.13 → **2.6.14**.
+
 ## 2.6.13 — 2026-12-22
 
 Documentation only: the README and the docs now state that **subagents are gone and replaced by the subsession model** — linked pi sessions through [`connect/`](extensions/connect/) (`/link` / `/send`) — which has become the everyday, must-have replacement for subagent delegation. **No code change**: `package.json` moves 2.6.12 → **2.6.13**, extension count stays **46** and the suite stays **3246** tests.

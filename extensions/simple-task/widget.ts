@@ -9,8 +9,8 @@
  *   - 待办：无色符号（◻）+ 普通正文
  *   - 溢出：下方 `    … and N more`、上方 `    … N more`，dim
  *   - 视口大小 8（超过就开始折叠）；窗口跟随进度滚动（上面隐藏了更早的项时就出现上行折叠提示）：见 viewport.ts
- *   - 整行按终端宽度截断，截断标记用 "..."（三个 ASCII 点）而非 "…" ——
- *     这是 pi-tasks 的 `truncation` 默认值，注释里说明它是 pi-tui 自己的默认。
+ *   - 整行按终端宽度截断，截断标记用单个 "…"（2026-12-22 用户定；原为 pi-tasks
+ *     `truncation` 默认的三个 ASCII 点 "..."）。
  *
  * 颜色**全部走 theme.fg()**，一处硬编码颜色都没有 —— 所以跟着 pi 主题走，
  * 换主题就换配色，不需要改这里。
@@ -30,7 +30,7 @@ export const GLYPHS = {
 	inProgress: "◼",
 	done: "✔",
 	overflow: "…",
-	truncation: "...",
+	truncation: "…",
 } as const;
 
 /** pi-tasks 的星形 spinner 帧序列，原样沿用。 */
