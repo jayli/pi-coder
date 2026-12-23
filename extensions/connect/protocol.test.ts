@@ -36,13 +36,17 @@ test("socket 目录：PI_CONNECT_DIR 优先，否则 ~/.pi/agent/connect（路�
 	assert.equal(socketPathFor("/tmp/x", "sess-1"), path.join("/tmp/x", "sess-1.sock"));
 });
 
-test("encode / parse：三类合法消息往返一致", () => {
+test("encode / parse：四类合法消息往返一致", () => {
 	const cases = [
 		{ type: "hello", sessionId: "peer-1" },
 		{ type: "hello", sessionId: "peer-1", color: "accent" },
 		{ type: "message", id: "m1", from: "me", text: "hello\nworld" },
 		{ type: "reply", id: "m1", from: "peer-1", text: "done" },
 		{ type: "reply", id: "m2", from: "peer-1", error: "peer aborted the turn" },
+		{ type: "reject", id: "m3", from: "peer-1", reason: "not linked" },
+		{ type: "linkcheck", id: "c1", from: "peer-1", target: "me-2" },
+		{ type: "linkok", id: "c1", from: "me-2", linked: true },
+		{ type: "linkok", id: "c2", from: "me-2", linked: false },
 	] as const;
 	for (const message of cases) {
 		assert.deepEqual(parseWireMessage(encodeWireMessage(message).trim()), message);
@@ -73,6 +77,13 @@ test("parse：非法 JSON / 非对象 / 未知 type / 缺字段一律返回 unde
 	assert.equal(parseWireMessage(JSON.stringify({ type: "message", id: "", from: "a", text: "x" })), undefined);
 	assert.equal(parseWireMessage(JSON.stringify({ type: "message", id: "m", from: "a" })), undefined);
 	assert.equal(parseWireMessage(JSON.stringify({ type: "reply", id: "", from: "a", text: "x" })), undefined);
+	assert.equal(parseWireMessage(JSON.stringify({ type: "reject", id: "", from: "a", reason: "not linked" })), undefined);
+	assert.equal(parseWireMessage(JSON.stringify({ type: "reject", id: "m", from: "a" })), undefined);
+	assert.equal(parseWireMessage(JSON.stringify({ type: "reject", id: "m", from: "a", reason: "" })), undefined);
+	assert.equal(parseWireMessage(JSON.stringify({ type: "linkcheck", id: "", from: "a", target: "b" })), undefined);
+	assert.equal(parseWireMessage(JSON.stringify({ type: "linkcheck", id: "c", from: "a", target: "bad id" })), undefined);
+	assert.equal(parseWireMessage(JSON.stringify({ type: "linkok", id: "c", from: "a" })), undefined);
+	assert.equal(parseWireMessage(JSON.stringify({ type: "linkok", id: "c", from: "a", linked: "yes" })), undefined);
 	assert.equal(parseWireMessage(""), undefined);
 });
 

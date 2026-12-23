@@ -11,10 +11,19 @@
  *   - `/send <消息>`：发给当前 link 的会话；
  *   - `@<sessionID> <消息>`：发给指定会话（未连接时按需打开 socket，需目标在线）。
  *
- * 协议是 NDJSON（一行一个 JSON 对象），三类消息见 protocol.ts：
+ * 协议是 NDJSON（一行一个 JSON 对象），六类消息见 protocol.ts：
  *   - hello：建连后互发，确认彼此 session id；
  *   - message：把显式发送的文本发给对端；
- *   - reply：对端在 agent_settled 时取最后一条有效 assistant 文本回传。
+ *   - reply：对端在 agent_settled 时取最后一条有效 assistant 文本回传；
+ *   - reject：接收方拒收（未建链 / 发送者身份不符）时回给发送方；
+ *   - linkcheck / linkok：接收方**反连发送方自报的 socket**核实「你自己有没有一条指向我的活连接」。
+ *
+ * **接收侧授权（2026-12-23）**：任何同机进程都能连上这个 0600 socket（包括 agent 自己 spawn 的
+ * bash 脚本），所以「连得上」不等于「有权发消息」。入站 message 必须同时过三道门才投递：
+ * ① 已完成 hello 握手；② `message.from` 与 hello 报的 id 一致；③ 反连 `from` 的 socket 问
+ * linkcheck，对方答 linkok(linked=true) —— 即发送方进程**真的 /link 过本会话**。裸脚本能伪造
+ * 前两样，但它无法让发送方 pi 进程持有那条出站连接，第三样过不去。任一门不过：丢弃 + 回
+ * reject + 给接收方一条警告，绝不注入、绝不 triggerTurn。
  *
  * 连接期间输入框边框改为固定优先级颜色（见 colors.ts / border.ts）：warning → syntaxString
  * → thinkingHigh → accent，发起方从全局登记表（`<socket dir>/colors.json`）依次取第一个
@@ -39,15 +48,24 @@ import {
 	socketPathFor,
 	type HelloWireMessage,
 	type LineDecoder,
+	type LinkOkWireMessage,
 	type ReplyWireMessage,
 	type WireMessage,
 } from "./protocol.ts";
 import { buildColorPool, releaseColor, reserveColor } from "./colors.ts";
 import { installBorderOverride, type BorderEditorLike, type BorderThemeLike } from "./border.ts";
 import { listOnlineSessions, removeSessionMetadata, sessionMetadataPath, writeSessionMetadata } from "./sessions.ts";
+// link 标记的 status key 单一来源：statusline 那边 import 同一份常量来识别「有后台任务时让位」。
+import { STATUS_KEY } from "./status.ts";
 
 const CONNECT_CUSTOM_TYPE = "connect";
-const STATUS_KEY = "connect";
+
+/** 反连核实对端建链的超时（本地 Unix socket 正常亚毫秒级；超时按未建链拒收）。 */
+const LINK_CHECK_TIMEOUT_MS = 2000;
+
+/** 拒收理由（发给发送方的 reason，措辞进 pi 的错误帧，改动前复核重试词表）。 */
+const REJECT_NOT_LINKED = "not linked: peer has no outbound link to this session";
+const REJECT_SENDER_MISMATCH = "sender mismatch: message.from differs from hello session id";
 
 type Connection = {
 	socket: net.Socket;
@@ -56,6 +74,11 @@ type Connection = {
 	initiatedByUs: boolean;
 	/** 建连成功 / 已收到过对端数据之后才算 established；connect 失败本身不弹「已断开」。 */
 	established: boolean;
+	/**
+	 * 这条连接是否已握手、可以承载消息。出站：connect 成功即 true（主动 /link 就是授权动作）；
+	 * 入站：accept 时 false，收到对端 hello 才 true。探活连上就断、不发 hello ⇒ 永远 false。
+	 */
+	authorized: boolean;
 	closed: boolean;
 	/** 建立顺序（自增）：多条连接同屏时「最近建立」的那条决定边框色。 */
 	order: number;
@@ -277,9 +300,9 @@ export default function connectExtension(pi: ExtensionAPI): void {
 
 	const clearConnection = (connection: Connection, reason: string): void => {
 		if (connection.closed) return;
+		const wasActive = activeConnection === connection;
 		connection.closed = true;
 		connections.delete(connection);
-		const wasActive = activeConnection === connection;
 		if (wasActive) activeConnection = undefined;
 		// 该连接上还没回的请求：给本会话注入一条错误回复，避免永久等待。
 		const failed = [...pendingOutbound.entries()].filter(([, pending]) => pending.connection === connection);
@@ -303,35 +326,188 @@ export default function connectExtension(pi: ExtensionAPI): void {
 		updateStatus();
 	};
 
+	/** 本进程有没有一条指向 target 的、已握手的活出站连接（linkcheck 的判据）。 */
+	const hasOutboundLinkTo = (target: string): boolean => {
+		for (const item of connections) {
+			if (item.closed || item.socket.destroyed) continue;
+			if (!item.initiatedByUs || !item.authorized) continue;
+			if (item.peerSessionId === target) return true;
+		}
+		return false;
+	};
+
+	/**
+	 * 反连发送方自报的 socket，问它「你自己有没有一条指向我的活连接」。
+	 * 只有拿到 linkok(linked=true) 才算授权；连不上 / 超时 / 答 false 一律拒收。
+	 * 这条反连只发 linkcheck、不发 hello，所以对端不会把它当成建链。
+	 */
+	const verifyPeerLink = (peerId: string): Promise<boolean> => {
+		if (!sessionId || !isValidSessionId(peerId)) return Promise.resolve(false);
+		const dir = socketDir || resolveSocketDir();
+		const file = socketPathFor(dir, peerId);
+		if (!fs.existsSync(file)) return Promise.resolve(false);
+		return new Promise((resolve) => {
+			let settled = false;
+			let buffer = "";
+			const id = randomUUID();
+			const socket = net.createConnection({ path: file });
+			const finish = (ok: boolean): void => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				try {
+					socket.destroy();
+				} catch {
+					// ignore
+				}
+				resolve(ok);
+			};
+			const timer = setTimeout(() => finish(false), LINK_CHECK_TIMEOUT_MS);
+			timer.unref?.();
+			socket.on("data", (chunk) => {
+				buffer += chunk.toString("utf8");
+				let index = buffer.indexOf("\n");
+				while (index >= 0) {
+					const line = buffer.slice(0, index);
+					buffer = buffer.slice(index + 1);
+					const wire = parseWireMessage(line);
+					if (wire?.type === "linkok" && wire.id === id) return finish(wire.linked === true);
+					index = buffer.indexOf("\n");
+				}
+			});
+			socket.once("connect", () => {
+				try {
+					socket.write(encodeWireMessage({ type: "linkcheck", id, from: sessionId!, target: sessionId! }));
+				} catch {
+					finish(false);
+				}
+			});
+			socket.once("error", () => finish(false));
+			socket.once("close", () => finish(false));
+		});
+	};
+
+	/** 拒收一条入站消息：回 reject 帧 + 给接收方警告，绝不注入。 */
+	const rejectInbound = (connection: Connection, id: string, from: string, reason: string): void => {
+		try {
+			connection.socket.write(encodeWireMessage({ type: "reject", id, from: sessionId ?? "", reason }));
+		} catch {
+			// 对端已断开
+		}
+		notify(lastCtx, `connect: 拒收来自 ${from || "(unknown)"} 的消息（${reason}）`, "warning");
+	};
+
+	/**
+	 * 入站连接被核实为真建链后才登记：状态栏 / activeConnection / 通知。
+	 * 不能光凭 hello 就登记 —— 裸客户端只发一个 hello 就能占住 activeConnection，
+	 * 让随后真对端的 /link 抢不到位置，/send 发到假连接上（实测）。
+	 */
+	const adoptInboundConnection = (connection: Connection): void => {
+		if (connection.closed) return;
+		const peer = connection.peerSessionId ?? "peer";
+		if (!activeConnection || activeConnection.closed || activeConnection.socket.destroyed) {
+			activeConnection = connection;
+		}
+		notify(lastCtx, `link: ${peer} 已连接到本会话`, "info");
+		updateStatus();
+	};
+
+	/** 入站消息投递（三道门全过之后才跑到这里）。 */
+	const deliverInbound = (connection: Connection, wire: { id: string; from: string; text: string }): void => {
+		let branchLengthAtReceipt = 0;
+		try {
+			const branch = lastCtx?.sessionManager?.getBranch?.();
+			if (Array.isArray(branch)) branchLengthAtReceipt = branch.length;
+		} catch {
+			// stale ctx
+		}
+		inboundPending.push({ id: wire.id, connection, from: wire.from, branchLengthAtReceipt });
+		sendMessageSafe(
+			pi,
+			`**From session ${wire.from}**\n\n${wire.text}`,
+			{ kind: "message", id: wire.id, from: wire.from },
+			lastCtx,
+		);
+	};
+
 	const handleLine = (connection: Connection, line: string): void => {
 		const wire: WireMessage | undefined = parseWireMessage(line);
 		if (!wire) return;
 		if (wire.type === "hello") {
 			connection.peerSessionId = wire.sessionId;
 			connection.established = true;
+			connection.authorized = true;
 			if (wire.color && connection.colorSlot === undefined) {
 				// 发起方申请并随 hello 带来的槽位（或双方同时发起时对方先登记的那个）
 				connection.colorSlot = wire.color;
 				refreshBorder();
 			}
-			if (connection.initiatedByUs && activeConnection === connection) updateStatus();
+			if (!connection.initiatedByUs) {
+				// 入站握手：先反连核实对端真的 /link 过本会话，通过才登记。
+				// 不能光凭 hello 就登记 —— 裸客户端只发一个 hello 就能占住 activeConnection，
+				// 让随后真对端的 /link 抢不到位置，/send 发到假连接上（实测）。
+				const peerId = wire.sessionId;
+				void verifyPeerLink(peerId).then((linked) => {
+					if (connection.closed || !linked) return;
+					adoptInboundConnection(connection);
+				});
+				return;
+			}
+			updateStatus();
+			return;
+		}
+		if (wire.type === "linkcheck") {
+			// 对端在核实「本进程有没有指向它的活出站连接」。只答事实，不建链、不注入。
+			const answer: LinkOkWireMessage = {
+				type: "linkok",
+				id: wire.id,
+				from: sessionId ?? "",
+				linked: hasOutboundLinkTo(wire.from),
+			};
+			try {
+				connection.socket.write(encodeWireMessage(answer));
+			} catch {
+				// ignore
+			}
 			return;
 		}
 		if (wire.type === "message") {
-			let branchLengthAtReceipt = 0;
-			try {
-				const branch = lastCtx?.sessionManager?.getBranch?.();
-				if (Array.isArray(branch)) branchLengthAtReceipt = branch.length;
-			} catch {
-				// stale ctx
+			if (!connection.authorized) {
+				rejectInbound(connection, wire.id, wire.from, REJECT_NOT_LINKED);
+				return;
 			}
-			inboundPending.push({ id: wire.id, connection, from: wire.from, branchLengthAtReceipt });
+			if (wire.from !== connection.peerSessionId) {
+				rejectInbound(connection, wire.id, wire.from, REJECT_SENDER_MISMATCH);
+				return;
+			}
+			// 出站连接（本会话主动 /link 的）无需再核实；入站必须反连确认对端真的 link 过本会话。
+			if (connection.initiatedByUs) {
+				deliverInbound(connection, wire);
+				return;
+			}
+			const peerId = wire.from;
+			void verifyPeerLink(peerId).then((linked) => {
+				if (connection.closed) return;
+				if (!linked) {
+					rejectInbound(connection, wire.id, peerId, REJECT_NOT_LINKED);
+					return;
+				}
+				deliverInbound(connection, wire);
+			});
+			return;
+		}
+		if (wire.type === "reject") {
+			const pending = pendingOutbound.get(wire.id);
+			if (!pending) return;
+			pendingOutbound.delete(wire.id);
+			const from = wire.from?.trim() || pending.to;
 			sendMessageSafe(
 				pi,
-				`**From session ${wire.from}**\n\n${wire.text}`,
-				{ kind: "message", id: wire.id, from: wire.from },
+				`**Reply from session ${from} failed**: ${wire.reason}`,
+				{ kind: "reply-error", id: wire.id, from },
 				lastCtx,
 			);
+			updateStatus();
 			return;
 		}
 		if (wire.type === "reply") {
@@ -377,6 +553,7 @@ export default function connectExtension(pi: ExtensionAPI): void {
 			),
 			initiatedByUs,
 			established: !initiatedByUs,
+			authorized: initiatedByUs,
 			closed: false,
 			order: ++connectionSeq,
 		};
@@ -408,7 +585,6 @@ export default function connectExtension(pi: ExtensionAPI): void {
 	const closeActiveConnection = (reason: string): void => {
 		const connection = activeConnection;
 		if (!connection) return;
-		activeConnection = undefined;
 		clearConnection(connection, reason);
 		try {
 			connection.socket.destroy();
@@ -620,6 +796,7 @@ export default function connectExtension(pi: ExtensionAPI): void {
 				if (connection.closed) return finish(false);
 				connection.peerSessionId = targetId;
 				connection.established = true;
+				connection.authorized = true;
 				reserveConnectionColor(connection, targetId, ctx as ExtensionContext);
 				sendHello(connection);
 				notify(ctx, `link: 已连接到 ${targetId}`, "info");
@@ -650,7 +827,7 @@ export default function connectExtension(pi: ExtensionAPI): void {
 
 	/** 把一条显式发送的消息写到指定连接并登记等待回复；失败时清理并返回 false。 */
 	const sendMessageToConnection = (connection: Connection, text: string, ctx: ExtensionContext | undefined): boolean => {
-		if (connection.closed || connection.socket.destroyed) return false;
+		if (connection.closed || connection.socket.destroyed || !connection.authorized) return false;
 		const id = randomUUID();
 		pendingOutbound.set(id, { connection, to: connection.peerSessionId ?? "peer" });
 		try {

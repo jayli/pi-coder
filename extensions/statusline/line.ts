@@ -15,6 +15,9 @@ import { STATUS_KEY as BACKGROUND_DOCK_STATUS_KEY } from "../background-tasks/st
 import { REPORTING_LABEL, REPORTING_STATUS_KEY } from "../voice/status.ts";
 // rewind 的保留 status key：有后台任务在跑时，这条（`◆ N checkpoints`）从第二行让位（用户 2026-12-05 定）。
 import { STATUS_KEY as REWIND_STATUS_KEY } from "../rewind/status.ts";
+// connect 的保留 status key：link 标记（`→ <peer>`）与 checkpoints 同一个让位口径
+//（用户 2026-12-23 定：有后台任务就覆盖掉「连着哪个会话」）。
+import { STATUS_KEY as CONNECT_STATUS_KEY } from "../connect/status.ts";
 import { PROMPT_STATUS_KEY, WORKING_STATS_STATUS_KEY } from "../working-indicator/prompt-status.ts";
 
 /** pi 的 Theme.fg 子集（方法声明双变，真实 Theme 可直接赋值）。 */
@@ -78,7 +81,8 @@ export const SEPARATOR = " | ";
  * 原先用 `·`（U+00B7），理由是「dock 是每秒在变的进度，左边那半是定位信息」。用户 2026-12-13
  * 改成与段间同一个 ` | `：两个相邻的分隔符都是 `·` 时（`📁 ~/x · ⚙ bg_5 running … · cd …`）
  * 读起来像三个平级列表项，而 dock 的 id / 状态 / 时长 / 命令是一个整体。竖线把「定位信息」
- * 与「后台任务」分得开，dock 内部仍用 `·`。
+ * 与「后台任务」分得开，dock 内部仍用 `·`。上色与 `SEPARATOR` 同一个 `dim` 色槽：
+ * 拼接处必须包 `dim(theme, …)`，裸字符串会落在终端默认前景（白），比左边的段更抢眼。
  */
 export const DOCK_SEPARATOR = " | ";
 export const ELLIPSIS = "…";
@@ -219,8 +223,10 @@ function joinSegments(
  * 左侧读数增长到撞上时才右移、读数缩短不回跳；文本变化（如异步摘要替换较长的原文）后按新
  * 正文宽度重新贴右；所有内容都在本行内从尾部截断。
  *
- * **有 dock 时 `rewind` 的 `◆ N checkpoints` 让位**（用户 2026-12-05 定的规则：有任务就隐藏）：
- * 它是最能掉的那段信息（数值随时可看 `/rewind`），位置直接给 dock。
+ * **有 dock 时 `rewind` 的 `◆ N checkpoints` 与 `connect` 的 `→ <peer>` 一起让位**
+ *（用户 2026-12-05 定 checkpoints、2026-12-23 定 link 标记：有任务就隐藏，不按宽度决定）：
+ * 两者都是最能掉的那段信息（checkpoint 数随时可看 `/rewind`，连着谁看输入框边框色或 `/link`），
+ * 位置直接给 dock。
  *
  * `home` 非空时把扩展 status 里的 home 前缀缩成 `~`（`/Users/example/ttt/a` → `~/ttt/a`）：
  * 这条只作用于**没自带 ANSI** 的值 —— 发布侧自己着过色的文案属于它的版式，不动。
@@ -242,9 +248,9 @@ export function composeFooterLines(
 	const lines = [renderMainLine(theme, source, git, state, width, truncate, measure)];
 	const dockRows = readDockRows(git.getExtensionStatuses().get(BACKGROUND_DOCK_STATUS_KEY));
 	const dock = dockRows[0];
-	const statuses = formatExtensionStatuses(theme, git, { home, hideRewind: dock !== undefined });
+	const statuses = formatExtensionStatuses(theme, git, { home, hideForDock: dock !== undefined });
 	// 两半都空就不出第二行（与改这条之前一致：没有 status 也没有 dock 时只剩主行）。
-	const head = [statuses, dock].filter((part): part is string => Boolean(part)).join(DOCK_SEPARATOR);
+	const head = [statuses, dock].filter((part): part is string => Boolean(part)).join(dim(theme, DOCK_SEPARATOR));
 	if (head) lines.push(`${LEADING_INDENT}${head}`);
 	// dock 值剩下的行各自成行：footer 行里不能有换行，否则 pi 的
 	// 行宽计算会当成超宽行报错。行内缩进是发布侧的，这里只补 LEADING_INDENT。
@@ -415,10 +421,14 @@ const MIN_MODEL_WIDTH = 4;
  * | L2 | 同上，分支名带 `…` | 分支名：从尾部截断；**截到不足 `MIN_BRANCH_WIDTH` 就落到 L3** |
  * | L3 | `model \| x% \| ⌥ branch…` | `Ctx ` 标签（**数字保持一位小数**，只是少 4 列零信息标签），省下的列再给分支名一次机会 |
  * | L3b | `model \| x% \| name…` | 分支的 `⌥ ` 图标（2 列装饰）：剩下多少列全给名字，至少 1 列名字 + `…`（用户 2026-12-21 复报） |
- * | L4 | `model \| x%` | 分支：连 `name…` 都放不下（余量 ≤1 列）才整段丢 |
+ * | L3c | `🅼 id \| x% \| ⌥ branch…` | **模型后缀**（推理强度 + `/1M`）：只留 `🅼 <id>`，省下的列再给分支一次机会（先带图标、截不起再丢图标，用户 2026-12-23 定） |
+ * | L4 | `model \| x%` | 分支：连 L3c 的 `name…` 都放不下（余量 ≤1 列）才整段丢 |
  * | L5 | `model… \| x%` → `x%` | 模型段从尾部截断；预算不足 `MIN_MODEL_WIDTH` 就整段丢 |
  *
  * L2 先于 L3 是刻意的：标签丢了就认不出那个百分比是上下文，而截断分支名只损失名字的后半截。
+ * L3c 先于 L4 也是刻意的（用户 2026-12-23）：分支名尽量可见，哪怕只留一个缩略词 ——
+ * 模型后缀（`/xhigh/1M`）是每轮可变的档位与静态窗口属性，比「在哪个分支上」更能让位。
+ * 无后缀可折时（level/badge 都缺）bare==full，L3c 与 L3 同判、自动落空，零行为变化。
  * L5 是用户点名的最后一级 ——「如果空间还不够，就压缩 `deepseek-flash-qd/max/1M` 这个部分」。
  *
  * 计数钉在最右列、中间至少一格间隔（沿用 `pinDiffStat` 的预算口径）；不在 git 仓库时
@@ -502,7 +512,19 @@ function fitMainLine(
 		if (l3 !== undefined) return finish(l3);
 	}
 
-	// L4：分支整段去掉（连 `name…` 都放不下）。
+	// L3c：折模型后缀（去推理强度与 /1M），省下的列再给分支一次机会（用户 2026-12-23 定）。
+	// 仅当有分支时尝试；无后缀可折时 bare==full，与 L3 同判、自动落空。
+	if (branch !== null) {
+		const bareModel = formatModelSegment(theme, source, usage?.contextWindow, false);
+		const l3cPrefix = measure([bareModel, percent].join(separator));
+		const l3cBranch = fitBranch(l3cPrefix) ?? fitBranchCompact(l3cPrefix);
+		if (l3cBranch !== undefined) {
+			const l3c = join([bareModel, percent, l3cBranch]);
+			if (l3c !== undefined) return finish(l3c);
+		}
+	}
+
+	// L4：分支整段去掉（连 L3c 的 `name…` 都放不下）。
 	const l4 = join([model, percent]);
 	if (l4 !== undefined) return finish(l4);
 
@@ -553,8 +575,8 @@ function pinDiffStat(
  * （所以不占 5 条预算、也不在自己那行里被 cwd 挤掉），口播的 `reporting` 由主行
  * 末段渲染（`formatStateSegment`）—— 不跳过它们就会同一件事显示两遍。
  *
- * 第三个条件是动态的：**有 dock 时 `rewind` 的 `◆ N checkpoints` 也跳过**（`hideRewind`，
- * 用户 2026-12-05 定：有任务就隐藏），把位置腾给 dock。
+ * 第三个条件是动态的：**有 dock 时 `rewind` 的 `◆ N checkpoints` 与 `connect` 的 `→ <peer>`
+ * 都跳过**（`hideForDock`，用户 2026-12-05 / 2026-12-23 定：有任务就隐藏），把位置腾给 dock。
  */
 export function formatExtensionStatuses(
 	theme: StatuslineTheme,
@@ -568,7 +590,7 @@ export function formatExtensionStatuses(
 			key !== REPORTING_STATUS_KEY &&
 			key !== PROMPT_STATUS_KEY &&
 			key !== WORKING_STATS_STATUS_KEY &&
-			!(options.hideRewind && key === REWIND_STATUS_KEY) &&
+			!(options.hideForDock && DOCK_YIELDING_STATUS_KEYS.has(key)) &&
 			value.trim().length > 0,
 	);
 
@@ -609,12 +631,18 @@ function formatCwdStatus(theme: StatuslineTheme, text: string): string {
 	return `${theme.fg("muted", icon)}${spacing}${theme.fg("syntaxString", path)}`;
 }
 
+/**
+ * 有后台任务 dock 时从第二行让位的保留键（用户 2026-12-05 定 checkpoints、2026-12-23 定 link）。
+ * 两者都是「随时能从别处查到」的定位信息，而 dock 是每秒在变的进度，所以位置给它。
+ */
+const DOCK_YIELDING_STATUS_KEYS: ReadonlySet<string> = new Set([REWIND_STATUS_KEY, CONNECT_STATUS_KEY]);
+
 /** `formatExtensionStatuses` 的可选项（两个都是用户 2026-12-05 要的行为）。 */
 export interface ExtensionStatusOptions {
 	/** home 目录（`""` / 缺省 = 不做 `~` 缩写）。 */
 	home?: string;
-	/** 跳过 rewind 的 `◆ N checkpoints`（有后台任务 dock 时用）。 */
-	hideRewind?: boolean;
+	/** 跳过给 dock 让位的那几条（`◆ N checkpoints` 与 `→ <peer>`；有后台任务 dock 时用）。 */
+	hideForDock?: boolean;
 }
 
 /**
@@ -662,13 +690,21 @@ export function formatContextWindowBadge(contextWindow: number | undefined): str
 	return `${text}M`;
 }
 
-/** 模型图标 + id + 推理强度 + 上下文窗口：`🅼 qwen3.8-flash/max/1M`。 */
+/**
+ * 模型图标 + id + 推理强度 + 上下文窗口：`🅼 qwen3.8-flash/max/1M`。
+ *
+ * `includeSuffix = false` 时只画 `🅼 <id>`（折掉推理强度与 `/1M` 徽标）—— 压缩阶梯 L3c
+ * 用这个形态把省下的列让给分支名（用户 2026-12-23 定）。色槽不变：图标 `dim`、id `accent`。
+ */
 function formatModelSegment(
 	theme: StatuslineTheme,
 	source: StatuslineSource,
 	contextWindow: number | undefined,
+	includeSuffix = true,
 ): string {
 	const id = readModel(source)?.id ?? "no-model";
+	const head = `${dim(theme, MODEL_ICON)} ${theme.fg("accent", id)}`;
+	if (!includeSuffix) return head;
 	const level = readThinkingLevel(source);
 	const badge = formatContextWindowBadge(contextWindow);
 	// 推理强度走 `mdCode`（行内代码色，用户 2026-10-22 定）：它是**可变的值**，不该和模型名
@@ -680,7 +716,7 @@ function formatModelSegment(
 	]
 		.filter((part): part is string => Boolean(part))
 		.join("");
-	return `${dim(theme, MODEL_ICON)} ${theme.fg("accent", id)}${suffix}`;
+	return `${head}${suffix}`;
 }
 
 function formatContextSegment(theme: StatuslineTheme, usage: ContextReading | undefined): string {

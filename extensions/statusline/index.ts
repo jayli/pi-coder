@@ -12,6 +12,7 @@
  *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ⌥ main (+0 -0) | thinking   ← 生成中
  *   🅼 qwen3.8-flash/xhigh | Ctx 0.0% | ⌥ no git                   ← 不在 git 仓库
  *   🅼 deepseek-flash-qd/max/1M | Ctx 6.3% | ⌥ feat/kv9-carbine… (+3 -23)  ← 分支名太长时
+ *   🅼 Qwen4-Max-Qoder | 27.4% | main (+8104 -6056)                ← 窄预算折模型后缀保分支（L3c）
  *   🅼 qwen3.8-flash/xhigh | Ctx ~6.2% | ⌥ main (+0 -0)            ← 压缩后本地估算（`~`）
  *   🅼 qwen3.8-flash/xhigh | Ctx ? | ⌥ main (+0 -0)                ← 连估算都拿不到
  *

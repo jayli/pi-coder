@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -203,6 +204,54 @@ interface Instance {
 	messages: () => SentMessage[];
 	start: () => Promise<void>;
 	shutdown: () => Promise<void>;
+}
+
+/**
+ * 裸 socket 客户端：完全不走 /link 与 /send，直接连对端 socket 手写帧
+ *（复刻 2026-12-23 事故里 agent 自己写的 /tmp/send-review.mjs）。
+ */
+interface RawClient {
+	frames: Array<Record<string, unknown>>;
+	send: (message: Record<string, unknown>) => void;
+	close: () => void;
+}
+
+async function rawClient(socketFile: string): Promise<RawClient> {
+	const frames: Array<Record<string, unknown>> = [];
+	const socket = net.createConnection({ path: socketFile });
+	let buffer = "";
+	socket.on("data", (chunk) => {
+		buffer += chunk.toString("utf8");
+		let index = buffer.indexOf("\n");
+		while (index >= 0) {
+			const line = buffer.slice(0, index);
+			buffer = buffer.slice(index + 1);
+			if (line.trim()) {
+				try {
+					frames.push(JSON.parse(line) as Record<string, unknown>);
+				} catch {
+					// 非 JSON 行忽略
+				}
+			}
+			index = buffer.indexOf("\n");
+		}
+	});
+	socket.on("error", () => {
+		// 对端断开：不当错误
+	});
+	await new Promise<void>((resolve, reject) => {
+		socket.once("connect", () => resolve());
+		socket.once("error", reject);
+	});
+	return {
+		frames,
+		send: (message) => {
+			socket.write(`${JSON.stringify(message)}\n`);
+		},
+		close: () => {
+			socket.destroy();
+		},
+	};
 }
 
 function makeInstance(
@@ -577,6 +626,124 @@ test("对端 aborted / error 时回传 error，不把半截文本当回复", asy
 		assert.equal(reply.message.content.includes("半截"), false);
 	} finally {
 		await cleanup();
+	}
+});
+
+test("未建链的裸 socket 客户端（复刻事故脚本：hello 报真 id + from 一致）：接收方零注入、回 reject、有警告", async () => {
+	const { peer, workspace, cleanup } = await setupPair();
+	const raw = await rawClient(path.join(workspace.dir, "peer-2.sock"));
+	try {
+		// 事故脚本发的就是这两帧：hello 报自己的真 session id，message 的 from 与它一致。
+		// 发送方（caller）从未 /link peer，所以反连核实时它必须答「没有」。
+		raw.send({ type: "hello", sessionId: "caller-1" });
+		raw.send({ type: "message", id: "rogue-1", from: "caller-1", text: "未经链接的注入" });
+		const rejected = await waitFor(() => raw.frames.find((frame) => frame.type === "reject"));
+		assert.equal(rejected.id, "rogue-1");
+		assert.equal(typeof rejected.reason, "string");
+		assert.equal(peer.messages().length, 0, "未建链的消息绝不能注入接收方");
+		assert.ok(peer.ctx.notifies.some((item) => item.level === "warning"), "拒收要给接收方一条警告");
+	} finally {
+		raw.close();
+		await cleanup();
+	}
+});
+
+test("裸客户端不发 hello 直接发 message：同样拒收（未握手）", async () => {
+	const { peer, workspace, cleanup } = await setupPair();
+	const raw = await rawClient(path.join(workspace.dir, "peer-2.sock"));
+	try {
+		raw.send({ type: "message", id: "rogue-2", from: "caller-1", text: "无 hello" });
+		const rejected = await waitFor(() => raw.frames.find((frame) => frame.type === "reject"));
+		assert.equal(rejected.id, "rogue-2");
+		assert.equal(peer.messages().length, 0);
+	} finally {
+		raw.close();
+		await cleanup();
+	}
+});
+
+test("hello 报 A 但 message 的 from 写成 B：拒收，reason 点名身份不符", async () => {
+	const { caller, peer, workspace, cleanup } = await setupPair();
+	try {
+		// caller 真的 /link 了 peer（这条连接合法），但另开一条裸连接冒充第三方
+		await caller.extension.commands.get("link")("peer-2", caller.ctx.ctx);
+		await waitFor(() => caller.ctx.statuses.get("connect") === "→ peer-2");
+		const raw = await rawClient(path.join(workspace.dir, "peer-2.sock"));
+		try {
+			raw.send({ type: "hello", sessionId: "caller-1" });
+			raw.send({ type: "message", id: "rogue-3", from: "forged-id", text: "伪造发送者" });
+			const rejected = await waitFor(() => raw.frames.find((frame) => frame.type === "reject" && frame.id === "rogue-3"));
+			assert.ok(String(rejected.reason).includes("mismatch"), `reason 应点名身份不符，实际：${rejected.reason}`);
+			assert.equal(peer.messages().length, 0);
+		} finally {
+			raw.close();
+		}
+	} finally {
+		await cleanup();
+	}
+});
+
+test("裸客户端只发 hello 不能占位：不登记连接、不弹通知，真对端随后 /link 仍能正常互发", async () => {
+	const { peer, workspace, cleanup } = await setupPair();
+	const raw = await rawClient(path.join(workspace.dir, "peer-2.sock"));
+	try {
+		raw.send({ type: "hello", sessionId: "caller-1" });
+		await sleep(150);
+		assert.equal(peer.ctx.statuses.get("connect"), undefined, "未核实的 hello 不得把接收方置为已连接");
+		assert.equal(peer.ctx.notifies.length, 0, "未核实的 hello 不得弹建链通知");
+		assert.equal(peer.messages().length, 0);
+	} finally {
+		raw.close();
+		await cleanup();
+	}
+});
+
+test("对端主动 /link 我之后：我这边算已连接，能用 /send 主动发回去", async () => {
+	const { caller, peer, cleanup } = await setupPair();
+	try {
+		await caller.extension.commands.get("link")("peer-2", caller.ctx.ctx);
+		// 入站握手完成后，接收方状态栏应显示已连接，并有一条入站建链通知
+		await waitFor(() => peer.ctx.statuses.get("connect") === "→ caller-1");
+		assert.ok(peer.ctx.notifies.some((item) => item.message.includes("caller-1") && item.message.includes("已连接到本会话")));
+		await peer.extension.commands.get("send")("我主动发回给你", peer.ctx.ctx);
+		const received = await waitFor(() =>
+			caller.messages().find((item) => item.message.customType === "connect" && item.message.content.includes("我主动发回给你")),
+		);
+		assert.ok(received.message.content.includes("From session peer-2"));
+	} finally {
+		await cleanup();
+	}
+});
+
+test("@其他 id 顶掉旧 link：旧对端收到断开通知，且不再收到后续消息", async () => {
+	const workspace = makeWorkspace();
+	process.env.PI_CONNECT_DIR = workspace.dir;
+	const a = makeInstance("swap-a");
+	const b = makeInstance("swap-b");
+	const c = makeInstance("swap-c");
+	try {
+		for (const inst of [a, b, c]) await inst.start();
+		for (const id of ["swap-b", "swap-c"]) {
+			await waitFor(() => fs.existsSync(path.join(workspace.dir, `${id}.sock`)));
+		}
+		await a.extension.commands.get("link")("swap-b", a.ctx.ctx);
+		await waitFor(() => a.ctx.statuses.get("connect") === "→ swap-b");
+		// 旧对端的入站登记走异步反连核实，等它真的知道自己被 link 了再切换
+		await waitFor(() => b.ctx.statuses.get("connect") === "→ swap-a");
+		await emit(a.extension, "input", { type: "input", text: "@swap-c 发给 c", source: "interactive" }, a.ctx.ctx);
+		await waitFor(() => a.ctx.statuses.get("connect") === "→ swap-c (waiting)");
+		assert.ok(
+			a.ctx.notifies.some((item) => item.message.includes("swap-b") && item.message.includes("已断开")),
+			"顶掉旧 link 必须给断开通知",
+		);
+		// 旧对端的断开通知走异步 socket close 事件，等它到达
+		await waitFor(() => b.ctx.notifies.some((item) => item.message.includes("已断开")));
+		await waitFor(() => c.messages().some((item) => item.message.content.includes("发给 c")));
+		assert.equal(b.messages().length, 0, "旧对端不该收到任何消息");
+	} finally {
+		for (const inst of [a, b, c]) await inst.shutdown();
+		delete process.env.PI_CONNECT_DIR;
+		workspace.cleanup();
 	}
 });
 

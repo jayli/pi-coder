@@ -61,14 +61,17 @@
  * 多行折成一句（行间按两侧字符决定补不补空格，CJK 折行处不插空格）、缩进 / 制表符 /
  * 连续空格折叠、ANSI 转义与零宽字符剥掉、Markdown 排版噪声（列表符号 / 引用 / 标题 /
  * 代码围栏标记行）剥掉 —— 截断针对整段而不只是第一行。几个要点：
- *   - 提示词从 `input` 事件捕获（"Fired when user input is received, before
- *     agent processing"）：普通消息就是用户敲的原文，skill / 模板命令是展开前的
- *     原始命令行。**扩展命令（如 /init）例外** —— pi 在 `input` 事件之前就把
- *     原始命令行消费掉了（`agent-session.prompt()` 先走
- *     `_tryExecuteExtensionCommand`，命中即 return），扩展能看到的只有命令
- *     handler 经 `sendUserMessage` 发出的那段提示词，所以 /init 显示的是它
- *     构造的提示词压平后的前排字符而不是 "/init …"。
- *   - 压平在 `input` 事件里**算一次并缓存**（`promptText`），不在每次 refresh 里重算 ——
+ *   - 提示词有**两个捕获口**（共用同一个 `applyPrompt`）：
+ *     - `input` 事件（"Fired when user input is received, before agent processing"）：
+ *       普通消息就是用户敲的原文，skill / 模板命令是展开前的原始命令行。**扩展命令
+ *       （如 /init）例外** —— pi 在 `input` 事件之前就把原始命令行消费掉了
+ *       （`agent-session.prompt()` 先走 `_tryExecuteExtensionCommand`，命中即 return），
+ *       扩展能看到的只有命令 handler 经 `sendUserMessage` 发出的那段提示词，所以 /init
+ *       显示的是它构造的提示词压平后的前排字符而不是 "/init …"。
+ *     - `message_start` 事件（**只看 `role === "custom"` 且 `display !== false`**）：补
+ *       `pi.sendMessage(..., { triggerTurn: true })` 这条**不发 `input`** 的路 —— `/send`
+ *       的对端接收、connect 的 reply 回注等。根因与取舍见那个 handler 上方的注释。
+ *   - 压平在捕获时**算一次并缓存**（`promptText`），不在每次 refresh 里重算 ——
  *     refresh 每个流式 delta 都会跑，几十 KB 的粘贴不能每次都重新扫一遍。
  *   - 流式中 steer / followUp 也会触发 `input`，摘要跟着更新成最新一条指令。
  *   - **长提示词会异步请模型压成一句话**（`summary-request.ts` 决策 / 提示词 / 清洗，
@@ -701,6 +704,13 @@ export default function (pi: ExtensionAPI) {
 	let promptSeq = 0;
 	/** 上一次 `input` 的原文，用来吃掉同一条消息的重复 `input` 事件（见 `input` 处理里）。 */
 	let lastInputText: string | null = null;
+	/**
+	 * 上一次被 `message_start` 捕获的 custom 消息文本（去重键）。同一个 custom 消息理论上
+	 * 只发一次 `message_start`，但重试 / 队列重放路径下不能假设，所以照样按文本去重 ——
+	 * 重复触发会让 `applyPrompt` 作废在飞的摘要请求重来（`input` 侧同一个理由）。
+	 * `agent_settled` / `session_shutdown` 与 `lastInputText` 一起清掉。
+	 */
+	let lastMessageStartText: string | null = null;
 	/** 在飞的摘要请求；`abort()` 停掉它（新提示词 / 回合结束 / 会话关掉）。 */
 	let summaryAbort: AbortController | null = null;
 	/**
@@ -1554,6 +1564,36 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	/**
+	 * 把一条提示词交给摘要管线（`input` 与 `message_start` 两个捕获口共用）。
+	 *
+	 * 做的事固定五步：换序号 → 作废在飞的摘要请求与旧摘要 → 压平并缓存原文 → 发布给
+	 * statusline / 标题栏 → 放得下就直出、放不下（或它是延续短语）就异步请模型压一句。
+	 * 两个捕获口只在**去重**上不同（各自维护 `lastInputText` / `lastMessageStartText`），
+	 * 语义完全一致 —— 「只要有任务在跑就有提示词，不管它从哪来」。
+	 */
+	function applyPrompt(text: string, ctx: ExtensionContext): void {
+		promptSeq += 1;
+		cancelSummaryRequest();
+		promptSummaryText = null;
+		promptText = SUMMARY_ENABLED ? flattenPrompt(text) : null;
+		syncPromptStatus(ctx);
+		// 回合进行中的 steer / followUp：标题跟着新指令走；回合外的提示词等 agent_start 再写。
+		if (turnStartedAt !== null) syncTerminalTitle(ctx, activePromptText());
+		if (SUMMARY_LLM_ENABLED && promptText !== null && promptText !== "") {
+			// 延续短语（`继续` / `ok` / `go ahead` …）单独看没有任务语义：带上上一任务的
+			// 上下文（上一回合的摘要优先，没有则退回分支里上一条 user 消息）让模型融合成
+			// 一句。上下文两者都拿不到时退回现状（短语原样显示，不发请求）。
+			const continuationContext =
+				SUMMARY_CONTINUATION_ENABLED && isContinuationPhrase(text)
+					? lastTurnSummary ?? previousUserPromptText(ctx)
+					: undefined;
+			if (continuationContext !== null) {
+				requestPromptSummary(ctx, promptText, promptSeq, 0, continuationContext);
+			}
+		}
+	}
+
 	pi.on("input", async (event, ctx) => {
 		// 在 agent 处理前触发：普通消息是用户原文，skill/模板命令是展开前的原始
 		// 命令行，扩展命令的 sendUserMessage 也会再触发一次（source=extension）。
@@ -1564,25 +1604,43 @@ export default function (pi: ExtensionAPI) {
 		// 走两次 `input`，第二次不该把在飞的摘要请求作废重来。
 		if (event.text === lastInputText) return;
 		lastInputText = event.text;
-		promptSeq += 1;
-		cancelSummaryRequest();
-		promptSummaryText = null;
-		promptText = SUMMARY_ENABLED ? flattenPrompt(event.text) : null;
-		syncPromptStatus(ctx);
-		// 回合进行中的 steer / followUp：标题跟着新指令走；回合外的 input 等 agent_start 再写。
-		if (turnStartedAt !== null) syncTerminalTitle(ctx, activePromptText());
-		if (SUMMARY_LLM_ENABLED && promptText !== null && promptText !== "") {
-			// 延续短语（`继续` / `ok` / `go ahead` …）单独看没有任务语义：带上上一任务的
-			// 上下文（上一回合的摘要优先，没有则退回分支里上一条 user 消息）让模型融合成
-			// 一句。上下文两者都拿不到时退回现状（短语原样显示，不发请求）。
-			const continuationContext =
-				SUMMARY_CONTINUATION_ENABLED && isContinuationPhrase(event.text)
-					? lastTurnSummary ?? previousUserPromptText(ctx)
-					: undefined;
-			if (continuationContext !== null) {
-				requestPromptSummary(ctx, promptText, promptSeq, 0, continuationContext);
-			}
-		}
+		applyPrompt(event.text, ctx);
+	});
+
+	/**
+	 * `pi.sendMessage(..., { triggerTurn: true })` 送来的任务（`/send` 的对端接收、
+	 * connect 的 reply 回注等）**不发 `input` 事件** —— pi 的 `sendCustomMessage` 直接走
+	 * `_startRun({ messageType: "custom" })` 或 `agent.followUp()`，两条路都不经过
+	 * `prompt()`，所以上面那个 `input` 捕获口看不到它们。2026-12-22 实测：这类任务在
+	 * statusline 第三行只剩占位 `…`、标题栏退回 pi 原标题。
+	 *
+	 * 补这个口而不是去给每个 `sendMessage` 使用者加钩子：agent loop 对**每一条真正进入
+	 * 执行流的消息**都发一次 `message_start`（`runAgentLoop` 对 `initialMessages`、内层
+	 * 循环对 `preparedMessages + pendingMessages` 各发一次），无论它起于用户敲字、
+	 * `sendUserMessage`、还是 `sendMessage` 的 triggerTurn / 排队投递 —— 是唯一能同时覆盖
+	 * 空闲触发与流式中排队两条路的统一入口。
+	 *
+	 * 只认 `role === "custom"`：`role: "user"` 的消息**必然**先走过 `input`（`prompt()` /
+	 * `sendUserMessage()` / `steer()` / `followUp()` 全都过 `_runInputHandlers`），
+	 * 再接一次会拿到展开后的文本（skill / 模板命令与 `input` 的原文不同），把在飞的
+	 * 摘要请求作废重来 —— 那是退步不是补漏。`assistant` / `toolResult` / `system` /
+	 * `bashExecution` / `branchSummary` / `compactionSummary` 都不是任务指令，一律跳过。
+	 *
+	 * `display === false` 的 custom 消息也跳过：它们是 `before_agent_start` 注入的**上下文**
+	 * （core-rules 的规则正文、simple-task 的清单、plan-mode 的说明），由 `_prepareRun` 排在
+	 * 真正的任务消息**之后**拼进同一批 —— 不排除的话每轮的最后一条 `message_start` 都是一段
+	 * 记忆索引，摘要会被它盖掉。显式 `display: false` 才算注入（未声明 `display` 的照常算）。
+	 */
+	pi.on("message_start", async (event, ctx) => {
+		const message = event.message as
+			| { role?: unknown; content?: unknown; display?: unknown }
+			| undefined;
+		if (message?.role !== "custom") return;
+		if (message.display === false) return;
+		const text = textFromContent(message.content);
+		if (text === "" || text === lastMessageStartText) return;
+		lastMessageStartText = text;
+		applyPrompt(text, ctx);
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
@@ -1699,6 +1757,7 @@ export default function (pi: ExtensionAPI) {
 		promptText = null;
 		promptSummaryText = null;
 		lastInputText = null;
+		lastMessageStartText = null;
 		try {
 			ctx.ui.setWorkingMessage(); // 无参 = 恢复 pi 默认文案
 		} catch {
@@ -1752,5 +1811,6 @@ export default function (pi: ExtensionAPI) {
 		// 去重键也要清：新会话里用户可能又敲一条与上一会话最后一条完全相同的提示词，
 		// 留着旧值会把它当成「重复的 input」直接跳过。
 		lastInputText = null;
+		lastMessageStartText = null;
 	});
 }

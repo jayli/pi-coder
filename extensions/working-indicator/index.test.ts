@@ -2109,3 +2109,199 @@ test("非 TUI（print / json / rpc）不写终端标题栏", { skip, timeout: 30
 		workspace.cleanup();
 	}
 });
+
+// ── `message_start` 捕获口（2026-12-22：`/send` 等 `pi.sendMessage` 任务不发 `input` 事件） ──
+
+/**
+ * `pi.sendMessage(..., { triggerTurn: true })` 送来的任务在接收端**不发 `input` 事件** ——
+ * pi 的 `sendCustomMessage` 直接走 `_startRun({ messageType: "custom" })` 或
+ * `agent.followUp()`，两条路都不经过 `prompt()`。所以本组用例**只驱动 `message_start`**，
+ * 不碰 `input`：那正是修复前会静默丢掉的那条路。
+ */
+function messageStartOf(extension: LoadedExtension): Handler {
+	const handler = extension.handlers.get("message_start")?.[0];
+	assert.ok(handler, "应该注册了 message_start");
+	return handler;
+}
+
+/** 一条 `role: "custom"` 的 `message_start` 事件（`/send` 送到对端的就是这个形状）。 */
+function customMessageEvent(content: string, display: boolean = true): unknown {
+	return { type: "message_start", message: { role: "custom", customType: "connect", content, display } };
+}
+
+test("sendMessage 触发的任务也出摘要：只走 message_start 也能发布 Prompt 状态与标题栏", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { agentStart, agentSettled, shutdown } = handlersOf(extension);
+		const messageStart = messageStartOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0, titles: [] };
+		const ctx = createContext(recorder, { cwd: "/Users/example/litellm-any" });
+
+		// 空闲时 `/send` 的对端走 `_startRun({ messageType: "custom" })`：先 message_start，
+		// 再 agent_start —— 整个过程一次 `input` 都不发。
+		await messageStart(customMessageEvent("**From session abc123**\n\n修一下 statusline 第三行的摘要"), ctx);
+		await agentStart({}, ctx);
+
+		assert.ok(
+			promptStatusOf(recorder).includes("修一下 statusline 第三行的摘要"),
+			"statusline 第三行应拿到 sendMessage 任务的 Prompt",
+		);
+		assert.ok(
+			latestTitle(recorder).includes("修一下 statusline 第三行的摘要"),
+			"标题栏应带上 sendMessage 任务的 Prompt",
+		);
+		// `**From session abc123**` + 正文压平后约 54 列，超 38 列触发线 → 该发一次请求。
+		await waitFor(() => recorder.completes.length === 1, "超宽的 sendMessage 任务应发一次摘要请求");
+
+		await agentSettled({}, ctx);
+		assert.equal(recorder.statuses?.has(PROMPT_STATUS_KEY), false, "回合结束照常清掉");
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("sendMessage 送来的长任务异步请求一次摘要，回来后顶掉原文", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { agentStart, shutdown } = handlersOf(extension);
+		const messageStart = messageStartOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0, titles: [] };
+		const ctx = createContext(recorder, { cwd: "/Users/example/litellm-any" });
+
+		await messageStart(customMessageEvent(`**From session abc123**\n\n${LONG_PROMPT}`), ctx);
+		await agentStart({}, ctx);
+		await waitFor(() => recorder.completes.length === 1, "长任务应发一次摘要请求");
+		const call = recorder.completes[0];
+		assert.ok(call);
+		assert.ok(call.prompt.includes("帮我优化一下 working 行尾的提示词摘要"), "请求里带整段压平后的原文");
+
+		call.resolve("把 /send 送来的长任务压成一句话");
+		await waitFor(
+			() => promptStatusOf(recorder) === "把 /send 送来的长任务压成一句话",
+			"statusline 换上模型摘要",
+		);
+		await waitFor(
+			() => latestTitle(recorder) === "π - litellm-any - 把 /send 送来的长任务压成一句话",
+			"标题栏同步换上模型摘要",
+		);
+
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("流式中排队的 sendMessage 消息（followUp）同样出摘要", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, shutdown } = handlersOf(extension);
+		const messageStart = messageStartOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+
+		// 第一轮用户输入正常走 input；随后对端的消息在回合内排队（`agent.followUp`），
+		// 轮到它时 agent loop 才发 message_start。
+		await input({ text: "先看看这个仓库", source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+		await messageStart(customMessageEvent("**From session abc123**\n\n再跑一遍测试"), ctx);
+
+		assert.ok(promptStatusOf(recorder).includes("再跑一遍测试"), "摘要跟着更新成最新一条指令");
+		assert.equal(recorder.completes.length, 0, "短提示词不请求");
+
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("message_start 只认 custom 角色；display:false 的注入上下文与非任务角色一律跳过", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, shutdown } = handlersOf(extension);
+		const messageStart = messageStartOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+
+		await input({ text: "真实任务在这里", source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+		const before = promptStatusOf(recorder);
+		assert.ok(before.includes("真实任务在这里"));
+
+		// 一批不该改写摘要的消息：assistant / toolResult / system（system prompt 更新消息）、
+		// 以及 `before_agent_start` 注入的 display:false 上下文（core-rules / simple-task 等）。
+		const ignored = [
+			{ type: "message_start", message: { role: "assistant", content: [{ type: "text", text: "好的" }] } },
+			{ type: "message_start", message: { role: "toolResult", content: [{ type: "text", text: "工具输出" }] } },
+			{ type: "message_start", message: { role: "system", content: "", sections: {} } },
+			customMessageEvent("core-rules 注入的规则正文", false),
+		];
+		for (const event of ignored) await messageStart(event, ctx);
+
+		assert.equal(promptStatusOf(recorder), before, "非任务消息一律不改动 Prompt 状态");
+		assert.equal(recorder.completes.length, 0);
+
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("role:user 的 message_start 不重复触发（必然已走过 input）", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { input, agentStart, shutdown } = handlersOf(extension);
+		const messageStart = messageStartOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+
+		await input({ text: LONG_PROMPT, source: "interactive" }, ctx);
+		await agentStart({}, ctx);
+		await waitFor(() => recorder.completes.length === 1, "input 侧已发一次请求");
+
+		// 同一条消息随后也到 message_start（展开后的形态）：不能再发一次请求，
+		// 否则会把在飞的那个作废重来。
+		await messageStart(
+			{ type: "message_start", message: { role: "user", content: [{ type: "text", text: LONG_PROMPT }] } },
+			ctx,
+		);
+		await delay(50);
+		assert.equal(recorder.completes.length, 1, "role:user 的 message_start 不该触发第二次请求");
+
+		await shutdown({}, ctx);
+	} finally {
+		workspace.cleanup();
+	}
+});
+
+test("同一条 custom 文本重复 message_start 不重复请求；换会话后重新算", { skip, timeout: 30_000 }, async () => {
+	const workspace = makeWorkspace();
+	try {
+		const extension = await loadExtension(workspace);
+		const { agentStart, shutdown } = handlersOf(extension);
+		const messageStart = messageStartOf(extension);
+		const recorder: Recorder = { completes: [], workingMessages: [], resets: 0 };
+		const ctx = createContext(recorder);
+
+		const event = customMessageEvent(LONG_PROMPT);
+		await messageStart(event, ctx);
+		await agentStart({}, ctx);
+		await waitFor(() => recorder.completes.length === 1, "第一次请求");
+
+		await messageStart(event, ctx);
+		await delay(50);
+		assert.equal(recorder.completes.length, 1, "同一条文本重复触发不该重新请求");
+
+		// 去重键不能跨会话留着。
+		await shutdown({}, ctx);
+		await messageStart(event, ctx);
+		await waitFor(() => recorder.completes.length === 2, "新会话里的同一条提示词");
+	} finally {
+		workspace.cleanup();
+	}
+});

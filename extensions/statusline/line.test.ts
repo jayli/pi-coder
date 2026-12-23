@@ -50,6 +50,8 @@ import { formatBackgroundStatus } from "../background-tasks/status.ts";
 const NOTE_GLYPH = "\u2514";
 // rewind 的保留键同理：有后台任务时 statusline 要认出这条并剔掉它。
 import { STATUS_KEY as REWIND_STATUS_KEY } from "../rewind/status.ts";
+// connect 的 link 标记（`→ <peer>`）与 checkpoints 同一个让位口径（用户 2026-12-23 定）。
+import { STATUS_KEY as CONNECT_STATUS_KEY } from "../connect/status.ts";
 
 // 口播流程的保留键住在 voice 那边（与 dock 键同一套跨目录 import 取舍）：两份字面量一旦
 // 漂移，主行末段的 `reporting` 会静默不显示、或者同一件事在第二行重复显示。
@@ -1056,6 +1058,26 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 		assert.ok(rendered[1]!.includes("12s \u00b7 npm run test"), rendered[1]);
 	});
 
+	it("dock 前的分隔符与段间同色槽 dim，不是终端默认前景（用户 2026-12-23 定）", () => {
+		// 只换字形不改着色时这条会红：裸 ` | ` 落在终端默认前景（白），比左边的段更抢眼。
+		const rendered = composeFooterLines(
+			painted,
+			sourceOf(),
+			gitOf(
+				"main",
+				new Map([
+					["cwd", " 📁 /tmp/repo"],
+					[BACKGROUND_DOCK_STATUS_KEY, DOCK],
+				]),
+			),
+			stateOf(),
+			200,
+			(t) => t,
+			measure,
+		);
+		assert.equal(rendered[1], ` muted(📁) syntaxString(/tmp/repo)dim( | )${DOCK}`);
+	});
+
 	it("dock 接在 cwd / checkpoints 之后，一直算是行尾那半", () => {
 		const rendered = lines(
 			new Map([
@@ -1070,7 +1092,7 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 		assert.equal(rendered[1], ` 📁 ~/ttt/a${DOCK_SEPARATOR}${DOCK}`);
 	});
 
-	describe("有后台任务时 ◆ N checkpoints 让位（用户 2026-12-05 定）", () => {
+	describe("有后台任务时 ◆ N checkpoints 与 connect 的 link 标记一起让位", () => {
 		it("dock 在时隐藏 checkpoints，其余 status 照常", () => {
 			const withDock = lines(
 				new Map([
@@ -1107,6 +1129,58 @@ describe("composeFooterLines — background-task dock inline (用户 2026-12-05 
 		it("键名必须与 rewind 发布侧一致", () => {
 			assert.equal(REWIND_STATUS_KEY, "rewind");
 			assert.notEqual(REWIND_STATUS_KEY, BACKGROUND_DOCK_STATUS_KEY);
+		});
+
+		it("dock 在时 link 标记也不显示，模式与 cwd 照常（用户 2026-12-23 定）", () => {
+			const withDock = lines(
+				new Map([
+					["plan-mode", "⏵ bypass"],
+					["cwd", " 📁 /tmp/repo"],
+					[REWIND_STATUS_KEY, "◆ 3 checkpoints"],
+					[CONNECT_STATUS_KEY, "→ peer-2"],
+					[BACKGROUND_DOCK_STATUS_KEY, DOCK],
+				]),
+			);
+			assert.ok(!withDock[1]!.includes("→"), withDock[1]);
+			assert.ok(!withDock[1]!.includes("checkpoints"), withDock[1]);
+			assert.equal(withDock[1], ` ⏵ bypass | 📁 /tmp/repo${DOCK_SEPARATOR}${DOCK}`);
+		});
+
+		it("等回复的 link 标记（带 (waiting)）同样让位", () => {
+			const withDock = lines(
+				new Map([
+					[CONNECT_STATUS_KEY, "→ peer-2 (waiting)"],
+					[BACKGROUND_DOCK_STATUS_KEY, DOCK],
+				]),
+			);
+			assert.equal(withDock[1], ` ${DOCK}`);
+		});
+
+		it("没有 dock 时 link 标记与 checkpoints 都照旧显示", () => {
+			const rendered = lines(
+				new Map([
+					["cwd", " 📁 /tmp/repo"],
+					[REWIND_STATUS_KEY, "◆ 3 checkpoints"],
+					[CONNECT_STATUS_KEY, "→ peer-2"],
+				]),
+			);
+			assert.equal(rendered[1], " 📁 /tmp/repo | ◆ 3 checkpoints | → peer-2");
+		});
+
+		it("空 dock 不当成 dock，link 标记仍在", () => {
+			const rendered = lines(
+				new Map([
+					[CONNECT_STATUS_KEY, "→ peer-2"],
+					[BACKGROUND_DOCK_STATUS_KEY, "   "],
+				]),
+			);
+			assert.equal(rendered[1], " → peer-2");
+		});
+
+		it("键名必须与 connect 发布侧一致", () => {
+			assert.equal(CONNECT_STATUS_KEY, "connect");
+			assert.notEqual(CONNECT_STATUS_KEY, REWIND_STATUS_KEY);
+			assert.notEqual(CONNECT_STATUS_KEY, BACKGROUND_DOCK_STATUS_KEY);
 		});
 	});
 
@@ -1427,11 +1501,18 @@ describe("composeFooterLines — (+a -b) 优先显示（用户 2026-11-23 定）
  *
  * 起因是旧行为把两者都放在「从尾部截断」的路径上：计数靠钉到最右列保住了，而夹在中间的
  * 百分比会被整段吃掉 —— 模型段却一个字符都不让。现在改成按固定阶梯让位，命中第一个装得下的
- * 即定稿：L1 末段状态 → L2 分支名 → L3 `Ctx` 标签 → L4 分支整段 → L5 模型段。
+ * 即定稿：L1 末段状态 → L2 分支名 → L3 `Ctx` 标签 → L3b 丢 `⌥ ` 图标 →
+ * **L3c 折模型后缀（只留 `🅼 <id>`）再给分支一次机会（用户 2026-12-23 定）** → L4 分支整段 → L5 模型段。
  *
  * 下面的 fixture 就是用户给的示例（`deepseek-flash-qd/max/1M`、`70%`、`(+4560 -1101)`），
- * 阶梯边界是量出来的（`node /tmp/probe3.mjs`）：L0 ≥115 / L2 64–114 / L3 60–63 / L4 49–59 /
- * L5 20–48 / 宽 ≤19 连「百分比 + 计数」都放不下 ⇒ 回退。
+ * 阶梯边界是量出来的（/tmp/sl-probe 探针，与 HEAD 逐宽对拍）：L1 ≥115 / L2 64–114 /
+ * L3b 54–63（完整后缀 + 截断分支）/ **L3c 47–53（bare 模型 + 截断分支，本轮新增）** /
+ * L5 27–46（模型从尾部截断；有后缀时 L4 不可达，L3c 恒先命中）/ bare 20–26 / ≤19 回退。
+ * 用户 2026-12-23 实拍 fixture（`Qwen4-Max-Qoder/xhigh/1M` + `main` + `(+8104 -6056)`，全宽 62）：
+ * L1 ≥62 / L3 58–61（完整后缀 + ⌥ main）/ L3b 54–57（完整后缀 + main 无图标）/
+ * **L3c 45–53（bare 模型 + main，w45–46 截成 m…/ma…、w51–53 带 ⌥）** / L5 27–44 / bare 20–26 / ≤19 回退。
+ * 与 HEAD 对拍：只有 L3c 档（USER 45–53 / deepseek 47–53）变化，其余逐字节相同；
+ * 无后缀可折、非 git 两种情形零变化。
  */
 describe("composeFooterLines — 主行压缩阶梯（用户 2026-12-21 定）", () => {
 	const BRANCH = "feat/kv9-carbine-and-rainy-lighting-with-a-very-long-name";
@@ -1520,23 +1601,180 @@ describe("composeFooterLines — 主行压缩阶梯（用户 2026-12-21 定）",
 		assert.ok(at48.includes("16.3%"), at48);
 	});
 
-	it("L4：分支整段去掉，模型段与百分比完整", () => {
-		// 宽 49–53 是 L4：分支连 2 列（`x…`）都放不下了。
-		for (const width of [49, 50, 52]) {
+	it("L3c：折模型后缀（去 /xhigh/1M），把列让给分支名（用户 2026-12-23 定）", () => {
+		const renderUser = (width: number) =>
+			composeFooterLines(
+				plain,
+				sourceOf(27.4, { id: "Qwen4-Max-Qoder" }, "xhigh", 1_000_000),
+				gitOf("main"),
+				stateOf({ diffStat: { added: 8104, deleted: 6056 } }),
+				width,
+				truncateByCodePoint,
+				measure,
+			)[0] ?? "";
+		// w49：用户期望形态 —— bare 模型 + 百分比 + 完整 main，计数钉行尾。
+		assert.equal(
+			renderUser(49),
+			` ${MODEL_ICON} Qwen4-Max-Qoder | 27.4% | main   (+8104 -6056)`,
+		);
+		// w47：名字完整、无图标（余量 4 列 < MIN_BRANCH_WIDTH）。
+		assert.ok(renderUser(47).endsWith("| main (+8104 -6056)"), renderUser(47));
+		// w51：省下的列够带 ⌥ 图标。
+		assert.ok(renderUser(51).includes("| \u2325 main"), renderUser(51));
+		// w45/46：名字截到 1–2 列 + …，绝不整段消失。
+		assert.ok(renderUser(45).endsWith("| m… (+8104 -6056)"), renderUser(45));
+		assert.ok(renderUser(46).endsWith("| ma… (+8104 -6056)"), renderUser(46));
+		// w44：L3c 余量 1 列 < MIN_BRANCH_NAME_WIDTH ⇒ 落空，与旧 L5 逐字节相同（整段从尾部截）。
+		assert.equal(
+			renderUser(44),
+			` ${MODEL_ICON} Qwen4-Max-Qoder/xh… | 27.4% (+8104 -6056)`,
+		);
+		// w58–61：L3（完整模型 + 无标签百分比 + ⌥ main），后缀不折。
+		assert.ok(renderUser(58).includes("/xhigh/1M"), renderUser(58));
+		// w62：全宽，逐字节不动。
+		assert.equal(
+			renderUser(62),
+			` ${MODEL_ICON} Qwen4-Max-Qoder/xhigh/1M | Ctx 27.4% | \u2325 main (+8104 -6056)`,
+		);
+		for (let width = 20; width <= 120; width++) {
+			const line = renderUser(width);
+			assert.ok(line.includes("27.4%"), `w=${width} 百分比丢了：${line}`);
+			assert.ok(line.endsWith("(+8104 -6056)"), `w=${width} 计数不在行尾：${line}`);
+			assert.ok([...line].length <= width, `w=${width} 超宽：${line}`);
+		}
+	});
+
+	it("L3c 色槽：bare 段只有 dim 图标 + accent id，无 mdCode/syntaxFunction 残留", () => {
+		// painted 主题的可见宽：按色槽词表剥 `slot(` 包装（泛正则 `\w+\(` 会误吞
+		// 计数自带的 `success(+8104` 包装、少算 1 列）。每个标记剥掉其后第一个 `)`。
+		const paintedVisible = (text: string): string => {
+			let out = text;
+			for (const slot of ["dim", "accent", "success", "error", "warning", "muted", "mdCode", "syntaxFunction", "syntaxString"]) {
+				out = out.split(`${slot}(`).join("\u0000");
+			}
+			let idx: number;
+			while ((idx = out.indexOf("\u0000")) !== -1) {
+				const close = out.indexOf(")", idx);
+				out = out.slice(0, idx) + out.slice(idx + 1, close) + out.slice(close + 1);
+			}
+			return out;
+		};
+		const measurePainted = (text: string) => measure(paintedVisible(text));
+		const truncatePainted = (text: string, width: number, ellipsis: string) =>
+			measurePainted(text) <= width ? text : truncateByCodePoint(text, width, ellipsis);
+		const line = composeFooterLines(
+			painted,
+			sourceOf(27.4, { id: "Qwen4-Max-Qoder" }, "xhigh", 1_000_000),
+			gitOf("main"),
+			stateOf({ diffStat: { added: 8104, deleted: 6056 } }),
+			49,
+			truncatePainted,
+			measurePainted,
+		)[0] ?? "";
+		assert.ok(line.startsWith(` dim(${MODEL_ICON}) accent(Qwen4-Max-Qoder)`), line);
+		assert.equal(line.includes("mdCode"), false, line);
+		assert.equal(line.includes("syntaxFunction"), false, line);
+		// 可见文本与 plain 版 w49 逐字相同，且恰好 49 列（不超宽）。
+		assert.equal(paintedVisible(line), ` ${MODEL_ICON} Qwen4-Max-Qoder | 27.4% | main   (+8104 -6056)`);
+		assert.equal(measurePainted(line), 49, line);
+	});
+
+	it("无后缀可折时 L3c 落空，不产生新形态", () => {
+		// level 缺 + 窗口 <1M ⇒ full==`🅼 deepseek-flash-qd`（无 /max），bare==full，
+		// L3c 与 L3 同判、自动落空。不变量：模型段一旦出现就绝不带 `…`
+		// （L3c 若误触发会先折后缀再截分支，但这里无后缀可折，截断只能落在 L5 的更早宽度）。
+		const src = sourceOf(70, { id: MODEL_ID }, "", 500_000);
+		for (let width = 20; width <= 120; width++) {
+			const line = composeFooterLines(plain, src, gitOf(BRANCH), stateOf({ diffStat: STAT }), width, truncateByCodePoint, measure)[0] ?? "";
+			assert.ok([...line].length <= width, `w=${width} 超宽：${line}`);
+			assert.ok(line.includes(PERCENT_TEXT), `w=${width}: ${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `w=${width}: ${line}`);
+			assert.equal(line.includes("/max"), false, `w=${width} 不该有后缀：${line}`);
+			// 分支可见时模型段必须完整（无后缀可折 ⇒ 不存在「bare 模型 + 截断分支」的新形态）。
+			if (line.includes("feat")) {
+				assert.ok(line.includes(` ${MODEL_ICON} ${MODEL_ID} | `), `w=${width}: ${line}`);
+			}
+		}
+	});
+
+	it("detached 是普通分支字符串，照走 L3c；branch=null 时 L3c 跳过", () => {
+		// w49 余量 5 列：`detached`（8 列）截成 `detac…`，后缀仍折掉。
+		const detached = composeFooterLines(
+			plain,
+			sourceOf(27.4, { id: "Qwen4-Max-Qoder" }, "xhigh", 1_000_000),
+			gitOf("detached"),
+			stateOf({ diffStat: { added: 8104, deleted: 6056 } }),
+			49,
+			truncateByCodePoint,
+			measure,
+		)[0] ?? "";
+		assert.equal(detached, ` ${MODEL_ICON} Qwen4-Max-Qoder | 27.4% | detac… (+8104 -6056)`);
+		// w53 余量够带图标且名字完整。
+		const detachedFull = composeFooterLines(
+			plain,
+			sourceOf(27.4, { id: "Qwen4-Max-Qoder" }, "xhigh", 1_000_000),
+			gitOf("detached"),
+			stateOf({ diffStat: { added: 8104, deleted: 6056 } }),
+			53,
+			truncateByCodePoint,
+			measure,
+		)[0] ?? "";
+		assert.ok(detachedFull.includes("| \u2325 detached (+8104 -6056)"), detachedFull);
+		assert.equal(detachedFull.includes("/xhigh"), false, detachedFull);
+		const noGit = composeFooterLines(
+			plain,
+			sourceOf(70, { id: MODEL_ID }, "max", 1_000_000),
+			gitOf(null),
+			stateOf(),
+			30,
+			truncateByCodePoint,
+			measure,
+		)[0] ?? "";
+		assert.equal(noGit.includes("\u2325"), false, noGit);
+		assert.ok(noGit.endsWith(PERCENT_TEXT), noGit);
+	});
+
+	it("L4：连 bare 模型 + 分支都放不下时分支整段去掉，模型段与百分比完整", () => {
+		// 有后缀的模型：L3c 恒先于 L4 命中（bare 比 full 短，余量只多不少），所以
+		// deepseek fixture 在 L3c 下限（47）以下直接落 L5 截断档，L4 对它不可达 ——
+		// 这正是本轮要的改善：不再出现「完整后缀 + 无分支」。L4 仍守卫无后缀可折的情形。
+		for (const width of [44, 45, 46]) {
 			const line = render(width);
 			assert.equal([...line].length, width, `${width}: ${line}`);
-			assert.equal(line.includes("\u2325"), false, `${width} 分支该整段丢：${line}`);
+			assert.equal(line.includes("feat"), false, `${width} 分支该整段丢：${line}`);
+			assert.ok(line.startsWith(` ${MODEL_ICON} ${MODEL_ID}`), `${width}: ${line}`);
+			assert.ok(line.includes(ELLIPSIS), `${width} 模型段从尾部截断（L5）：${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `${width}: ${line}`);
+		}
+		// 旧 L4 宽度 49/50/52 现在必须显示 bare 模型 + 截断分支（L3c）。
+		for (const width of [49, 50, 52]) {
+			const line = render(width);
+			assert.ok(line.startsWith(` ${MODEL_ICON} ${MODEL_ID} | ${PERCENT_TEXT} | `), `${width}: ${line}`);
+			assert.equal(line.includes("/max"), false, `${width} 后缀该折掉：${line}`);
+			assert.ok(line.endsWith(STAT_TEXT), `${width}: ${line}`);
+		}
+		// 无后缀可折（level 缺 + 窗口 <1M）：L3c 落空，L4 在 42–46 可达（模型完整、分支丢）。
+		const noSuffix = sourceOf(70, { id: MODEL_ID }, "", 500_000);
+		for (const width of [42, 44, 46]) {
+			const line = composeFooterLines(plain, noSuffix, gitOf(BRANCH), stateOf({ diffStat: STAT }), width, truncateByCodePoint, measure)[0] ?? "";
+			assert.equal([...line].length, width, `${width}: ${line}`);
+			assert.equal(line.includes("feat"), false, `${width} 分支该整段丢：${line}`);
 			assert.equal(line.includes(ELLIPSIS), false, `${width} 模型段不该被截：${line}`);
-			assert.ok(line.startsWith(` ${FULL_MODEL} | ${PERCENT_TEXT}`), `${width}: ${line}`);
+			assert.ok(line.startsWith(` ${MODEL_ICON} ${MODEL_ID} | ${PERCENT_TEXT}`), `${width}: ${line}`);
 			assert.ok(line.endsWith(STAT_TEXT), `${width}: ${line}`);
 		}
 	});
 
 	it("L5：模型段从尾部截断，百分比与计数仍完整（用户给的示例形态）", () => {
-		const line = render(46);
-		assert.equal([...line].length, 46, line);
-		assert.ok(line.startsWith(` ${MODEL_ICON} ${MODEL_ID}/ma${ELLIPSIS} | ${PERCENT_TEXT}`), line);
+		// 宽 41 落在 L5（47 起是 L3c；44–46 也是 L5 截断档，截到后缀里）。
+		const line = render(41);
+		assert.equal([...line].length, 41, line);
+		assert.ok(line.startsWith(` ${MODEL_ICON} deepseek-flash-${ELLIPSIS} | ${PERCENT_TEXT}`), line);
 		assert.ok(line.endsWith(STAT_TEXT), line);
+		// w46：截断落在后缀里（`/ma…`），仍是 L5 —— L3c 在 47 才接得住分支。
+		const at46 = render(46);
+		assert.ok(at46.startsWith(` ${MODEL_ICON} ${MODEL_ID}/ma${ELLIPSIS} | ${PERCENT_TEXT}`), at46);
+		assert.ok(at46.endsWith(STAT_TEXT), at46);
 	});
 
 	it("L5 极端：连模型段都放不下时整段丢，只留百分比 + 计数", () => {

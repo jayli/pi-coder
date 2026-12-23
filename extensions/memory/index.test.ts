@@ -1118,15 +1118,23 @@ test("执行中的块：只有标题行、无正文、无底色", { skip }, asyn
 // =============================================================================
 
 /** 带 toolCallId / invalidate 的渲染上下文（模拟 pi 真实渲染器上下文）。 */
-function readContext(args: unknown, toolCallId: string, invalidate: () => void = () => {}, expanded = false) {
+function readContext(
+	args: unknown,
+	toolCallId: string,
+	invalidate: () => void = () => {},
+	expanded = false,
+	overrides: { isPartial?: boolean; argsComplete?: boolean; executionStarted?: boolean; isError?: boolean } = {},
+) {
 	return {
 		state: {} as Record<string, unknown>,
-		isPartial: false,
-		isError: false,
+		isPartial: overrides.isPartial ?? false,
+		isError: overrides.isError ?? false,
 		args,
 		toolCallId,
 		invalidate,
 		expanded,
+		argsComplete: overrides.argsComplete,
+		executionStarted: overrides.executionStarted,
 	};
 }
 
@@ -1250,6 +1258,86 @@ test("memory_read 展开态（ctrl+o）沿用单条详细块：看完整 descrip
 	assert.ok(joined.includes("name: one"), `展开态含 name：${joined}`);
 	assert.ok(joined.includes("description: 一句话说明"), `展开态含 description：${joined}`);
 	assert.ok(joined.includes("body line"), `展开态含正文：${joined}`);
+	resetForTesting();
+});
+
+test("参数还在流的帧不画孤立的 `• memory_read` / `• memory_write` 标题（用户 2026-12-22 报）", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	for (const toolName of ["memory_read", "memory_write"] as const) {
+		const definition = h.extension.tools.get(toolName)!.definition as any;
+		// 每个子用例都从空分组开始（否则同类的几条会并进同一组，后面的变成非组长）。
+		// pi 的流式帧：args 还是半截（多半是 `{}`）、argsComplete 未置、结果未回。
+		resetGroups();
+		const streaming = readContext({}, `stream-${toolName}`, () => {}, false, {
+			isPartial: true,
+			argsComplete: false,
+			executionStarted: false,
+		});
+		assert.deepEqual(
+			definition.renderCall({}, plainTheme, streaming).render(80),
+			[],
+			`${toolName}：参数还在流时不得画孤立标题（旧实现退回 base 渲染器画 \`• ${toolName}\`）`,
+		);
+		// 参数已吐完（message_end → setArgsComplete）但结果未回：照旧只画组头。
+		resetGroups();
+		const complete = readContext({ name: "one" }, `complete-${toolName}`, () => {}, false, {
+			isPartial: true,
+			argsComplete: true,
+		});
+		const lines = definition.renderCall({ name: "one" }, plainTheme, complete).render(80).map(plain);
+		assert.ok(
+			lines[0]!.startsWith(toolName === "memory_read" ? "• Memory Read" : "• Memory Write"),
+			`${toolName}：参数齐了就该画合并组头：${JSON.stringify(lines)}`,
+		);
+		// 工具已开始执行（executionStarted）但没置 argsComplete：同样按已齐处理，不能永久隐身。
+		resetGroups();
+		const executing = readContext({ name: "one" }, `exec-${toolName}`, () => {}, false, {
+			isPartial: true,
+			argsComplete: false,
+			executionStarted: true,
+		});
+		assert.ok(
+			definition.renderCall({ name: "one" }, plainTheme, executing).render(80).length > 0,
+			`${toolName}：已开始执行的块不能因为 argsComplete 恒 false 而隐身`,
+		);
+		// 被 Esc 中断的块：pi 只调 updateResult（isPartial 置 false）、不置 argsComplete 也不补 args
+		// —— 必须回到可见态，否则那个块的报错永远看不到。
+		resetGroups();
+		const aborted = readContext({}, `abort-${toolName}`, () => {}, false, {
+			isPartial: false,
+			argsComplete: false,
+		});
+		assert.ok(
+			definition.renderCall({}, plainTheme, aborted).render(80).length > 0,
+			`${toolName}：被中断的块不得永久隐身`,
+		);
+	}
+	resetForTesting();
+});
+
+test("历史重建（/resume、/reload）不调 setArgsComplete：isPartial=false 的块照旧画组", { skip }, async () => {
+	const h = await loadHarness();
+	cleanup.push(() => fs.rmSync(h.root, { recursive: true, force: true }));
+	resetForTesting();
+	arm();
+	resetGroups();
+	const definition = h.extension.tools.get("memory_read")!.definition as any;
+	// pi 重建历史时只 new 组件 → updateResult，argsComplete 恒 false。
+	const ctx = readContext({ name: "one" }, "history-1", () => {}, false, {
+		isPartial: false,
+		argsComplete: false,
+	});
+	const callComponent = definition.renderCall({ name: "one" }, plainTheme, ctx);
+	definition.renderResult(readResult("one", "说明"), { expanded: false }, plainTheme, ctx);
+	assert.deepEqual(
+		callComponent.render(80).map(plain),
+		["• Memory Read (1 memory)", "  └ 1. one: 说明"],
+		"历史块的终态信号是 isPartial=false，不能当流式帧遮掉",
+	);
 	resetForTesting();
 });
 

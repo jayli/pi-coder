@@ -2,6 +2,24 @@
 
 All notable changes to this package. The extensions themselves are snapshot copies from the author's pi environment; their individual histories live in that repository.
 
+## 2.6.16 — 2026-12-23
+
+Snapshot sync of the upstream `clients/pi` window `269d553..a1b1396` (nine commits, 2026-12-22 → 2026-12-23). Extension count **46 → 47** (the new `tui-window-redraw/`), and the unflagged suite moves **3246 → 3295** tests (+49: `tui-window-redraw/patch.test.ts` 25, `statusline/line.test.ts` 105 → 115, `working-indicator/index.test.ts` 44 → 50, `connect/index.test.ts` 19 → 25, `memory/index.test.ts` 45 → 47).
+
+### Added
+
+- **`extensions/tui-window-redraw/`** — patches pi's regular-mode TUI bundle so a change above the viewport redraws the last `max(50, height) + 50` rows instead of `fullRender(true)` (clear screen + wipe scrollback + repaint from row 0). Self-healing at startup with a chunk-local backup, `--status | --apply | --restore` CLI, `PI_TUI_WINDOW_REDRAW=off` switch.
+- **`extensions/connect/status.ts`** — the reserved `connect` status key (`→ <peer>` / `→ <peer> (waiting)`), so the link marker yields to the background-task dock together with `rewind`'s checkpoints.
+
+### Changed
+
+- **`extensions/connect/`** — receiving-side link authorization: an inbound `message` is delivered only when the connection completed `hello`, `message.from` matches the `hello` id, and the receiver connects back to the sender's socket and asks `linkcheck` (the sender answers `linkok(linked=true)` only if that pi process really has an open `/link` to this session). Otherwise `reject` + a warning, never injected. New wire messages `reject` / `linkcheck` / `linkok` in `protocol.ts`, plus the `status.ts` status key.
+- **`extensions/statusline/`** — L3c step in the main-row compression ladder: drop the model suffix (reasoning level and `/1M` badge) before dropping the branch, so the branch name stays visible at medium widths; the dock separator is painted with the `dim` slot; `connect`'s link marker is hidden together with `rewind`'s checkpoints while a background dock is present (`DOCK_YIELDING_STATUS_KEYS`, `hideForDock`).
+- **`extensions/working-indicator/`** — a `message_start` capture point for `role: "custom"` messages (`display !== false`) so tasks started through `pi.sendMessage(..., { triggerTurn: true })` (a `/send` peer, a connect reply) also get a prompt summary and terminal title.
+- **`extensions/memory/`** — streaming frames with incomplete args draw zero lines instead of an isolated `memory_read` / `memory_write` title (`isArgsStreamingFrame`).
+- **`docs/handbook.zh.md`** — merged upstream's README (`tui-window-redraw` row, `statusline` L3c, `connect` authorization, `memory` streaming) onto the scrubbed handbook with `git merge-file` (clean, no conflicts); the delta-7 scrub re-applied to `memory/index.test.ts`, `statusline/{line.ts,line.test.ts}` and `working-indicator/index.test.ts`.
+- **`package.json`** — `version` 2.6.15 → **2.6.16**, `description` 46 → **47** extensions; `README.md` / `docs/extensions.md` / `docs/development.md` counts and the new `tui-window-redraw/` reference section updated.
+
 ## 2.6.15 — 2026-12-23
 
 README rewrite and license change: the documentation now **leads with the Rex adaptation** and condenses the 46-extension reference into a categorized index pointing at [docs/extensions.md](docs/extensions.md), and the package switches from MIT to **MITNC-1.0** (the MIT + NO CLAUDE License, <https://github.com/the-shop/mitnc>). Extension count stays **46** and the suite stays **3246** tests.

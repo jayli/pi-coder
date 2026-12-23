@@ -23,7 +23,22 @@ export type HelloWireMessage = {
 };
 export type TextWireMessage = { type: "message"; id: string; from: string; text: string };
 export type ReplyWireMessage = { type: "reply"; id: string; from: string; text?: string; error?: string };
-export type WireMessage = HelloWireMessage | TextWireMessage | ReplyWireMessage;
+/** 拒收：接收侧未建链 / 发送者身份不符时回给发送方，让它立刻拿到失败而不是空等。 */
+export type RejectWireMessage = { type: "reject"; id: string; from: string; reason: string };
+/**
+ * 建链核实（接收方 → 发送方）：「你自己有没有一条指向 target 的活连接？」
+ * 反连发送方自报的 socket 问这一句 —— 裸脚本无法让发送方进程持有那条连接。
+ */
+export type LinkCheckWireMessage = { type: "linkcheck"; id: string; from: string; target: string };
+/** 建链核实的答复（发送方 → 接收方）。 */
+export type LinkOkWireMessage = { type: "linkok"; id: string; from: string; linked: boolean };
+export type WireMessage =
+	| HelloWireMessage
+	| TextWireMessage
+	| ReplyWireMessage
+	| RejectWireMessage
+	| LinkCheckWireMessage
+	| LinkOkWireMessage;
 
 /** 与 pi 的 `assertValidSessionId` 同一套字符集（字母数字开头结尾，中间可含 `._-`）。 */
 const SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
@@ -83,6 +98,24 @@ export function parseWireMessage(line: string): WireMessage | undefined {
 		if (typeof record.text === "string") reply.text = record.text;
 		if (typeof record.error === "string") reply.error = record.error;
 		return reply;
+	}
+	if (record.type === "reject") {
+		if (typeof record.id !== "string" || record.id.length === 0) return undefined;
+		if (typeof record.from !== "string") return undefined;
+		if (typeof record.reason !== "string" || record.reason.trim() === "") return undefined;
+		return { type: "reject", id: record.id, from: record.from, reason: record.reason };
+	}
+	if (record.type === "linkcheck") {
+		if (typeof record.id !== "string" || record.id.length === 0) return undefined;
+		if (typeof record.from !== "string" || !isValidSessionId(record.from)) return undefined;
+		if (typeof record.target !== "string" || !isValidSessionId(record.target)) return undefined;
+		return { type: "linkcheck", id: record.id, from: record.from, target: record.target };
+	}
+	if (record.type === "linkok") {
+		if (typeof record.id !== "string" || record.id.length === 0) return undefined;
+		if (typeof record.from !== "string") return undefined;
+		if (typeof record.linked !== "boolean") return undefined;
+		return { type: "linkok", id: record.id, from: record.from, linked: record.linked };
 	}
 	return undefined;
 }

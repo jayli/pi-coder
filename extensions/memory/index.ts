@@ -202,6 +202,10 @@ interface MemoryToolRenderContext {
 	toolCallId?: string;
 	invalidate?: () => void;
 	expanded?: boolean;
+	/** 参数是否已吐完（pi 只在实时流的 `message_end` 里调 `setArgsComplete()`）。 */
+	argsComplete?: boolean;
+	/** 工具是否已开始执行（已开始执行 ⇒ 参数必然已齐）。 */
+	executionStarted?: boolean;
 }
 
 /** 结果块里的文本正文（其余块类型这四个工具不会产生）。 */
@@ -343,11 +347,35 @@ function createGroupTree(
 }
 
 /**
+ * 这一帧是不是「参数还在流」—— 是的话 `memory_read` / `memory_write` 块一行都不画。
+ *
+ * 用户 2026-12-22 报：流式期间 pi 用半截 args（多半还是 `{}`）先调一次 `renderCall`，旧实现
+ * 看到没有 `name` 就退回 base 渲染器，于是屏幕上先冒出一个孤零零的 `• memory_read` /
+ * `• memory_write` 标题，等 args 收齐、这个块并进合并组之后那个标题才消失。现在这一帧直接
+ * 投 0 行，等合并组自己长出来（组长画组头 + 逐行）。
+ *
+ * 判据与 explored-group 的 `isArgsStreaming` 同口径：`argsComplete !== true && isPartial === true`
+ * —— 历史重建（`/resume` / `/reload` / 压缩后重建）从不调 `setArgsComplete()`，那些块只能靠
+ * `isPartial === false` 认终态，只看 `argsComplete` 会把整个历史判成流式帧。再加
+ * `executionStarted !== true` 兜底：工具一旦开始执行，参数必然已齐，不会因为某个路径没置
+ * `argsComplete` 而永久隐身；被 Esc 中断的块同样靠 `updateResult` 把 `isPartial` 置 false 回到
+ * 可见态（与 explored-group 的 `shouldHideWhilePending` 同一条理由）。
+ */
+function isArgsStreamingFrame(context: MemoryToolRenderContext): boolean {
+	return (
+		context.argsComplete !== true && context.isPartial === true && context.executionStarted !== true
+	);
+}
+
+/**
  * `memory_read` / `memory_write` 专用渲染器（用户 2026-12-15 定）：折叠态画合并组
  * （`Memory Read/Write (N memories)` + 逐行列表），展开态（ctrl+o）沿用原有的单条详细块
  * （能看完整 description 与正文 / content）。
  *
  * 不带 name 的 `memory_read`（「列全部」）不参与分组，继续走原有列表渲染。
+ *
+ * 参数还在流的那几帧整块投 0 行（见 `isArgsStreamingFrame`）—— 那个「先冒出来、等并组后
+ * 又消失」的孤立标题就是这么来的。
  */
 function memoryGroupRenderers(toolName: "memory_read" | "memory_write") {
 	const kind: MemoryGroupKind = toolName === "memory_read" ? "read" : "write";
@@ -355,6 +383,7 @@ function memoryGroupRenderers(toolName: "memory_read" | "memory_write") {
 	return {
 		renderShell: "self" as const,
 		renderCall(args: unknown, theme: Theme, context: MemoryToolRenderContext) {
+			if (isArgsStreamingFrame(context)) return EMPTY_TOOL_COMPONENT;
 			const argName = memoryArgName(args);
 			const expanded = context.expanded === true;
 			if (argName !== "" && context.toolCallId) {
@@ -380,6 +409,7 @@ function memoryGroupRenderers(toolName: "memory_read" | "memory_write") {
 			theme: Theme,
 			context: MemoryToolRenderContext,
 		) {
+			if (isArgsStreamingFrame(context)) return EMPTY_TOOL_COMPONENT;
 			const expanded = options?.expanded === true;
 			const argName = memoryArgName(context.args);
 			const grouped =

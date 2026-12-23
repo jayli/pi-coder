@@ -3,7 +3,7 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 [![npm](https://img.shields.io/npm/v/@bachi/pi-coder.svg)](https://www.npmjs.com/package/@bachi/pi-coder)
 
-A complete [Pi](https://pi.dev) coding-agent environment packaged for npm: **46 extensions**, **5 themes**, a theme-authoring skill, and the global config files that make them work together.
+A complete [Pi](https://pi.dev) coding-agent environment packaged for npm: **47 extensions**, **5 themes**, a theme-authoring skill, and the global config files that make them work together.
 
 This is a working setup, not a collection of demos. Every extension is used daily, and each one documents the pi internals it depends on in its own file header — including the failure that motivated it and the things that look like they could be simplified but cannot be.
 
@@ -57,7 +57,7 @@ Both are already listed in the shipped `config/settings.json`'s `packages` array
 
 ### Extensions
 
-46 extensions, grouped by role. Every row links to its source; the full reference — every command, switch, caveat and storage path — lives in [docs/extensions.md](docs/extensions.md).
+47 extensions, grouped by role. Every row links to its source; the full reference — every command, switch, caveat and storage path — lives in [docs/extensions.md](docs/extensions.md).
 
 #### Tool rendering and diffs
 
@@ -91,6 +91,7 @@ Both are already listed in the shipped `config/settings.json`'s `packages` array
 | [`assistant-message-bar/`](extensions/assistant-message-bar/) | Draws a bold `•` at the head of an assistant message. |
 | [`session-list-bg/`](extensions/session-list-bg/) | Restyles the `/resume` picker's selected row and search prompt. |
 | [`working-indicator/`](extensions/working-indicator/) | Spinner with live thinking text, prompt summary in the terminal title bar, and a turn-end marker. |
+| [`tui-window-redraw/`](extensions/tui-window-redraw/) | Patches pi's bundle so a change above the viewport redraws only the last W lines instead of clearing the screen and the scrollback. |
 
 #### Workflow
 
@@ -187,7 +188,7 @@ cp "$PKG/themes/"*.json             ~/.pi/agent/themes/            # optional: a
 
 ## Requirements
 
-- pi **0.85.1** or newer (the extensions are written against this version's internals), Node **22.19+**. All 46 entries load with `errors: []` **and `warnings: []`** through pi's own loader against pi **1.11.0**. `codemode-tree/` needs pi **0.99.1** (`createCodemodeExtension()`), and MCP needs pi **0.99.1** for `builtin:mcp`.
+- pi **0.85.1** or newer (the extensions are written against this version's internals), Node **22.19+**. All 47 entries load with `errors: []` **and `warnings: []`** through pi's own loader against pi **1.11.0**. `codemode-tree/` needs pi **0.99.1** (`createCodemodeExtension()`), and MCP needs pi **0.99.1** for `builtin:mcp`.
 - macOS or Linux. Nothing is Windows-specific, but it is untested there. The delete boundary (`sandbox-boundary/`, `bash-command-collapse/`) uses macOS's `sandbox-exec`; elsewhere it turns off and only the `AGENTS.md` discipline remains.
 - `voice/` playback needs macOS — the local engine shells out to `say` and the Aliyun path plays through `afplay`. Without a player it reports the failure once and stays silent.
 - Optional but assumed by a few extensions: `pi-web-access` (the web tools) and `superpowers` (the skills `plan-mode` and `verify-loop` refer to). Both are listed in the shipped `config/settings.json`'s `packages` array.
@@ -198,17 +199,17 @@ cp "$PKG/themes/"*.json             ~/.pi/agent/themes/            # optional: a
 | --- | --- |
 | [docs/installation.md](docs/installation.md) | Install, verify, upgrade, uninstall, and the local-checkout workflow. |
 | [docs/configuration.md](docs/configuration.md) | Every shipped config file, what was removed from the snapshot, and why. |
-| [docs/extensions.md](docs/extensions.md) | Reference for all 46 extensions: commands, switches, caveats, storage. |
+| [docs/extensions.md](docs/extensions.md) | Reference for all 47 extensions: commands, switches, caveats, storage. |
 | [docs/themes.md](docs/themes.md) | Theme files, the custom tokens, and the rules that make them load. |
 | [Palette reference](https://raw.githack.com/jayli/pi-coder/main/assets/pi-coder-palettes.html) | **Chinese.** Every variable and slot assignment for the themes, with a terminal preview that switches between them. |
-| [docs/development.md](docs/development.md) | Running the 3246 unit tests, verifying against a real pi, publishing. |
+| [docs/development.md](docs/development.md) | Running the 3295 unit tests, verifying against a real pi, publishing. |
 | [docs/handbook.zh.md](docs/handbook.zh.md) | **Chinese.** The original handbook this package was extracted from: the author's machine, gateway setup, and the full rationale behind every design decision. |
 | [Architecture](https://jayli.github.io/1d/extensions-architecture.html) | **Chinese.** Interactive map of the extension layers and their dependencies (from an earlier snapshot). |
 
 ## Development
 
 ```bash
-npm test        # node --test, 3246 tests
+npm test        # node --test, 3295 tests
 ```
 
 The pure-logic modules are deliberately free of `@earendil-works/pi-*` imports so they run under plain `node --test`; see [docs/development.md](docs/development.md) for the layout rules, the tmux verification procedure and the traps this codebase documents.

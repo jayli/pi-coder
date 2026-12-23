@@ -32,8 +32,8 @@
  * `statusline/line.ts` 的 `composeFooterLines` 把这个键从**第二行**里摘出来、接在第二行尾巴上
  * （`<状态区> | ⚙ bg_1 running 12s · <命令>`，用户 2026-12-05 定；段间分隔符
  * 2026-12-13 从 `·` 改成竖线）—— 既不占 5 条 status 的
- * 预算，也不再自己占一行。有它的时候 `rewind` 的 `◆ N checkpoints` 让位（同一个键在 line.ts
- * 那边 import）。line.ts 直接 import 这里的常量，两份字面量永不漂移（与 plan-mode 的
+ * 预算，也不再自己占一行。有它的时候 `rewind` 的 `◆ N checkpoints` 与 `connect` 的 `→ <peer>`
+ * 一起让位（两个键都在 line.ts 那边 import）。line.ts 直接 import 这里的常量，两份字面量永不漂移（与 plan-mode 的
  * `STATUS_KEY` 同一套跨目录 import 取舍）。
  */
 
